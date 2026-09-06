@@ -42,4 +42,6 @@ continuation event types) or are refused with a descriptive error naming the
 run. SQL worlds ship schema migrations (world-mysql 0005,
 world-postgres-redis 0007, world-mysql-redis 0008); world-upstash also
 renames the queue wire field from message to payload, so in-flight QStash
-messages need the same drain.
+messages need the same drain. world-redis-bullmq no longer consumes the old
+steps queue: drain it or delete its bull keys before upgrading, or parked
+v4 step jobs sit in waiting forever.
