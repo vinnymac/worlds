@@ -5,7 +5,7 @@
  */
 import { CosmosClient } from '@azure/cosmos';
 import type { Container } from '@azure/cosmos';
-import { EntityConflictError } from '@workflow/errors';
+import { EntityConflictError, HookNotFoundError, RunExpiredError } from '@workflow/errors';
 import { eventIdToSlot, slotToEventId } from '@workflow/world';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createStorage } from '../src/storage.js';
@@ -169,6 +169,61 @@ describe.skipIf(IS_WINDOWS)('Contention (real Cosmos DB emulator)', () => {
     expect(result.events?.map((e) => e.eventId)).toEqual([slotToEventId(2), slotToEventId(3)]);
     expect(result.hasMore).toBe(false);
   }, 120_000);
+
+  it('racing hook_received against run_completed never lands a delivery behind the terminal event', async () => {
+    for (let i = 0; i < 10; i++) {
+      const run = await createRun(`audit-hook-race-${i}`);
+      await storage.events.create(run.runId, { eventType: 'run_started' });
+      const hookId = `audit-race-hook-${i}`;
+      await storage.events.create(run.runId, {
+        eventType: 'hook_created',
+        correlationId: hookId,
+        eventData: { token: `audit-race-token-${i}` },
+      });
+
+      const [receivedResult, completedResult] = await Promise.allSettled([
+        storage.events.create(run.runId, {
+          eventType: 'hook_received',
+          correlationId: hookId,
+          eventData: { payload: [] },
+        }),
+        storage.events.create(run.runId, {
+          eventType: 'run_completed',
+          eventData: { output: [] },
+        }),
+      ]);
+      expect(completedResult.status).toBe('fulfilled');
+
+      const page = await storage.events.list({
+        runId: run.runId,
+        pagination: { sortOrder: 'asc', limit: 100 },
+      });
+      const completedEvent = page.data.find((e) => e.eventType === 'run_completed');
+      if (!completedEvent) throw new Error(`iteration ${i}: run_completed missing from log`);
+      const completedSlot = eventIdToSlot(completedEvent.eventId);
+      const receivedEvents = page.data.filter((e) => e.eventType === 'hook_received');
+
+      if (receivedResult.status === 'fulfilled') {
+        const receivedEvent = receivedResult.value.event;
+        if (!receivedEvent) throw new Error(`iteration ${i}: delivery carried no event`);
+        const receivedSlot = eventIdToSlot(receivedEvent.eventId);
+        expect(
+          receivedSlot,
+          `iteration ${i}: hook_received landed after the terminal event`,
+        ).toBeLessThan(completedSlot ?? Number.NEGATIVE_INFINITY);
+        expect(receivedEvents).toHaveLength(1);
+      } else {
+        const err = receivedResult.reason as Error;
+        expect(
+          RunExpiredError.is(err) || HookNotFoundError.is(err),
+          `iteration ${i}: unexpected rejection ${String(err)}`,
+        ).toBe(true);
+        expect(receivedEvents, `iteration ${i}: refused delivery left an event row`).toHaveLength(
+          0,
+        );
+      }
+    }
+  }, 240_000);
 
   it('streams are name-keyed across runs, matching upstream world-local', async () => {
     // Streams are name-keyed to match @workflow/world-local; core derives

@@ -10,6 +10,8 @@
 import type { AttributeChange, Event, Hook, Step, WorkflowRun } from '@workflow/world';
 import {
   applyAttributeChanges,
+  requiresNewerWorld,
+  SPEC_VERSION_CURRENT,
   validateAttributeChanges,
   WorkflowRunSchema,
 } from '@workflow/world';
@@ -123,6 +125,15 @@ class MockWorkflowRunDOStub {
     const run = await this.store.get<WorkflowRun>('run');
     if (!run) {
       return { ok: false, code: 'RUN_NOT_FOUND', message: 'Run not found' };
+    }
+    // Mirrors WorkflowRunDO.setAttributes: refuse newer-spec runs.
+    if (run.specVersion !== undefined && requiresNewerWorld(run.specVersion)) {
+      return {
+        ok: false,
+        code: 'RUN_NOT_SUPPORTED',
+        message: `Run requires a newer world (run specVersion ${run.specVersion}, world ${SPEC_VERSION_CURRENT})`,
+        runSpecVersion: run.specVersion,
+      };
     }
     try {
       validateAttributeChanges(changes, {

@@ -6,7 +6,7 @@
  */
 
 import { expectEventType } from '@fantasticfour/testing';
-import { eventIdToSlot } from '@workflow/world';
+import { eventIdToSlot, SPEC_VERSION_MAX_SUPPORTED } from '@workflow/world';
 import { env } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { ApplyEventOutcome, ApplyEventRequest } from '../src/apply-event.js';
@@ -635,6 +635,33 @@ describe('Real Cloudflare Durable Objects', () => {
 
       const run = await stub.getRun();
       expect(run?.attributes).toEqual({ a: '1' });
+    });
+
+    it('refuses attribute mutation on a run stamped beyond the supported spec', async () => {
+      expectOk(
+        await stub.applyEvent({
+          runId,
+          data: {
+            eventType: 'run_created',
+            specVersion: SPEC_VERSION_MAX_SUPPORTED + 1,
+            eventData: {
+              deploymentId: 'test-deployment',
+              workflowName: 'future-spec-workflow',
+              input: [],
+            },
+          },
+        }),
+      );
+
+      const refused = await stub.setAttributes([{ key: 'k', value: 'v' }]);
+      expect(refused).toMatchObject({
+        ok: false,
+        code: 'RUN_NOT_SUPPORTED',
+        runSpecVersion: SPEC_VERSION_MAX_SUPPORTED + 1,
+      });
+
+      const run = await stub.getRun();
+      expect(run?.attributes ?? {}).not.toHaveProperty('k');
     });
   });
 

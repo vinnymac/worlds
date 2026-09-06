@@ -326,6 +326,11 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
     await initBuckets();
     let attributes: Record<string, string> = {};
     const result = await casMutate<WorkflowRun>(runsBucket, runId, (existing) => {
+      // Same newer-spec refusal as the event path: this world must not
+      // mutate a run it cannot fully read.
+      if (existing.specVersion !== undefined && requiresNewerWorld(existing.specVersion)) {
+        throw new RunNotSupportedError(existing.specVersion, SPEC_VERSION_CURRENT);
+      }
       const currentAttributes = existing.attributes ?? {};
       validateAttributeChanges(changes, {
         existingKeys: Object.keys(currentAttributes),
@@ -532,12 +537,14 @@ export async function appendEventAtNextSlot(
 export async function appendEventAtNextSlot(
   buckets: EventLogBuckets,
   event: Omit<StoredEventShape, 'eventId'>,
-  ensureOwnership: () => Promise<boolean>,
+  ensureOwnership: (() => Promise<boolean>) | undefined,
+  verifyCommit?: (slot: number) => Promise<boolean>,
 ): Promise<StoredEventShape | null>;
 export async function appendEventAtNextSlot(
   buckets: EventLogBuckets,
   event: Omit<StoredEventShape, 'eventId'>,
   ensureOwnership?: () => Promise<boolean>,
+  verifyCommit?: (slot: number) => Promise<boolean>,
 ): Promise<StoredEventShape | null> {
   const start = (await readEventCount(buckets, event.runId)) + FIRST_EVENT_SLOT;
   for (let slot = start; slot < start + MAX_SLOT_PROBES; slot++) {
@@ -545,6 +552,12 @@ export async function appendEventAtNextSlot(
     const eventId = slotToEventId(slot);
     const stored: StoredEventShape = { ...event, eventId };
     if (await tryCreate(buckets.events, eventKey(event.runId, eventId), stringify(stored))) {
+      // `verifyCommit` runs BEFORE the counter advances: a rolled-back slot
+      // leaves a delete marker tryCreate can re-claim, keeping the log dense.
+      if (verifyCommit && !(await verifyCommit(slot))) {
+        await buckets.events.delete(eventKey(event.runId, eventId));
+        return null;
+      }
       await advanceEventCount(buckets, event.runId, slot);
       return stored;
     }
@@ -908,14 +921,17 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
    */
   async function reportSkippedSlots(
     result: EventResult,
-    askedFor: number,
+    askedForRaw: number,
     resolveData: ResolveData,
   ): Promise<EventResult> {
     if (!result.event) {
       return result;
     }
+    // Deliberate divergence from world-local, which suppresses the report for
+    // eventCount 0: an empty snapshot still deserves the full span. Negatives clamp to 0.
+    const askedFor = Math.max(askedForRaw, FIRST_EVENT_SLOT - 1);
     const committedSlot = eventIdToSlot(result.event.eventId);
-    if (committedSlot === null || askedFor < FIRST_EVENT_SLOT || committedSlot <= askedFor + 1) {
+    if (committedSlot === null || committedSlot <= askedFor + 1) {
       return result;
     }
     const span = committedSlot - askedFor - 1;
@@ -937,6 +953,18 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       cursor: null,
       hasMore: events.length < span,
     };
+  }
+
+  /** Lowest committed slot holding a terminal run event, or null if none. */
+  async function firstTerminalEventSlot(runId: string): Promise<number | null> {
+    const events = await loadEventsForRun(runId);
+    let min: number | null = null;
+    for (const event of events) {
+      if (!isTerminalRunEventType(event.eventType)) continue;
+      const slot = eventIdToSlot(event.eventId);
+      if (slot !== null && (min === null || slot < min)) min = slot;
+    }
+    return min;
   }
 
   // Helper: Clean up hooks when run reaches terminal status
@@ -1255,6 +1283,14 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       if (data.eventType === 'attr_set') {
         throw new EntityConflictError(
           `Cannot set attributes on run in terminal state "${currentRun.status}"`,
+        );
+      }
+
+      // Hook deliveries must never land behind the terminal event; the
+      // commit-time fence below closes the racing window.
+      if (data.eventType === 'hook_received') {
+        throw new RunExpiredError(
+          `Cannot deliver hook on run in terminal state "${currentRun.status}"`,
         );
       }
     }
@@ -2045,7 +2081,34 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       delete (eventBody as { eventData?: unknown }).eventData;
     }
 
-    const storedEvent = await appendEvent(eventBody);
+    let storedEvent: StoredEventShape;
+    if (data.eventType === 'hook_received') {
+      // Commit-time fence: terminal run events mutate the run entity BEFORE
+      // taking their slot, so a non-terminal run read after our commit proves
+      // no terminal event sits below the slot just taken. A violating slot is
+      // rolled back before the counter advances and the delivery refused.
+      const appended = await appendEventAtNextSlot(
+        logBuckets(),
+        eventBody,
+        undefined,
+        async (slot) => {
+          const entry = await getLiveEntry(runsBucket, effectiveRunId);
+          if (!entry) return false;
+          const run = parse<WorkflowRun>(kvValueToString(entry.value));
+          if (!isTerminalWorkflowRunStatus(run.status)) return true;
+          const terminalSlot = await firstTerminalEventSlot(effectiveRunId);
+          return terminalSlot === null || terminalSlot > slot;
+        },
+      );
+      if (appended === null) {
+        throw new RunExpiredError(
+          `Cannot deliver hook on run "${effectiveRunId}" that reached a terminal state`,
+        );
+      }
+      storedEvent = appended;
+    } else {
+      storedEvent = await appendEvent(eventBody);
+    }
     const parsed = EventSchema.parse(storedEvent);
 
     // Preload all events for run_started to reduce TTFB

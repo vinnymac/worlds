@@ -3,12 +3,18 @@ import {
   EntityConflictError,
   HookNotFoundError,
   RunExpiredError,
+  RunNotSupportedError,
   TooEarlyError,
   WorkflowRunNotFoundError,
   WorkflowWorldError,
 } from '@workflow/errors';
 import { asEventRequest, expectEventType } from '@fantasticfour/testing';
-import { AttributeValidationError, eventIdToSlot, slotToEventId } from '@workflow/world';
+import {
+  AttributeValidationError,
+  eventIdToSlot,
+  slotToEventId,
+  SPEC_VERSION_MAX_SUPPORTED,
+} from '@workflow/world';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createStorage } from '../src/storage.js';
 import { clearMockData, createMockEnv } from '../src/test-mocks.js';
@@ -1926,6 +1932,26 @@ describe('Storage (Cloudflare Durable Objects integration)', () => {
       await expect(
         storage.runs.experimentalSetAttributes!('wrun_missing', [{ key: 'a', value: '1' }]),
       ).rejects.toSatisfy((error) => WorkflowRunNotFoundError.is(error));
+    });
+
+    it('experimentalSetAttributes refuses a run stamped beyond the supported spec', async () => {
+      const created = await storage.events.create(null, {
+        eventType: 'run_created',
+        specVersion: SPEC_VERSION_MAX_SUPPORTED + 1,
+        eventData: {
+          deploymentId: 'test-deployment',
+          workflowName: 'future-spec-workflow',
+          input: [],
+        },
+      });
+      const runId = created.run!.runId;
+
+      await expect(
+        storage.runs.experimentalSetAttributes!(runId, [{ key: 'k', value: 'v' }]),
+      ).rejects.toSatisfy((error) => RunNotSupportedError.is(error));
+
+      const fetched = await storage.runs.get(runId);
+      expect(fetched.attributes ?? {}).not.toHaveProperty('k');
     });
   });
 

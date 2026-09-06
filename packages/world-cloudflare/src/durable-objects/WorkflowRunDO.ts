@@ -2,6 +2,8 @@ import { DurableObject } from 'cloudflare:workers';
 import type { AttributeChange, Event, Hook, Step, WorkflowRun } from '@workflow/world';
 import {
   applyAttributeChanges,
+  requiresNewerWorld,
+  SPEC_VERSION_CURRENT,
   validateAttributeChanges,
   WorkflowRunSchema,
 } from '@workflow/world';
@@ -20,7 +22,8 @@ import { compact } from '../util.js';
 /** Structured outcome for setAttributes; typed errors do not survive RPC. */
 export type SetAttributesOutcome =
   | { ok: true; attributes: Record<string, string> }
-  | { ok: false; code: 'RUN_NOT_FOUND' | 'ATTRIBUTE_INVALID'; message: string };
+  | { ok: false; code: 'RUN_NOT_FOUND' | 'ATTRIBUTE_INVALID'; message: string }
+  | { ok: false; code: 'RUN_NOT_SUPPORTED'; message: string; runSpecVersion: number };
 
 /**
  * Current schema version for DO storage.
@@ -139,6 +142,16 @@ export class WorkflowRunDO extends DurableObject {
       const run = await txn.get<WorkflowRun>('run');
       if (!run) {
         return { ok: false as const, code: 'RUN_NOT_FOUND' as const, message: 'Run not found' };
+      }
+      // Same newer-spec refusal as applyEvent: this world must not mutate a
+      // run it cannot fully read.
+      if (run.specVersion !== undefined && requiresNewerWorld(run.specVersion)) {
+        return {
+          ok: false as const,
+          code: 'RUN_NOT_SUPPORTED' as const,
+          message: `Run requires a newer world (run specVersion ${run.specVersion}, world ${SPEC_VERSION_CURRENT})`,
+          runSpecVersion: run.specVersion,
+        };
       }
       try {
         validateAttributeChanges(changes, {

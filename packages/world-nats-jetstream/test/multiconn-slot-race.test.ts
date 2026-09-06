@@ -9,6 +9,7 @@
  * uniqueness rules: slots 1..N with no holes and no duplicates.
  */
 import { GenericContainer, type StartedTestContainer } from 'testcontainers';
+import { HookNotFoundError, RunExpiredError } from '@workflow/errors';
 import { eventIdToSlot } from '@workflow/world';
 import { afterAll, beforeAll, describe, expect, it, test } from 'vitest';
 import { createWorld } from '../src/index.js';
@@ -74,4 +75,60 @@ describe('Multi-connection slot allocation race', () => {
     // run_created + run_started + 24 step_created, dense from 1, no dupes.
     expect(slots).toEqual(Array.from({ length: 26 }, (_, i) => i + 1));
   }, 60_000);
+
+  it('racing hook_received against run_completed never lands a delivery behind the terminal event', async () => {
+    for (let i = 0; i < 10; i++) {
+      const created = await worldA.events.create(null, {
+        eventType: 'run_created',
+        eventData: { deploymentId: 'test-deployment', workflowName: 'mc-hook-race', input: [] },
+      });
+      const runId = created.run!.runId;
+      await worldA.events.create(runId, { eventType: 'run_started' });
+      const hookId = `mc-hook-${i}`;
+      await worldA.events.create(runId, {
+        eventType: 'hook_created',
+        correlationId: hookId,
+        eventData: { token: `mc-token-${i}` },
+      });
+
+      const [receivedResult, completedResult] = await Promise.allSettled([
+        worldA.events.create(runId, {
+          eventType: 'hook_received',
+          correlationId: hookId,
+          eventData: { payload: [] },
+        }),
+        worldB.events.create(runId, { eventType: 'run_completed', eventData: { output: [] } }),
+      ]);
+      expect(completedResult.status).toBe('fulfilled');
+
+      const log = await worldA.events.list({
+        runId,
+        pagination: { sortOrder: 'asc', limit: 100 },
+      });
+      const completedEvent = log.data.find((e) => e.eventType === 'run_completed');
+      if (!completedEvent) throw new Error(`iteration ${i}: run_completed missing from log`);
+      const completedSlot = eventIdToSlot(completedEvent.eventId);
+      const receivedEvents = log.data.filter((e) => e.eventType === 'hook_received');
+
+      if (receivedResult.status === 'fulfilled') {
+        const receivedEvent = receivedResult.value.event;
+        if (!receivedEvent) throw new Error(`iteration ${i}: delivery carried no event`);
+        const receivedSlot = eventIdToSlot(receivedEvent.eventId);
+        expect(
+          receivedSlot,
+          `iteration ${i}: hook_received landed after the terminal event`,
+        ).toBeLessThan(completedSlot ?? Number.NEGATIVE_INFINITY);
+        expect(receivedEvents).toHaveLength(1);
+      } else {
+        const err = receivedResult.reason as Error;
+        expect(
+          RunExpiredError.is(err) || HookNotFoundError.is(err),
+          `iteration ${i}: unexpected rejection ${String(err)}`,
+        ).toBe(true);
+        expect(receivedEvents, `iteration ${i}: refused delivery left an event row`).toHaveLength(
+          0,
+        );
+      }
+    }
+  }, 120_000);
 });

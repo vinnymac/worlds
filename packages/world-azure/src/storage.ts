@@ -1325,18 +1325,17 @@ export function createStorage(config: CosmosStorageConfig): Storage {
    */
   async function reportSkippedSlots(
     result: EventResult,
-    askedFor: number,
+    askedForRaw: number,
     resolveData: ResolveData,
   ): Promise<EventResult> {
     if (!result.event) {
       return result;
     }
+    // Deliberate divergence from world-local, which suppresses the report for
+    // eventCount 0: an empty snapshot still deserves the full span. Negatives clamp to 0.
+    const askedFor = Math.max(askedForRaw, FIRST_EVENT_SLOT - 1);
     const committedSlot = eventIdToSlot(result.event.eventId);
-    if (
-      committedSlot === null ||
-      askedFor < FIRST_EVENT_SLOT - 1 ||
-      committedSlot <= askedFor + 1
-    ) {
+    if (committedSlot === null || committedSlot <= askedFor + 1) {
       return result;
     }
     const span = committedSlot - askedFor - 1;
@@ -1901,9 +1900,50 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         );
         return { event: toEvent(eventDoc, resolveData), step };
       }
+      case 'hook_received': {
+        // Delivery fence: the run doc rides the batch behind its etag, so a
+        // run racing into a terminal state 412s the commit instead of letting
+        // the delivery land behind the terminal event. The re-read then
+        // refuses with RunExpiredError, matching world-postgres.
+        let lastError: unknown;
+        for (let attempt = 0; attempt < MAX_TRANSITION_ATTEMPTS; attempt++) {
+          const doc = attempt === 0 ? runDoc : await getRunDoc(effectiveRunId);
+          if (!doc) {
+            throw new WorkflowRunNotFoundError(effectiveRunId);
+          }
+          if (isTerminalWorkflowRunStatus(doc.status as string)) {
+            throw new RunExpiredError(
+              `Cannot deliver hook on run in terminal state "${doc.status}"`,
+            );
+          }
+          try {
+            const eventDoc = await commitEventAtNextSlot(body, () => [
+              {
+                operationType: BulkOperationType.Replace,
+                id: doc.id as string,
+                ...(typeof doc._etag === 'string' && { ifMatch: doc._etag }),
+                resourceBody: toResourceBody(doc),
+              },
+            ]);
+            return { event: toEvent(eventDoc, resolveData) };
+          } catch (error: unknown) {
+            if (isWrappedBatchError(error) || isPreconditionFailedError(error)) {
+              lastError = error;
+              continue;
+            }
+            throw error;
+          }
+        }
+        throw (
+          lastError ??
+          new WorkflowWorldError(`Concurrent update contention on run "${effectiveRunId}"`, {
+            status: 500,
+          })
+        );
+      }
       default: {
-        // hook_received (and any future event-only types): store the event;
-        // no entity mutation needed at the storage level.
+        // Any future event-only types: store the event; no entity mutation
+        // needed at the storage level.
         const eventDoc = await commitEventAtNextSlot(body);
         return { event: toEvent(eventDoc, resolveData) };
       }
@@ -2012,6 +2052,12 @@ export function createStorage(config: CosmosStorageConfig): Storage {
           const doc = await getRunDoc(runId);
           if (!doc) {
             throw new WorkflowRunNotFoundError(runId);
+          }
+          // Same newer-spec refusal as the event path: this world must not
+          // mutate a run it cannot fully read.
+          const runSpecVersion = doc.specVersion as number | undefined;
+          if (runSpecVersion !== undefined && requiresNewerWorld(runSpecVersion)) {
+            throw new RunNotSupportedError(runSpecVersion, SPEC_VERSION_CURRENT);
           }
           const existingAttributes = (doc.attributes ?? {}) as Record<string, string>;
           validateAttributeChanges(changes, {

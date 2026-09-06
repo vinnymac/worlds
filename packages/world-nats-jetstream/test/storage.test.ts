@@ -1,6 +1,11 @@
 import { GenericContainer, type StartedTestContainer } from 'testcontainers';
 import type { WorkflowRun, Step } from '@workflow/world';
-import { eventIdToSlot, slotToEventId, SPEC_VERSION_CURRENT } from '@workflow/world';
+import {
+  eventIdToSlot,
+  slotToEventId,
+  SPEC_VERSION_CURRENT,
+  SPEC_VERSION_MAX_SUPPORTED,
+} from '@workflow/world';
 import { connect } from '@nats-io/transport-node';
 import { jetstream } from '@nats-io/jetstream';
 import { Kvm } from '@nats-io/kv';
@@ -1102,6 +1107,39 @@ describe('Storage (NATS JetStream integration)', () => {
       expect(uncounted.event?.eventId).toBe(slotToEventId(4));
     });
 
+    it('reports the full span for eventCount 0 and clamps negatives to 0', async () => {
+      const run = await createRun();
+      await world.events.create(run.runId, { eventType: 'run_started' });
+
+      // Log holds slots 1..2. An empty snapshot (eventCount 0) still gets
+      // the report: deliberate divergence from world-local's suppression.
+      const zero = await world.events.create(
+        run.runId,
+        {
+          eventType: 'wait_created',
+          correlationId: 'wait-zero-count',
+          eventData: { resumeAt: new Date(Date.now() + 60_000) },
+        },
+        { eventCount: 0 },
+      );
+      expect(zero.event?.eventId).toBe(slotToEventId(3));
+      expect(zero.events?.map((e) => e.eventId)).toEqual([slotToEventId(1), slotToEventId(2)]);
+      expect(zero.cursor).toBeNull();
+      expect(zero.hasMore).toBe(false);
+
+      const negative = await world.events.create(
+        run.runId,
+        { eventType: 'wait_completed', correlationId: 'wait-zero-count', eventData: {} },
+        { eventCount: -3 },
+      );
+      expect(negative.event?.eventId).toBe(slotToEventId(4));
+      expect(negative.events?.map((e) => e.eventId)).toEqual([
+        slotToEventId(1),
+        slotToEventId(2),
+        slotToEventId(3),
+      ]);
+    });
+
     it('returns the delta after sinceCursor on the create response', async () => {
       const run = await createRun();
       await world.events.create(run.runId, { eventType: 'run_started' });
@@ -1119,6 +1157,43 @@ describe('Storage (NATS JetStream integration)', () => {
       expect(result.cursor).toBe(slotToEventId(3));
       expect(result.hasMore).toBe(false);
     });
+  });
+
+  describe('experimentalSetAttributes spec guard', () => {
+    it('refuses a run stamped beyond the supported spec', async () => {
+      const runId = `wrun_${ulid()}`;
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const kvm = new Kvm(jetstream(nc));
+        const runsBucket = await kvm.create('test_runs', { history: 10 });
+        const now = new Date();
+        await runsBucket.create(
+          runId,
+          stringify({
+            runId,
+            deploymentId: 'test-deployment',
+            workflowName: 'future-spec-flow',
+            specVersion: SPEC_VERSION_MAX_SUPPORTED + 1,
+            status: 'running',
+            input: [],
+            createdAt: now,
+            updatedAt: now,
+            startedAt: now,
+          }),
+        );
+        await expect(
+          world.runs.experimentalSetAttributes!(runId, [{ key: 'k', value: 'v' }]),
+        ).rejects.toThrow(/requires spec version/);
+
+        // Nothing was mutated on the stored run entity.
+        const entry = await runsBucket.get(runId);
+        if (!entry) throw new Error('run entity vanished');
+        const stored = parse<WorkflowRun>(new TextDecoder().decode(entry.value));
+        expect(stored.attributes).toBeUndefined();
+      } finally {
+        await nc.close();
+      }
+    }, 30_000);
   });
 
   describe('Streamer', () => {

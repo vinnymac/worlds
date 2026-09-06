@@ -315,6 +315,9 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           if (outcome.code === 'RUN_NOT_FOUND') {
             throw new WorkflowRunNotFoundError(runId);
           }
+          if (outcome.code === 'RUN_NOT_SUPPORTED') {
+            throw new RunNotSupportedError(outcome.runSpecVersion, SPEC_VERSION_CURRENT);
+          }
           throw new AttributeValidationError(outcome.message);
         }
         return { attributes: outcome.attributes };
