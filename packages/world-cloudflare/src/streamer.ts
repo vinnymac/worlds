@@ -18,7 +18,8 @@ export interface CloudflareStreamerConfig {
  * protocol.
  */
 export interface StreamDOStub {
-  writeChunk(data: Uint8Array): Promise<number>;
+  /** Returns the chunk index, or `null` when the stream is already closed. */
+  writeChunk(data: Uint8Array): Promise<number | null>;
   closeStream(): Promise<void>;
   getChunks(params: {
     startIndex: number;
@@ -73,18 +74,27 @@ export function createStreamer(config: CloudflareStreamerConfig): Streamer {
     return typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk;
   }
 
+  /** Write one chunk, converting the DO's closed-stream sentinel into the
+   * thrown error (thrown here so no exception crosses the RPC boundary). */
+  async function writeChunkOrThrow(stub: StreamDOStub, chunk: string | Uint8Array): Promise<void> {
+    const index = await stub.writeChunk(toBytes(chunk));
+    if (index === null) {
+      throw new Error('Cannot write to a closed stream');
+    }
+  }
+
   return {
     streams: {
       async write(runId: string, name: string, chunk: string | Uint8Array) {
         await registerStreamForRun(runId, name);
-        await getStreamDO(name).writeChunk(toBytes(chunk));
+        await writeChunkOrThrow(getStreamDO(name), chunk);
       },
 
       async writeMulti(runId: string, name: string, chunks: (string | Uint8Array)[]) {
         await registerStreamForRun(runId, name);
         const stub = getStreamDO(name);
         for (const chunk of chunks) {
-          await stub.writeChunk(toBytes(chunk));
+          await writeChunkOrThrow(stub, chunk);
         }
       },
 

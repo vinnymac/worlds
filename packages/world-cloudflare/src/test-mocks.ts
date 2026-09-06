@@ -279,9 +279,10 @@ class MockStreamDOStub {
   private closed = false;
   private registry = new Set<string>();
 
-  async writeChunk(data: Uint8Array): Promise<number> {
+  async writeChunk(data: Uint8Array): Promise<number | null> {
+    // Sentinel contract shared with the real StreamDO: null = closed.
     if (this.closed) {
-      throw new Error('Cannot write to a closed stream');
+      return null;
     }
     this.chunks.push(data);
     return this.chunks.length - 1;
