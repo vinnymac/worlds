@@ -1,0 +1,441 @@
+import { execSync } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { asEventRequest } from '@fantasticfour/testing';
+import { PostgreSqlContainer } from '@testcontainers/postgresql';
+import { HookNotFoundError, RunExpiredError } from '@workflow/errors';
+import type { WorkflowRun } from '@workflow/world';
+import { eventIdToSlot, slotToEventId } from '@workflow/world';
+import postgres from 'postgres';
+import { ulid } from 'ulid';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
+import { createClient } from '../src/drizzle/index.js';
+import { createRunUpdateSubscriber } from '../src/notify.js';
+import { createEventsStorage, createRunsStorage } from '../src/storage.js';
+
+type EventsStorage = ReturnType<typeof createEventsStorage>;
+
+/** First five-char SQLSTATE found on the error or its cause chain. */
+function pgCode(err: unknown): string | undefined {
+  let e = err as { code?: unknown; cause?: unknown } | undefined;
+  while (e) {
+    if (typeof e.code === 'string' && /^[0-9A-Z]{5}$/.test(e.code)) return e.code;
+    e = e.cause as typeof e;
+  }
+  return undefined;
+}
+
+async function createRun(events: EventsStorage, runId?: string): Promise<WorkflowRun> {
+  const result = await events.create(runId ?? null, {
+    eventType: 'run_created',
+    eventData: { deploymentId: 'audit-deploy', workflowName: 'audit-wf', input: [] },
+  });
+  if (!result.run) throw new Error('Expected run to be created');
+  return result.run;
+}
+
+describe('Adversarial audit (Postgres integration)', () => {
+  if (process.platform === 'win32') {
+    test.skip('skipped on Windows since it relies on a docker container', () => {});
+    return;
+  }
+
+  let container: Awaited<ReturnType<PostgreSqlContainer['start']>>;
+  let dbUrl: string;
+  let sql: ReturnType<typeof postgres>;
+  let sqlB: ReturnType<typeof postgres>;
+  let drizzle: ReturnType<typeof createClient>;
+  let drizzleB: ReturnType<typeof createClient>;
+  let events: EventsStorage;
+  let eventsB: EventsStorage;
+
+  beforeAll(async () => {
+    container = await new PostgreSqlContainer('postgres:15-alpine').start();
+    dbUrl = container.getConnectionUri();
+    execSync('pnpm db:push', {
+      stdio: 'inherit',
+      cwd: process.cwd(),
+      env: { ...process.env, WORKFLOW_POSTGRES_URL: dbUrl, DATABASE_URL: dbUrl },
+    });
+    sql = postgres(dbUrl);
+    sqlB = postgres(dbUrl);
+    drizzle = createClient(sql);
+    drizzleB = createClient(sqlB);
+    events = createEventsStorage(drizzle);
+    eventsB = createEventsStorage(drizzleB);
+  }, 180_000);
+
+  beforeEach(async () => {
+    await sql`TRUNCATE TABLE workflow.workflow_events, workflow.workflow_event_slots, workflow.workflow_steps, workflow.workflow_hooks, workflow.workflow_waits, workflow.workflow_runs, workflow.workflow_stream_chunks RESTART IDENTITY CASCADE`;
+  });
+
+  afterAll(async () => {
+    await sql?.end({ timeout: 5 });
+    await sqlB?.end({ timeout: 5 });
+    await container?.stop();
+  });
+
+  // Documented boundary (matches world-mysql adversarial test C): an
+  // out-of-band wait_created for a nonexistent run mints a wevt_ ULID; a
+  // later run_created opens slot mode, and nextSlotId's CAST of the ULID
+  // body must crash loudly (22P02) forever rather than misnumber the log.
+  it('A. an event created before its run makes later slot allocation crash loudly, not corrupt', async () => {
+    const runId = `wrun_${ulid()}`;
+    const pre = await events.create(runId, {
+      eventType: 'wait_created',
+      correlationId: 'audit-pre-wait',
+      eventData: { resumeAt: new Date(Date.now() + 60_000) },
+    });
+    expect(pre.event?.eventId.startsWith('wevt_')).toBe(true);
+
+    await createRun(events, runId);
+
+    const rowsBefore =
+      await sql`SELECT id FROM workflow.workflow_events WHERE run_id = ${runId} ORDER BY id`;
+
+    // The wevt_ row sorts above every evnt_ row, so the slot subquery CASTs
+    // the ULID body: 22P02 invalid_text_representation, loudly, every time.
+    for (const corr of ['audit-post-1', 'audit-post-2']) {
+      const err = await events
+        .create(runId, {
+          eventType: 'wait_created',
+          correlationId: corr,
+          eventData: { resumeAt: new Date(Date.now() + 60_000) },
+        })
+        .then(
+          () => null,
+          (e: unknown) => e,
+        );
+      expect(err, 'slot allocation should crash on the ULID row').not.toBeNull();
+      expect(pgCode(err)).toBe('22P02');
+    }
+
+    // Loud, not corrupt: no event row landed, no fabricated slot ids.
+    const rowsAfter =
+      await sql`SELECT id FROM workflow.workflow_events WHERE run_id = ${runId} ORDER BY id`;
+    expect(rowsAfter.map((r) => r.id)).toEqual(rowsBefore.map((r) => r.id));
+  }, 60_000);
+
+  // Density under a real two-connection race: the slot is computed inside
+  // the INSERT with ON CONFLICT DO NOTHING + RETURNING, so 24 concurrent
+  // appends from two raw pg connections must produce slots 2..25 exactly.
+  it('B. concurrent appends from two connections stay dense with no holes or duplicates', async () => {
+    const run = await createRun(events);
+    const writers: Promise<unknown>[] = [];
+    for (let i = 0; i < 12; i++) {
+      writers.push(
+        events.create(run.runId, {
+          eventType: 'step_created',
+          correlationId: `audit-a-${i}`,
+          eventData: { stepName: 'audit-step', input: [] },
+        }),
+      );
+      writers.push(
+        eventsB.create(run.runId, {
+          eventType: 'step_created',
+          correlationId: `audit-b-${i}`,
+          eventData: { stepName: 'audit-step', input: [] },
+        }),
+      );
+    }
+    const settled = await Promise.allSettled(writers);
+    const failures = settled.filter((s) => s.status === 'rejected');
+    expect(failures).toEqual([]);
+
+    const rows =
+      await sql`SELECT id FROM workflow.workflow_events WHERE run_id = ${run.runId} ORDER BY id`;
+    const slots = rows.map((r) => eventIdToSlot(String(r.id)));
+    expect(slots).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
+  }, 60_000);
+
+  describe('waitForTerminalStatus', () => {
+    let runs: ReturnType<typeof createRunsStorage>;
+
+    beforeAll(() => {
+      const subscriber = createRunUpdateSubscriber(sql);
+      runs = createRunsStorage(drizzle, subscriber);
+    });
+
+    it('C1. abort mid-wake returns the latest snapshot promptly instead of hanging', async () => {
+      process.env.WORKFLOW_POSTGRES_RUN_STATUS_POLL_INTERVAL_MS = '60000';
+      try {
+        const run = await createRun(events);
+        const controller = new AbortController();
+        const wait = runs.waitForTerminalStatus?.(run.runId, {
+          timeoutMs: 30_000,
+          signal: controller.signal,
+        });
+        await delay(300);
+        const t0 = Date.now();
+        controller.abort();
+        const result = await wait;
+        expect(Date.now() - t0).toBeLessThan(2_000);
+        expect(result?.status).toBe('pending');
+      } finally {
+        delete process.env.WORKFLOW_POSTGRES_RUN_STATUS_POLL_INTERVAL_MS;
+      }
+    }, 40_000);
+
+    it('C2. two waiters on the same run both wake on the NOTIFY, not the backstop', async () => {
+      process.env.WORKFLOW_POSTGRES_RUN_STATUS_POLL_INTERVAL_MS = '60000';
+      try {
+        const run = await createRun(events);
+        const w1 = runs.waitForTerminalStatus?.(run.runId, { timeoutMs: 30_000 });
+        const w2 = runs.waitForTerminalStatus?.(run.runId, { timeoutMs: 30_000 });
+        await delay(300);
+        const t0 = Date.now();
+        await events.create(run.runId, asEventRequest({ eventType: 'run_started' }));
+        await events.create(run.runId, {
+          eventType: 'run_completed',
+          eventData: { output: [] },
+        });
+        const [r1, r2] = await Promise.all([w1, w2]);
+        expect(Date.now() - t0).toBeLessThan(10_000);
+        expect(r1?.status).toBe('completed');
+        expect(r2?.status).toBe('completed');
+      } finally {
+        delete process.env.WORKFLOW_POSTGRES_RUN_STATUS_POLL_INTERVAL_MS;
+      }
+    }, 40_000);
+
+    it('C3. a killed LISTEN connection degrades the waiter to polling instead of hanging', async () => {
+      process.env.WORKFLOW_POSTGRES_RUN_STATUS_POLL_INTERVAL_MS = '500';
+      try {
+        const run = await createRun(events);
+        const wait = runs.waitForTerminalStatus?.(run.runId, { timeoutMs: 20_000 });
+        await delay(500); // let the LISTEN connection establish
+
+        // Kill the backend whose last statement was the LISTEN.
+        const killed = await sqlB`
+          SELECT pg_terminate_backend(pid) AS ok FROM pg_stat_activity
+          WHERE pid <> pg_backend_pid() AND query ILIKE 'listen%'`;
+        expect(killed.length).toBeGreaterThanOrEqual(1);
+        await delay(300);
+
+        const t0 = Date.now();
+        await eventsB.create(run.runId, asEventRequest({ eventType: 'run_started' }));
+        await eventsB.create(run.runId, {
+          eventType: 'run_completed',
+          eventData: { output: [] },
+        });
+        const result = await wait;
+        // The 500ms backstop re-read must carry the waiter home even if the
+        // NOTIFY wake is gone.
+        expect(Date.now() - t0).toBeLessThan(5_000);
+        expect(result?.status).toBe('completed');
+      } finally {
+        delete process.env.WORKFLOW_POSTGRES_RUN_STATUS_POLL_INTERVAL_MS;
+      }
+    }, 40_000);
+  });
+
+  describe('hook_received linearization', () => {
+    async function createRunWithHook(): Promise<{ runId: string; hookId: string }> {
+      const run = await createRun(events);
+      const hookId = `audit-h-${ulid()}`;
+      await events.create(run.runId, {
+        eventType: 'hook_created',
+        correlationId: hookId,
+        eventData: { token: `audit-t-${ulid()}` },
+      });
+      await events.create(run.runId, asEventRequest({ eventType: 'run_started' }));
+      return { runId: run.runId, hookId };
+    }
+
+    it('D1. hook_received blocks on an uncommitted terminal UPDATE and sees the post-commit status', async () => {
+      const { runId, hookId } = await createRunWithHook();
+      let received: Promise<unknown> | undefined;
+      let midTransactionState: unknown;
+      await sql.begin(async (tx) => {
+        await tx`UPDATE workflow.workflow_runs SET status = 'completed', completed_at = now(), updated_at = now() WHERE id = ${runId}`;
+        // The unlocked existence pre-check passes (hook row still there), so
+        // this delivery must park on the FOR UPDATE run-row lock.
+        received = eventsB
+          .create(runId, {
+            eventType: 'hook_received',
+            correlationId: hookId,
+            eventData: { payload: [] },
+          })
+          .then(
+            () => 'delivered',
+            (e: unknown) => e,
+          );
+        midTransactionState = await Promise.race([received, delay(500).then(() => 'blocked')]);
+        // Returning commits the terminal transition.
+      });
+      expect(midTransactionState, 'delivery must wait for the in-flight terminal tx').toBe(
+        'blocked',
+      );
+      const outcome = await received;
+      expect(outcome).toBeInstanceOf(RunExpiredError);
+      // The sealed log stayed sealed: no hook_received row exists.
+      const rows =
+        await sql`SELECT id FROM workflow.workflow_events WHERE run_id = ${runId} AND type = 'hook_received'`;
+      expect(rows.length).toBe(0);
+    }, 60_000);
+
+    it('D2. racing hook_received against run_completed never lands a delivery behind the terminal event', async () => {
+      for (let i = 0; i < 10; i++) {
+        const { runId, hookId } = await createRunWithHook();
+        const [receivedResult, completedResult] = await Promise.allSettled([
+          events.create(runId, {
+            eventType: 'hook_received',
+            correlationId: hookId,
+            eventData: { payload: [] },
+          }),
+          eventsB.create(runId, { eventType: 'run_completed', eventData: { output: [] } }),
+        ]);
+        expect(completedResult.status).toBe('fulfilled');
+        if (receivedResult.status === 'rejected') {
+          const err = receivedResult.reason as Error;
+          expect(
+            err instanceof RunExpiredError || err instanceof HookNotFoundError,
+            `iteration ${i}: unexpected rejection ${String(err)}`,
+          ).toBe(true);
+        } else {
+          const receivedEvent = receivedResult.value.event;
+          if (!receivedEvent) throw new Error('fulfilled hook_received carried no event');
+          const receivedSlot = eventIdToSlot(receivedEvent.eventId);
+          const rows =
+            await sql`SELECT id FROM workflow.workflow_events WHERE run_id = ${runId} AND type = 'run_completed'`;
+          const completedSlot = eventIdToSlot(String(rows[0].id));
+          expect(
+            receivedSlot,
+            `iteration ${i}: hook_received landed after the terminal event`,
+          ).toBeLessThan(completedSlot ?? Number.NEGATIVE_INFINITY);
+        }
+      }
+    }, 120_000);
+
+    it('D3. racing hook_received against hook_disposed keeps the delivery ahead of the disposal or refuses it', async () => {
+      for (let i = 0; i < 10; i++) {
+        const { runId, hookId } = await createRunWithHook();
+        const [receivedResult, disposedResult] = await Promise.allSettled([
+          events.create(runId, {
+            eventType: 'hook_received',
+            correlationId: hookId,
+            eventData: { payload: [] },
+          }),
+          eventsB.create(runId, asEventRequest({ eventType: 'hook_disposed', correlationId: hookId })),
+        ]);
+        expect(disposedResult.status).toBe('fulfilled');
+        if (receivedResult.status === 'fulfilled') {
+          const receivedEvent = receivedResult.value.event;
+          if (!receivedEvent) throw new Error('fulfilled hook_received carried no event');
+          const receivedSlot = eventIdToSlot(receivedEvent.eventId);
+          const rows =
+            await sql`SELECT id FROM workflow.workflow_events WHERE run_id = ${runId} AND type = 'hook_disposed'`;
+          const disposedSlot = eventIdToSlot(String(rows[0].id));
+          expect(
+            receivedSlot,
+            `iteration ${i}: hook_received landed after the disposal`,
+          ).toBeLessThan(disposedSlot ?? Number.NEGATIVE_INFINITY);
+        } else {
+          expect(receivedResult.reason).toBeInstanceOf(HookNotFoundError);
+        }
+      }
+    }, 120_000);
+  });
+
+  // Migration 0007 against a database that already holds 4.x rows: the
+  // legacy run stays readable, its appends stay ULID-numbered, and a fresh
+  // run slots from 1.
+  it('E. migration 0007 upgrades a database with 4.x data in place', async () => {
+    await sql.unsafe('CREATE DATABASE legacy_audit');
+    const legacyUrl = dbUrl.replace(/\/[^/]*$/, '/legacy_audit');
+    const lsql = postgres(legacyUrl, { max: 4 });
+    try {
+      // Provision the pre-v5 schema the way a 4.x deployment would have:
+      // migrations 0000-0006 applied and recorded in the ledger.
+      await lsql.unsafe('CREATE SCHEMA IF NOT EXISTS "workflow"');
+      await lsql.unsafe(
+        'CREATE TABLE IF NOT EXISTS "workflow"."__migrations" ("tag" text PRIMARY KEY, "applied_at" timestamp DEFAULT now() NOT NULL)',
+      );
+      const preV5 = [
+        '0000_cheerful_kylun.sql',
+        '0001_sudden_wilson_fisk.sql',
+        '0002_outbox_and_notify.sql',
+        '0003_events_occurred_at.sql',
+        '0004_hooks_token_unique_stream_run_id.sql',
+        '0005_runs_state_updated_at.sql',
+        '0006_events_entity_creation_unique.sql',
+      ];
+      const migDir = join(process.cwd(), 'src', 'drizzle', 'migrations');
+      for (const file of preV5) {
+        const text = await readFile(join(migDir, file), 'utf8');
+        if (file.startsWith('0006')) {
+          // CONCURRENTLY refuses transaction blocks; statement by statement.
+          const statements = text
+            .split('\n')
+            .filter((line) => !line.trim().startsWith('--'))
+            .join('\n')
+            .split(';')
+            .map((s) => s.trim())
+            .filter((s) => s.length > 0);
+          for (const statement of statements) await lsql.unsafe(statement);
+        } else {
+          await lsql.unsafe(text);
+        }
+        await lsql`INSERT INTO workflow.__migrations (tag) VALUES (${file.replace(/\.sql$/, '')})`;
+      }
+
+      // Seed 4.x-shaped data: a running run with ULID events, a step, a hook.
+      const legacyRunId = `wrun_${ulid()}`;
+      await lsql`INSERT INTO workflow.workflow_runs (id, deployment_id, status, name, input, spec_version, state_updated_at)
+        VALUES (${legacyRunId}, 'legacy-deploy', 'running', 'legacy-wf', '[]'::jsonb, 4, 1)`;
+      const legacyEventIds = [`wevt_${ulid()}`, `wevt_${ulid()}`];
+      await lsql`INSERT INTO workflow.workflow_events (id, type, run_id, payload, spec_version)
+        VALUES (${legacyEventIds[0]}, 'run_created', ${legacyRunId}, ${lsql.json({ deploymentId: 'legacy-deploy', workflowName: 'legacy-wf', input: [] })}, 4),
+               (${legacyEventIds[1]}, 'run_started', ${legacyRunId}, NULL, 4)`;
+      await lsql`INSERT INTO workflow.workflow_steps (run_id, step_id, step_name, status, attempt, input_cbor, spec_version)
+        VALUES (${legacyRunId}, 'legacy-step', 'legacy', 'running', 1, '\\x'::bytea, 4)`;
+      await lsql`INSERT INTO workflow.workflow_hooks (run_id, hook_id, token, owner_id, project_id, environment, spec_version)
+        VALUES (${legacyRunId}, 'legacy-hook', 'legacy-token', '', '', '', 4)`;
+
+      // The upgrade: the real setup CLI must apply exactly 0007 on top.
+      execSync('pnpm db:push', {
+        stdio: 'inherit',
+        cwd: process.cwd(),
+        env: { ...process.env, WORKFLOW_POSTGRES_URL: legacyUrl, DATABASE_URL: legacyUrl },
+      });
+      const tags = await lsql`SELECT tag FROM workflow.__migrations ORDER BY tag`;
+      expect(tags.length).toBe(8);
+      expect(String(tags[7].tag)).toBe('0007_workflow_v5_slots');
+
+      const ldrizzle = createClient(lsql);
+      const lruns = createRunsStorage(ldrizzle);
+      const levents = createEventsStorage(ldrizzle);
+
+      // Seeded legacy run is readable post-migration.
+      const legacyRun = await lruns.get(legacyRunId);
+      expect(legacyRun.workflowName).toBe('legacy-wf');
+      expect(legacyRun.status).toBe('running');
+
+      // Appends to the legacy run stay ULID-numbered (no slot marker row).
+      const appended = await levents.create(legacyRunId, {
+        eventType: 'wait_created',
+        correlationId: 'legacy-wait',
+        eventData: { resumeAt: new Date(Date.now() + 60_000) },
+      });
+      expect(appended.event?.eventId.startsWith('wevt_')).toBe(true);
+      const marker =
+        await lsql`SELECT run_id FROM workflow.workflow_event_slots WHERE run_id = ${legacyRunId}`;
+      expect(marker.length).toBe(0);
+
+      // A fresh run on the migrated database slots from 1.
+      const fresh = await createRun(levents);
+      const freshRows =
+        await lsql`SELECT id FROM workflow.workflow_events WHERE run_id = ${fresh.runId} ORDER BY id`;
+      expect(freshRows.map((r) => String(r.id))).toEqual([slotToEventId(1)]);
+      const second = await levents.create(fresh.runId, {
+        eventType: 'step_created',
+        correlationId: 'fresh-step',
+        eventData: { stepName: 'fresh', input: [] },
+      });
+      expect(second.event?.eventId).toBe(slotToEventId(2));
+    } finally {
+      await lsql.end({ timeout: 5 });
+    }
+  }, 180_000);
+});
