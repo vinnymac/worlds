@@ -4,6 +4,7 @@ import {
   EntityConflictError,
   HookNotFoundError,
   RunExpiredError,
+  RunNotSupportedError,
   TooEarlyError,
   WorkflowRunNotFoundError,
   WorkflowWorldError,
@@ -42,6 +43,7 @@ import {
   isChildEntityCreationEvent,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   slotToEventId,
   stripEventDataRefs,
@@ -73,6 +75,14 @@ const MAX_CREATE_ATTEMPTS = 30;
 function isSlotContentionError(err: unknown): boolean {
   const code = (err as { code?: number }).code;
   return code === 6 || code === 10;
+}
+
+/** Refuse to touch an entity stamped by a newer world: its semantics are
+ * unknown here, so events for it must be rejected, never applied. */
+function assertSpecSupported(specVersion: unknown): void {
+  if (typeof specVersion === 'number' && requiresNewerWorld(specVersion)) {
+    throw new RunNotSupportedError(specVersion, SPEC_VERSION_CURRENT);
+  }
 }
 
 /** Resolve the per-run event ceiling: explicit config, then
@@ -812,6 +822,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             }
 
             const currentRun = runFromDoc(runSnap.data() as FirebaseFirestore.DocumentData);
+            assertSpecSupported(currentRun.specVersion);
 
             // Terminal-state validation: runs cannot transition out of a
             // terminal state.
@@ -950,6 +961,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             throw new WorkflowRunNotFoundError(effectiveRunId);
           }
           const currentRun = runFromDoc(runSnap.data() as FirebaseFirestore.DocumentData);
+          assertSpecSupported(currentRun.specVersion);
           if (isTerminalWorkflowRunStatus(currentRun.status)) {
             throw new EntityConflictError(
               `Cannot set attributes on run in terminal state "${currentRun.status}"`,
@@ -1000,6 +1012,9 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
         result = await runEventTransaction(async (tx, allocator) => {
           const [runSnap, stepSnap] = await tx.getAll(runRef, stepRef);
 
+          if (runSnap.exists) {
+            assertSpecSupported((runSnap.data() as FirebaseFirestore.DocumentData).specVersion);
+          }
           const runStatus = runSnap.exists
             ? String((runSnap.data() as FirebaseFirestore.DocumentData).status)
             : undefined;
@@ -1083,6 +1098,9 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
                   status: 404,
                 });
               }
+              if (runSnap?.exists) {
+                assertSpecSupported((runSnap.data() as FirebaseFirestore.DocumentData).specVersion);
+              }
               const runStatus = runSnap?.exists
                 ? String((runSnap.data() as FirebaseFirestore.DocumentData).status)
                 : undefined;
@@ -1123,6 +1141,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             }
 
             const currentStep = stepFromDoc(stepSnap.data() as FirebaseFirestore.DocumentData);
+            assertSpecSupported(currentStep.specVersion);
 
             // Terminal-state validation: steps cannot be modified once
             // completed or failed. The runtime relies on this to dedupe
@@ -1253,6 +1272,9 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
 
           // A hook_created landing after the terminal transition's
           // cleanup would orphan the token index forever; reject it.
+          if (runSnap.exists) {
+            assertSpecSupported((runSnap.data() as FirebaseFirestore.DocumentData).specVersion);
+          }
           const runStatus = runSnap.exists
             ? String((runSnap.data() as FirebaseFirestore.DocumentData).status)
             : undefined;
@@ -1345,6 +1367,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             throw new HookNotFoundError(correlationId);
           }
           const hookDoc = hookSnap.data() as FirebaseFirestore.DocumentData;
+          assertSpecSupported(hookDoc.specVersion);
 
           const { eventRef, record } = allocator.allocate();
           tx.create(eventRef, record);
@@ -1377,6 +1400,9 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
           if (hookQuery.empty) {
             throw new HookNotFoundError(correlationId);
           }
+          assertSpecSupported(
+            (hookQuery.docs[0].data() as FirebaseFirestore.DocumentData).specVersion,
+          );
           const { eventRef, record } = allocator.allocate();
           tx.create(eventRef, record);
           return { event: stripEventDataRefs(EventSchema.parse(record), resolveData) };
@@ -1401,6 +1427,9 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
         result = await runEventTransaction(async (tx, allocator) => {
           const [runSnap, waitSnap] = await tx.getAll(runRef, waitRef);
 
+          if (runSnap.exists) {
+            assertSpecSupported((runSnap.data() as FirebaseFirestore.DocumentData).specVersion);
+          }
           const runStatus = runSnap.exists
             ? String((runSnap.data() as FirebaseFirestore.DocumentData).status)
             : undefined;
@@ -1460,6 +1489,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             });
           }
           const waitDoc = waitSnap.data() as FirebaseFirestore.DocumentData;
+          assertSpecSupported(waitDoc.specVersion);
           if (waitDoc.status === 'completed') {
             throw new EntityConflictError(`Wait "${correlationId}" already completed`);
           }
