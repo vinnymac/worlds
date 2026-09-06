@@ -202,10 +202,9 @@ describe('Multi-connection slot allocation race', () => {
         expect(waitEvents).toHaveLength(1);
       } else {
         const err = waitResult.reason as Error;
-        expect(
-          RunExpiredError.is(err),
-          `iteration ${i}: unexpected rejection ${String(err)}`,
-        ).toBe(true);
+        expect(RunExpiredError.is(err), `iteration ${i}: unexpected rejection ${String(err)}`).toBe(
+          true,
+        );
         expect(waitEvents, `iteration ${i}: refused completion left an event row`).toHaveLength(0);
       }
     }
