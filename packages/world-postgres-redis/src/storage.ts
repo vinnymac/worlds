@@ -12,6 +12,7 @@ import type {
   CreateEventRequest,
   Event,
   EventResult,
+  GetWorkflowRunParams,
   Hook,
   ListEventsParams,
   ListHooksParams,
@@ -22,11 +23,13 @@ import type {
   StepWithoutData,
   Storage,
   Wait,
+  WaitForTerminalRunStatusParams,
   WorkflowRun,
   WorkflowRunWithoutData,
 } from '@workflow/world';
 import {
   ATTRIBUTE_MAX_PER_RUN,
+  envNumber,
   AttributeValidationError,
   EVENT_ID_BODY_LENGTH,
   EVENT_ID_PREFIX,
@@ -53,10 +56,11 @@ import {
   WaitSchema,
   WorkflowRunSchema,
 } from '@workflow/world';
-import { and, desc, eq, gt, lt, notInArray, type SQL, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, lt, notInArray, type SQL, sql } from 'drizzle-orm';
 import { monotonicFactory } from 'ulid';
 import { type Drizzle, Schema } from './drizzle/index.js';
 import type { SerializedContent } from './drizzle/schema.js';
+import type { RunStatusWaiter } from './notify.js';
 import { compact } from './util.js';
 
 // A drizzle client or an open transaction on one; lets the slot-allocating
@@ -315,7 +319,27 @@ function rowToWait(value: WaitRow): Wait {
   return WaitSchema.parse(compact(value));
 }
 
-export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
+const RUN_STATUS_POLL_INTERVAL_MS = 1_000;
+
+/**
+ * Backstop re-read interval for a terminal-status wait, in ms. Override with
+ * `WORKFLOW_POSTGRES_RUN_STATUS_POLL_INTERVAL_MS`. The NOTIFY wake is what
+ * makes the wait fast; this only bounds how long a lost notification can go
+ * unnoticed.
+ */
+function getRunStatusPollIntervalMs(): number {
+  return envNumber('WORKFLOW_POSTGRES_RUN_STATUS_POLL_INTERVAL_MS', RUN_STATUS_POLL_INTERVAL_MS, {
+    integer: true,
+    min: 1,
+  });
+}
+
+export function createRunsStorage(
+  drizzle: Drizzle,
+  /** LISTEN-backed wake for `waitForTerminalStatus`. Omit it and the wait
+   * still works, purely on its backstop re-read. */
+  runStatusWaiter?: RunStatusWaiter,
+): Storage['runs'] {
   const { runs } = Schema;
   const get = drizzle
     .select()
@@ -324,16 +348,55 @@ export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
     .limit(1)
     .prepare('workflow_runs_get');
 
+  const getRun = (async (id, params) => {
+    const [value] = await get.execute({ id });
+    if (!value) {
+      throw new WorkflowRunNotFoundError(id);
+    }
+    const parsed = rowToRun(value);
+    const resolveData = params?.resolveData ?? 'all';
+    return filterRunData(parsed, resolveData);
+  }) as Storage['runs']['get'];
+
   return {
-    get: (async (id, params) => {
-      const [value] = await get.execute({ id });
-      if (!value) {
-        throw new WorkflowRunNotFoundError(id);
+    get: getRun,
+    /**
+     * Long poll for a terminal run status. Reads the run, and while it is
+     * non-terminal parks on the run-update NOTIFY (bounded by the backstop
+     * re-read interval) before reading again. Returns the latest snapshot
+     * once `timeoutMs` is up, whatever its status, and propagates
+     * WorkflowRunNotFoundError exactly as `get` does.
+     */
+    waitForTerminalStatus: (async (id: string, params?: WaitForTerminalRunStatusParams) => {
+      const deadline = Date.now() + (params?.timeoutMs ?? 0);
+      while (true) {
+        const run = await getRun(id, params);
+        if (isTerminalWorkflowRunStatus(run.status)) return run;
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0 || params?.signal?.aborted) return run;
+        const waitMs = Math.min(remainingMs, getRunStatusPollIntervalMs());
+        if (runStatusWaiter) {
+          await runStatusWaiter.wait(id, waitMs, params?.signal);
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
       }
-      const parsed = rowToRun(value);
+    }) as NonNullable<Storage['runs']['waitForTerminalStatus']>,
+    getMany: (async (ids: readonly string[], params?: GetWorkflowRunParams) => {
+      const uniqueIds = [...new Set(ids)];
+      if (uniqueIds.length === 0) {
+        return [];
+      }
+      const values = await drizzle.select().from(runs).where(inArray(runs.runId, uniqueIds));
       const resolveData = params?.resolveData ?? 'all';
-      return filterRunData(parsed, resolveData);
-    }) as Storage['runs']['get'],
+      const runsById = new Map(
+        values.map((value) => {
+          const parsed = rowToRun(value);
+          return [parsed.runId, filterRunData(parsed, resolveData)];
+        }),
+      );
+      return ids.map((id) => runsById.get(id) ?? null);
+    }) as NonNullable<Storage['runs']['getMany']>,
     list: (async (params) => {
       const limit = params?.pagination?.limit ?? 20;
       const fromCursor = params?.pagination?.cursor;
