@@ -4,13 +4,14 @@ import { MySqlContainer } from '@testcontainers/mysql';
 import { RedisContainer } from '@testcontainers/redis';
 import { EntityConflictError, TooEarlyError } from '@workflow/errors';
 import type { Step, Streamer, WorkflowRun } from '@workflow/world';
-import { eventIdToSlot, FIRST_EVENT_SLOT, slotToEventId } from '@workflow/world';
+import { eventIdToSlot, FIRST_EVENT_SLOT, mintedSpecVersion, slotToEventId } from '@workflow/world';
 import { drizzle } from 'drizzle-orm/mysql2';
 import type { MySql2Database } from 'drizzle-orm/mysql2';
 import { Redis } from 'ioredis';
 import mysql from 'mysql2/promise';
 import type { RowDataPacket } from 'mysql2/promise';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
+import { createWorld } from '../src/index.js';
 import { createQueue } from '../src/queue.js';
 import * as schema from '../src/schema.js';
 import {
@@ -32,6 +33,8 @@ describe('Storage (MySQL + Redis integration)', () => {
   let redisContainer: Awaited<ReturnType<RedisContainer['start']>>;
   let connection: mysql.Connection;
   let pool: mysql.Pool;
+  let dbUrl: string;
+  let redisUrl: string;
   let db: MySql2Database<typeof schema>;
   let redisClient: Redis;
   let runs: ReturnType<typeof createRunsStorage>;
@@ -84,7 +87,7 @@ describe('Storage (MySQL + Redis integration)', () => {
       .withCommand(['--default-authentication-plugin=mysql_native_password'])
       .start();
 
-    const dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main`;
+    dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main`;
     connection = await mysql.createConnection(dbUrl);
 
     await applyMigrations(connection);
@@ -92,9 +95,8 @@ describe('Storage (MySQL + Redis integration)', () => {
     await applyMigrations(connection);
 
     redisContainer = await new RedisContainer('redis:7-alpine').start();
-    redisClient = new Redis(
-      `redis://${redisContainer.getHost()}:${redisContainer.getFirstMappedPort()}`,
-    );
+    redisUrl = `redis://${redisContainer.getHost()}:${redisContainer.getFirstMappedPort()}`;
+    redisClient = new Redis(redisUrl);
 
     // A pool, not the single connection: concurrent drizzle transactions on
     // one connection interleave their BEGINs (an implicit commit each time),
@@ -440,6 +442,21 @@ describe('Storage (MySQL + Redis integration)', () => {
       eventData: { token: 'token-spec-version' },
     });
     expect(hookResult.hook?.specVersion).toBeTypeOf('number');
+  });
+
+  it('stamps created runs with the same spec version the world declares', async () => {
+    // Single source: the declaration and the stamped default both come from
+    // mintedSpecVersion(), so an env-pinned world (WORKFLOW_SEALED_LOG=0)
+    // can never stamp a run above what it advertises.
+    const run = await createRun();
+    expect(run.specVersion).toBe(mintedSpecVersion());
+
+    const world = createWorld({ databaseUrl: dbUrl, redis: redisUrl });
+    try {
+      expect(world.specVersion).toBe(run.specVersion);
+    } finally {
+      await world.close();
+    }
   });
 
   describe('Terminal transition guards', () => {
