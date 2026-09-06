@@ -56,7 +56,7 @@ import {
   WaitSchema,
   WorkflowRunSchema,
 } from '@workflow/world';
-import { and, desc, eq, gt, inArray, lt, notInArray, type SQL, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, gte, inArray, lt, notInArray, type SQL, sql } from 'drizzle-orm';
 import { monotonicFactory } from 'ulid';
 import { type Drizzle, Schema } from './drizzle/index.js';
 import type { SerializedContent } from './drizzle/schema.js';
@@ -262,8 +262,12 @@ async function reportSkippedSlots(
   askedFor: number,
   resolveData: ResolveData,
 ): Promise<{ events: Event[]; hasMore: boolean } | undefined> {
+  // Deliberate divergence from world-local, which drops the report below
+  // FIRST_EVENT_SLOT: eventCount 0 is a legitimate empty-log snapshot and
+  // must still report the full skipped span. Negatives clamp to 0.
+  const asked = Math.max(0, askedFor);
   const committedSlot = eventIdToSlot(committedEventId);
-  if (committedSlot === null || askedFor < FIRST_EVENT_SLOT || committedSlot <= askedFor + 1) {
+  if (committedSlot === null || committedSlot <= asked + 1) {
     return undefined;
   }
   const rows = await db
@@ -272,7 +276,7 @@ async function reportSkippedSlots(
     .where(
       and(
         eq(Schema.events.runId, runId),
-        gt(Schema.events.eventId, slotToEventId(askedFor)),
+        gte(Schema.events.eventId, slotToEventId(asked + 1)),
         lt(Schema.events.eventId, committedEventId),
       ),
     )
@@ -283,7 +287,7 @@ async function reportSkippedSlots(
   });
   return {
     events,
-    hasMore: events.length < committedSlot - askedFor - 1,
+    hasMore: events.length < committedSlot - asked - 1,
   };
 }
 
@@ -429,12 +433,17 @@ export function createRunsStorage(
       // is the guarded UPDATE below, so the read-update race cannot push the
       // row past the per-run cap.
       const [existing] = await drizzle
-        .select({ attributes: runs.attributes })
+        .select({ attributes: runs.attributes, specVersion: runs.specVersion })
         .from(runs)
         .where(eq(runs.runId, runId))
         .limit(1);
       if (!existing) {
         throw new WorkflowRunNotFoundError(runId);
+      }
+      // Same newer-spec refusal as the event path: a run stamped beyond this
+      // world's spec must not be mutated by an older build.
+      if (typeof existing.specVersion === 'number' && requiresNewerWorld(existing.specVersion)) {
+        throw new RunNotSupportedError(existing.specVersion, SPEC_VERSION_CURRENT);
       }
       validateAttributeChanges(changes, {
         existingKeys: Object.keys(existing.attributes ?? {}),

@@ -17,9 +17,14 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { MySqlContainer } from '@testcontainers/mysql';
 import { RedisContainer } from '@testcontainers/redis';
-import { HookNotFoundError, WorkflowWorldError } from '@workflow/errors';
+import {
+  HookNotFoundError,
+  RunExpiredError,
+  RunNotSupportedError,
+  WorkflowWorldError,
+} from '@workflow/errors';
 import type { Streamer, ValidQueueName, WorkflowRun } from '@workflow/world';
-import { eventIdToSlot, slotToEventId } from '@workflow/world';
+import { eventIdToSlot, slotToEventId, SPEC_VERSION_MAX_SUPPORTED } from '@workflow/world';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/mysql2';
 import type { MySql2Database } from 'drizzle-orm/mysql2';
@@ -336,7 +341,9 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
       const { redis, q } = makeQueue();
       try {
         respond = (d) =>
-          d.attempt === 1 ? { status: 500, body: '{"error":"boom"}' } : { status: 200, body: '{"ok":true}' };
+          d.attempt === 1
+            ? { status: 500, body: '{"error":"boom"}' }
+            : { status: 200, body: '{"ok":true}' };
         await q.start();
         const { messageId } = await q.queue(
           `__wkf_workflow_wrun_${ulid()}` as ValidQueueName,
@@ -455,7 +462,11 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
             type,
             id,
             i === 0
-              ? JSON.stringify({ deploymentId: 'legacy-deploy', workflowName: 'legacy-wf', input: [] })
+              ? JSON.stringify({
+                  deploymentId: 'legacy-deploy',
+                  workflowName: 'legacy-wf',
+                  input: [],
+                })
               : null,
             spec,
           ],
@@ -500,4 +511,103 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
     expect(freshList.data.map((e) => eventIdToSlot(e.eventId))).toEqual([1]);
     expect(freshList.data[0].eventId).toBe(slotToEventId(1));
   }, 90_000);
+
+  it('G. experimentalSetAttributes refuses a run stamped beyond the supported spec', async () => {
+    const run = await createRun();
+    await connection.query(
+      'UPDATE `workflow`.`workflow_runs` SET `spec_version` = ? WHERE `id` = ?',
+      [SPEC_VERSION_MAX_SUPPORTED + 1, run.runId],
+    );
+    await expect(
+      runs.experimentalSetAttributes!(run.runId, [{ key: 'k', value: 'v' }]),
+    ).rejects.toBeInstanceOf(RunNotSupportedError);
+    // Nothing was mutated.
+    const [rows] = await connection.query<RowDataPacket[]>(
+      'SELECT `attributes` FROM `workflow`.`workflow_runs` WHERE `id` = ?',
+      [run.runId],
+    );
+    expect(rows[0].attributes).toEqual({});
+  }, 30_000);
+
+  it('H. bump-and-report at eventCount 0 reports the full skipped span', async () => {
+    const run = await createRun(); // slot 1
+    await events.create(run.runId, {
+      eventType: 'hook_created',
+      correlationId: `audit-h-${ulid()}`,
+      eventData: { token: `audit-t-${ulid()}` },
+    }); // slot 2
+    // eventCount 0 is a legitimate empty-log snapshot: the write lands at
+    // slot 3 and the report must carry slots 1-2, not be suppressed.
+    const third = await events.create(
+      run.runId,
+      {
+        eventType: 'hook_created',
+        correlationId: `audit-h-${ulid()}`,
+        eventData: { token: `audit-t-${ulid()}` },
+      },
+      { eventCount: 0 },
+    );
+    expect(eventIdToSlot(third.event?.eventId ?? '')).toBe(3);
+    expect(third.events?.map((e) => eventIdToSlot(e.eventId))).toEqual([1, 2]);
+    expect(third.hasMore).toBe(false);
+    expect(third.cursor).toBeNull();
+    // A negative snapshot clamps to 0 instead of crashing slot arithmetic.
+    const fourth = await events.create(
+      run.runId,
+      {
+        eventType: 'hook_created',
+        correlationId: `audit-h-${ulid()}`,
+        eventData: { token: `audit-t-${ulid()}` },
+      },
+      { eventCount: -3 },
+    );
+    expect(fourth.events?.map((e) => eventIdToSlot(e.eventId))).toEqual([1, 2, 3]);
+  }, 30_000);
+
+  it('I. hook_received blocks on an uncommitted terminal UPDATE and refuses after commit', async () => {
+    const run = await createRun();
+    const hookId = `audit-h-${ulid()}`;
+    await events.create(run.runId, {
+      eventType: 'hook_created',
+      correlationId: hookId,
+      eventData: { token: `audit-t-${ulid()}` },
+    });
+    const c1 = await mysql.createConnection(dbUrl);
+    try {
+      await c1.beginTransaction();
+      await c1.query(
+        "UPDATE `workflow`.`workflow_runs` SET `status` = 'completed', `completed_at` = NOW(3), `updated_at` = NOW(3) WHERE `id` = ?",
+        [run.runId],
+      );
+      // The unlocked pre-checks pass (run looks live, hook row exists), so
+      // the delivery must park on the run row's FOR UPDATE lock.
+      let state: 'pending' | 'settled' = 'pending';
+      const received = events
+        .create(run.runId, {
+          eventType: 'hook_received',
+          correlationId: hookId,
+          eventData: { payload: [] },
+        })
+        .then(
+          () => 'delivered' as const,
+          (e: unknown) => e,
+        )
+        .finally(() => {
+          state = 'settled';
+        });
+      await new Promise((r) => setTimeout(r, 700));
+      expect(state, 'delivery must wait for the in-flight terminal tx').toBe('pending');
+      await c1.commit();
+      const outcome = await received;
+      expect(outcome).toBeInstanceOf(RunExpiredError);
+      // The sealed log stayed sealed: no hook_received row landed.
+      const [rows] = await connection.query<RowDataPacket[]>(
+        "SELECT `id` FROM `workflow`.`workflow_events` WHERE `run_id` = ? AND `type` = 'hook_received'",
+        [run.runId],
+      );
+      expect(rows).toHaveLength(0);
+    } finally {
+      await c1.destroy();
+    }
+  }, 30_000);
 });
