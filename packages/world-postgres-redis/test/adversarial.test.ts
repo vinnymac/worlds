@@ -4,9 +4,9 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { asEventRequest } from '@fantasticfour/testing';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
-import { HookNotFoundError, RunExpiredError } from '@workflow/errors';
+import { HookNotFoundError, RunExpiredError, RunNotSupportedError } from '@workflow/errors';
 import type { WorkflowRun } from '@workflow/world';
-import { eventIdToSlot, slotToEventId } from '@workflow/world';
+import { eventIdToSlot, slotToEventId, SPEC_VERSION_MAX_SUPPORTED } from '@workflow/world';
 import postgres from 'postgres';
 import { ulid } from 'ulid';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
@@ -49,6 +49,7 @@ describe('Adversarial audit (Postgres integration)', () => {
   let drizzleB: ReturnType<typeof createClient>;
   let events: EventsStorage;
   let eventsB: EventsStorage;
+  let runs: ReturnType<typeof createRunsStorage>;
 
   beforeAll(async () => {
     container = await new PostgreSqlContainer('postgres:15-alpine').start();
@@ -64,6 +65,7 @@ describe('Adversarial audit (Postgres integration)', () => {
     drizzleB = createClient(sqlB);
     events = createEventsStorage(drizzle);
     eventsB = createEventsStorage(drizzleB);
+    runs = createRunsStorage(drizzle);
   }, 180_000);
 
   beforeEach(async () => {
@@ -317,7 +319,10 @@ describe('Adversarial audit (Postgres integration)', () => {
             correlationId: hookId,
             eventData: { payload: [] },
           }),
-          eventsB.create(runId, asEventRequest({ eventType: 'hook_disposed', correlationId: hookId })),
+          eventsB.create(
+            runId,
+            asEventRequest({ eventType: 'hook_disposed', correlationId: hookId }),
+          ),
         ]);
         expect(disposedResult.status).toBe('fulfilled');
         if (receivedResult.status === 'fulfilled') {
@@ -438,4 +443,50 @@ describe('Adversarial audit (Postgres integration)', () => {
       await lsql.end({ timeout: 5 });
     }
   }, 180_000);
+
+  it('F. experimentalSetAttributes refuses a run stamped beyond the supported spec', async () => {
+    const run = await createRun(events);
+    await sql`UPDATE workflow.workflow_runs SET spec_version = ${SPEC_VERSION_MAX_SUPPORTED + 1} WHERE id = ${run.runId}`;
+    await expect(
+      runs.experimentalSetAttributes!(run.runId, [{ key: 'k', value: 'v' }]),
+    ).rejects.toBeInstanceOf(RunNotSupportedError);
+    // Nothing was mutated.
+    const rows = await sql`SELECT attributes FROM workflow.workflow_runs WHERE id = ${run.runId}`;
+    expect(rows[0].attributes ?? {}).toEqual({});
+  }, 30_000);
+
+  it('G. bump-and-report at eventCount 0 reports the full skipped span', async () => {
+    const run = await createRun(events); // slot 1
+    await events.create(run.runId, {
+      eventType: 'hook_created',
+      correlationId: `audit-h-${ulid()}`,
+      eventData: { token: `audit-t-${ulid()}` },
+    }); // slot 2
+    // eventCount 0 is a legitimate empty-log snapshot: the write lands at
+    // slot 3 and the report must carry slots 1-2, not be suppressed.
+    const third = await events.create(
+      run.runId,
+      {
+        eventType: 'hook_created',
+        correlationId: `audit-h-${ulid()}`,
+        eventData: { token: `audit-t-${ulid()}` },
+      },
+      { eventCount: 0 },
+    );
+    expect(eventIdToSlot(third.event?.eventId ?? '')).toBe(3);
+    expect(third.events?.map((e) => eventIdToSlot(e.eventId))).toEqual([1, 2]);
+    expect(third.hasMore).toBe(false);
+    expect(third.cursor).toBeNull();
+    // A negative snapshot clamps to 0 instead of crashing slot arithmetic.
+    const fourth = await events.create(
+      run.runId,
+      {
+        eventType: 'hook_created',
+        correlationId: `audit-h-${ulid()}`,
+        eventData: { token: `audit-t-${ulid()}` },
+      },
+      { eventCount: -3 },
+    );
+    expect(fourth.events?.map((e) => eventIdToSlot(e.eventId))).toEqual([1, 2, 3]);
+  }, 30_000);
 });
