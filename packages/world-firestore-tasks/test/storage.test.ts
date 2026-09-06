@@ -2,8 +2,14 @@ import { setTimeout } from 'node:timers/promises';
 import { Firestore } from '@google-cloud/firestore';
 import type { StartedFirestoreEmulatorContainer } from '@testcontainers/gcloud';
 import { FirestoreEmulatorContainer } from '@testcontainers/gcloud';
+import { RunNotSupportedError } from '@workflow/errors';
 import type { Event } from '@workflow/world';
-import { eventIdToSlot, FIRST_EVENT_SLOT, slotToEventId } from '@workflow/world';
+import {
+  eventIdToSlot,
+  FIRST_EVENT_SLOT,
+  SPEC_VERSION_MAX_SUPPORTED,
+  slotToEventId,
+} from '@workflow/world';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
 import { createStorage } from '../src/storage.js';
 import { FIRESTORE_EMULATOR_IMAGE } from './emulator-image.js';
@@ -1915,6 +1921,91 @@ describe('Storage (Firestore integration)', () => {
       expect(result.events?.map((e) => e.eventType)).toEqual(['step_created', 'hook_created']);
       expect(result.cursor).toBe(result.event?.eventId);
       expect(result.hasMore).toBe(false);
+    });
+  });
+
+  describe('spec version guard', () => {
+    /** Create a run, then stamp it as minted by a newer world. */
+    async function newerWorldRun(): Promise<string> {
+      const run = await createRun({
+        deploymentId: 'test-deployment',
+        workflowName: 'newer-world-workflow',
+        input: [],
+      });
+      await firestore
+        .collection('workflow_runs')
+        .doc(run.runId)
+        .update({ specVersion: SPEC_VERSION_MAX_SUPPORTED + 1 });
+      return run.runId;
+    }
+
+    it('refuses to apply events to a run stamped by a newer world', async () => {
+      const runId = await newerWorldRun();
+
+      await expect(
+        storage.events.create(runId, { eventType: 'run_started' }),
+      ).rejects.toSatisfy((err) => RunNotSupportedError.is(err));
+      await expect(
+        storage.events.create(runId, {
+          eventType: 'step_created',
+          correlationId: 'newer-step',
+          eventData: { stepName: 'newer', input: [] },
+        }),
+      ).rejects.toSatisfy((err) => RunNotSupportedError.is(err));
+      await expect(
+        storage.events.create(runId, {
+          eventType: 'hook_created',
+          correlationId: 'newer-hook',
+          eventData: { token: 'token-newer' },
+        }),
+      ).rejects.toSatisfy((err) => RunNotSupportedError.is(err));
+      await expect(
+        storage.events.create(runId, {
+          eventType: 'wait_created',
+          correlationId: 'newer-wait',
+          eventData: { resumeAt: new Date(Date.now() + 60_000) },
+        }),
+      ).rejects.toSatisfy((err) => RunNotSupportedError.is(err));
+      await expect(
+        storage.events.create(runId, {
+          eventType: 'attr_set',
+          correlationId: 'newer-attr',
+          eventData: { changes: [{ key: 'k', value: 'v' }], writer: { type: 'workflow' } },
+        }),
+      ).rejects.toSatisfy((err) => RunNotSupportedError.is(err));
+
+      // Nothing was appended and no child entity was created.
+      const events = await storage.events.list({ runId });
+      expect(events.data.map((e) => e.eventType)).toEqual(['run_created']);
+      const steps = await storage.steps.list({ runId });
+      expect(steps.data).toHaveLength(0);
+    });
+
+    it('refuses step transitions on a step stamped by a newer world', async () => {
+      const run = await createRun({
+        deploymentId: 'test-deployment',
+        workflowName: 'newer-step-workflow',
+        input: [],
+      });
+      await storage.events.create(run.runId, {
+        eventType: 'step_created',
+        correlationId: 'stamped-step',
+        eventData: { stepName: 'stamped', input: [] },
+      });
+      await firestore
+        .collection('workflow_runs')
+        .doc(run.runId)
+        .collection('steps')
+        .doc('stamped-step')
+        .update({ specVersion: SPEC_VERSION_MAX_SUPPORTED + 1 });
+
+      await expect(
+        storage.events.create(run.runId, {
+          eventType: 'step_completed',
+          correlationId: 'stamped-step',
+          eventData: { result: 'nope' },
+        }),
+      ).rejects.toSatisfy((err) => RunNotSupportedError.is(err));
     });
   });
 
