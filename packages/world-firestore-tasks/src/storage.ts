@@ -1536,7 +1536,8 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
       // ============================================================
       // wait_completed: transition wait to 'completed'; duplicate
       // completions (wakeUpRun racing natural wake) are rejected with
-      // EntityConflictError, which core swallows.
+      // EntityConflictError, which core swallows. Arrivals after the
+      // run's terminal event are refused with RunExpiredError.
       // ============================================================
       case 'wait_completed': {
         if (!correlationId) {
@@ -1547,16 +1548,31 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
         const waitRef = runRef.collection('waits').doc(correlationId);
 
         result = await runEventTransaction(async (tx, allocator) => {
-          const [waitSnap] = await tx.getAll(waitRef);
-          if (!waitSnap.exists) {
+          const [runSnap, waitSnap] = await tx.getAll(runRef, waitRef);
+          const runStatus = runSnap.exists
+            ? String((runSnap.data() as FirebaseFirestore.DocumentData).status)
+            : undefined;
+          const waitDoc = waitSnap.exists
+            ? (waitSnap.data() as FirebaseFirestore.DocumentData)
+            : undefined;
+          if (waitDoc) {
+            assertSpecSupported(waitDoc.specVersion);
+            if (waitDoc.status === 'completed') {
+              throw new EntityConflictError(`Wait "${correlationId}" already completed`);
+            }
+          }
+          // Terminal fence: the run doc is read in the same transaction, so
+          // a completion racing the terminal transition either commits ahead
+          // of it or retries, re-reads, and refuses here.
+          if (runStatus && isTerminalWorkflowRunStatus(runStatus)) {
+            throw new RunExpiredError(
+              `Cannot complete wait on run in terminal state "${runStatus}"`,
+            );
+          }
+          if (!waitDoc) {
             throw new WorkflowWorldError(`Wait "${correlationId}" not found`, {
               status: 404,
             });
-          }
-          const waitDoc = waitSnap.data() as FirebaseFirestore.DocumentData;
-          assertSpecSupported(waitDoc.specVersion);
-          if (waitDoc.status === 'completed') {
-            throw new EntityConflictError(`Wait "${correlationId}" already completed`);
           }
 
           const now = new Date();

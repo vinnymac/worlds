@@ -1286,11 +1286,11 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         );
       }
 
-      // Hook deliveries must never land behind the terminal event; the
-      // commit-time fence below closes the racing window.
-      if (data.eventType === 'hook_received') {
+      // Hook deliveries and wait completions must never land behind the
+      // terminal event; the commit-time fence below closes the racing window.
+      if (data.eventType === 'hook_received' || data.eventType === 'wait_completed') {
         throw new RunExpiredError(
-          `Cannot deliver hook on run in terminal state "${currentRun.status}"`,
+          `Cannot deliver ${data.eventType} on run in terminal state "${currentRun.status}"`,
         );
       }
     }
@@ -2082,7 +2082,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     }
 
     let storedEvent: StoredEventShape;
-    if (data.eventType === 'hook_received') {
+    if (data.eventType === 'hook_received' || data.eventType === 'wait_completed') {
       // Commit-time fence: terminal run events mutate the run entity BEFORE
       // taking their slot, so a non-terminal run read after our commit proves
       // no terminal event sits below the slot just taken. A violating slot is
@@ -2102,7 +2102,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       );
       if (appended === null) {
         throw new RunExpiredError(
-          `Cannot deliver hook on run "${effectiveRunId}" that reached a terminal state`,
+          `Cannot deliver ${data.eventType} on run "${effectiveRunId}" that reached a terminal state`,
         );
       }
       storedEvent = appended;

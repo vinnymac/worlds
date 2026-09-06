@@ -231,6 +231,53 @@ describe('v5 migration audit (Firestore integration)', () => {
     }
   });
 
+  // ATTACK: wait_completed arriving after the run's terminal event must be
+  // refused, both after cleanup deleted the wait and in the pre-cleanup
+  // window where the wait doc still exists.
+  it('wait_completed after a terminal event is refused with RunExpiredError and never lands behind it', async () => {
+    const run = await createRun();
+    await storage.events.create(run.runId, {
+      eventType: 'wait_created',
+      correlationId: 'wait-term',
+      eventData: { resumeAt: new Date(Date.now() + 60_000) },
+    });
+    await storage.events.create(run.runId, {
+      eventType: 'run_completed',
+      eventData: { output: 1 },
+    });
+    const slotsAtTerminal = await eventSlots(run.runId);
+
+    const deliver = () =>
+      storage.events.create(run.runId, {
+        eventType: 'wait_completed',
+        correlationId: 'wait-term',
+      });
+
+    // Terminal cleanup already deleted the wait.
+    await expect(deliver()).rejects.toMatchObject({ name: 'RunExpiredError' });
+
+    // Pre-cleanup window: restore the wait doc as if cleanup had not run yet.
+    const runDoc = await firestore.collection('workflow_runs').doc(run.runId).get();
+    const waitRef = firestore
+      .collection('workflow_runs')
+      .doc(run.runId)
+      .collection('waits')
+      .doc('wait-term');
+    await waitRef.create({
+      waitId: `${run.runId}-wait-term`,
+      runId: run.runId,
+      status: 'waiting',
+      specVersion: runDoc.get('specVersion'),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await expect(deliver()).rejects.toMatchObject({ name: 'RunExpiredError' });
+
+    // The log ends at the terminal event and the wait was not mutated.
+    expect(await eventSlots(run.runId)).toEqual(slotsAtTerminal);
+    expect((await waitRef.get()).get('status')).toBe('waiting');
+  });
+
   // ATTACK 3: newer-spec guard coverage. Control first, then the two
   // suspected holes: the default event case (noop) and
   // experimentalSetAttributes.

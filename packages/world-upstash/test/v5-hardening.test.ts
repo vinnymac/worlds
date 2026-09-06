@@ -14,7 +14,7 @@ import { SPEC_VERSION_CURRENT } from '@workflow/world';
 import { Client } from '@upstash/qstash';
 import { RedisContainer } from '@testcontainers/redis';
 import { Redis } from '@upstash/redis';
-import { EntityConflictError, RunNotSupportedError } from '@workflow/errors';
+import { EntityConflictError, RunExpiredError, RunNotSupportedError } from '@workflow/errors';
 import {
   GenericContainer,
   Network,
@@ -272,6 +272,54 @@ describe('v5 hardening regressions', () => {
       expect(res.status).toBe(500);
       expect(await res.text()).toContain('InvalidQueueEnvelopeError');
       expect(calls).toHaveLength(0);
+    });
+  });
+
+  describe('wait_completed terminal fence', () => {
+    it('refuses a pre-validated wait completion that lost a race to run_completed', async () => {
+      const run = await createRun();
+      await events.create(run.runId, { eventType: 'run_started' });
+      const waitId = 'wait-terminal-race';
+      await events.create(run.runId, {
+        eventType: 'wait_created',
+        correlationId: waitId,
+        eventData: { resumeAt: new Date(Date.now() + 60_000) },
+      });
+
+      // Terminate the run inside the window between the wait's digest read and
+      // its committing EVAL, which is the only window the Lua fence exists for.
+      const waitDigestKey = `${keyPrefix}wait:${run.runId}:${waitId}`;
+      let raced = false;
+      const wrapped = new Proxy(redis, {
+        get(target, prop) {
+          if (prop === 'eval') {
+            return async (script: string, keys: string[], args: unknown[]) => {
+              const result = await target.eval(script, keys, args);
+              if (!raced && Array.isArray(keys) && keys[0] === waitDigestKey) {
+                raced = true;
+                await events.create(run.runId, {
+                  eventType: 'run_completed',
+                  eventData: { output: 'done' },
+                });
+              }
+              return result;
+            };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+        },
+      }) as Redis;
+
+      const racingEvents = createEventsStorage({ redis: wrapped, keyPrefix });
+      await expect(
+        racingEvents.create(run.runId, { eventType: 'wait_completed', correlationId: waitId }),
+      ).rejects.toBeInstanceOf(RunExpiredError);
+
+      expect(raced).toBe(true);
+      const log = await events.list({ runId: run.runId });
+      expect(log.data.at(-1)?.eventType).toBe('run_completed');
+      expect(log.data.some((e) => e.eventType === 'wait_completed')).toBe(false);
+      expect((await runs.get(run.runId)).status).toBe('completed');
     });
   });
 });

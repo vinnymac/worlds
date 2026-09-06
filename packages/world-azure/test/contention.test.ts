@@ -225,6 +225,57 @@ describe.skipIf(IS_WINDOWS)('Contention (real Cosmos DB emulator)', () => {
     }
   }, 240_000);
 
+  it('racing wait_completed against run_completed never lands a completion behind the terminal event', async () => {
+    for (let i = 0; i < 10; i++) {
+      const run = await createRun(`audit-wait-race-${i}`);
+      await storage.events.create(run.runId, { eventType: 'run_started' });
+      const waitId = `audit-race-wait-${i}`;
+      await storage.events.create(run.runId, {
+        eventType: 'wait_created',
+        correlationId: waitId,
+        eventData: { resumeAt: new Date(Date.now() + 60_000) },
+      });
+
+      const [waitResult, completedResult] = await Promise.allSettled([
+        storage.events.create(run.runId, {
+          eventType: 'wait_completed',
+          correlationId: waitId,
+        }),
+        storage.events.create(run.runId, {
+          eventType: 'run_completed',
+          eventData: { output: [] },
+        }),
+      ]);
+      expect(completedResult.status).toBe('fulfilled');
+
+      const page = await storage.events.list({
+        runId: run.runId,
+        pagination: { sortOrder: 'asc', limit: 100 },
+      });
+      const completedEvent = page.data.find((e) => e.eventType === 'run_completed');
+      if (!completedEvent) throw new Error(`iteration ${i}: run_completed missing from log`);
+      const completedSlot = eventIdToSlot(completedEvent.eventId);
+      const waitEvents = page.data.filter((e) => e.eventType === 'wait_completed');
+
+      if (waitResult.status === 'fulfilled') {
+        const waitEvent = waitResult.value.event;
+        if (!waitEvent) throw new Error(`iteration ${i}: completion carried no event`);
+        const waitSlot = eventIdToSlot(waitEvent.eventId);
+        expect(
+          waitSlot,
+          `iteration ${i}: wait_completed landed after the terminal event`,
+        ).toBeLessThan(completedSlot ?? Number.NEGATIVE_INFINITY);
+        expect(waitEvents).toHaveLength(1);
+      } else {
+        const err = waitResult.reason as Error;
+        expect(RunExpiredError.is(err), `iteration ${i}: unexpected rejection ${String(err)}`).toBe(
+          true,
+        );
+        expect(waitEvents, `iteration ${i}: refused completion left an event row`).toHaveLength(0);
+      }
+    }
+  }, 240_000);
+
   it('streams are name-keyed across runs, matching upstream world-local', async () => {
     // Streams are name-keyed to match @workflow/world-local; core derives
     // run-unique names (strm_{runId}_...), so direct World-API consumers

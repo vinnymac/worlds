@@ -549,11 +549,12 @@ async function handleLegacyEvent(
           })
           .returning({ createdAt: Schema.events.createdAt });
 
-      // hook_received guards against a concurrent terminal transition:
-      // FOR UPDATE takes the run row lock, blocking until any in-flight
-      // terminal UPDATE commits, then observes the post-commit status.
+      // hook_received and wait_completed guard against a concurrent terminal
+      // transition: FOR UPDATE takes the run row lock, blocking until any
+      // in-flight terminal UPDATE commits, then observes the post-commit
+      // status.
       const [insertedEvent] =
-        data.eventType === 'hook_received'
+        data.eventType === 'hook_received' || data.eventType === 'wait_completed'
           ? await drizzle.transaction(async (tx) => {
               const [runRow] = await tx
                 .select({ status: Schema.runs.status })
@@ -642,13 +643,6 @@ export function createEventsStorage(
     )
     .limit(1)
     .prepare('events_get_hook_created_for_run_correlation');
-
-  const getWaitForValidation = drizzle
-    .select({ status: Schema.waits.status })
-    .from(Schema.waits)
-    .where(eq(Schema.waits.waitId, sql.placeholder('waitId')))
-    .limit(1)
-    .prepare('events_get_wait_for_validation');
 
   const create = (async (
     runId: string | null,
@@ -1590,26 +1584,65 @@ export function createEventsStorage(
       wait = rowToWait(waitValue);
     }
 
-    // Handle wait_completed event: transition wait to 'completed'.
-    // Conditional UPDATE rejects duplicate completions.
+    // Handle wait_completed event: transition wait to 'completed' and append
+    // the event behind the run row lock, mirroring hook_received. A run racing
+    // into a terminal state commits first and this delivery is refused, so a
+    // wait_completed can never land behind the terminal event.
     if (data.eventType === 'wait_completed') {
       const waitId = `${effectiveRunId}-${data.correlationId}`;
-      const [waitValue] = await drizzle
-        .update(Schema.waits)
-        .set({ status: 'completed', completedAt: now })
-        .where(and(eq(Schema.waits.waitId, waitId), eq(Schema.waits.status, 'waiting')))
-        .returning();
-      if (waitValue) {
-        wait = rowToWait(waitValue);
-      } else {
-        const [existing] = await getWaitForValidation.execute({ waitId });
-        if (!existing) {
-          throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, { status: 404 });
+      value = await drizzle.transaction(async (tx) => {
+        const [runRow] = await tx
+          .select({ status: Schema.runs.status })
+          .from(Schema.runs)
+          .where(eq(Schema.runs.runId, effectiveRunId))
+          .for('update')
+          .limit(1);
+        if (!runRow) {
+          throw new WorkflowRunNotFoundError(effectiveRunId);
         }
-        if (existing.status === 'completed') {
-          throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
+        if (isTerminalWorkflowRunStatus(runRow.status)) {
+          throw new RunExpiredError(
+            `Workflow run "${effectiveRunId}" is already in terminal state "${runRow.status}"`,
+          );
         }
-      }
+        // Conditional UPDATE rejects duplicate completions.
+        const [waitValue] = await tx
+          .update(Schema.waits)
+          .set({ status: 'completed', completedAt: now })
+          .where(and(eq(Schema.waits.waitId, waitId), eq(Schema.waits.status, 'waiting')))
+          .returning();
+        if (waitValue) {
+          wait = rowToWait(waitValue);
+        } else {
+          const [existing] = await tx
+            .select({ status: Schema.waits.status })
+            .from(Schema.waits)
+            .where(eq(Schema.waits.waitId, waitId))
+            .limit(1);
+          if (!existing) {
+            throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, { status: 404 });
+          }
+          if (existing.status === 'completed') {
+            throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
+          }
+        }
+        const eventValue = await insertEventRow(tx, {
+          runId: effectiveRunId,
+          eventId: await getEventId(tx),
+          correlationId: data.correlationId,
+          eventType: data.eventType,
+          eventData: storedEventData,
+          occurredAt: params?.occurredAt,
+          specVersion: effectiveSpecVersion,
+        });
+        if (!eventValue) {
+          throw new EntityConflictError(
+            `Event for wait "${data.correlationId}" could not be created`,
+          );
+        }
+        eventId = eventValue.eventId;
+        return { createdAt: eventValue.createdAt, occurredAt: eventValue.occurredAt };
+      }, SLOT_INSERT_TRANSACTION);
     }
 
     try {

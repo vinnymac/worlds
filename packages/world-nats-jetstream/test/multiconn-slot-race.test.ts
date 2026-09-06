@@ -131,4 +131,83 @@ describe('Multi-connection slot allocation race', () => {
       }
     }
   }, 120_000);
+
+  it('racing wait_completed against run_completed never lands a completion behind the terminal event', async () => {
+    // Deterministic arm: delivery on an already-terminal run is refused.
+    {
+      const created = await worldA.events.create(null, {
+        eventType: 'run_created',
+        eventData: { deploymentId: 'test-deployment', workflowName: 'mc-wait-post', input: [] },
+      });
+      const runId = created.run!.runId;
+      await worldA.events.create(runId, { eventType: 'run_started' });
+      await worldA.events.create(runId, {
+        eventType: 'wait_created',
+        correlationId: 'mc-wait-post',
+        eventData: { resumeAt: new Date(Date.now() + 60_000) },
+      });
+      await worldA.events.create(runId, { eventType: 'run_completed', eventData: { output: [] } });
+      await expect(
+        worldB.events.create(runId, {
+          eventType: 'wait_completed',
+          correlationId: 'mc-wait-post',
+          eventData: {},
+        }),
+      ).rejects.toSatisfy((err) => RunExpiredError.is(err));
+      const log = await worldA.events.list({ runId, pagination: { sortOrder: 'asc', limit: 100 } });
+      expect(log.data.filter((e) => e.eventType === 'wait_completed')).toHaveLength(0);
+    }
+
+    for (let i = 0; i < 10; i++) {
+      const created = await worldA.events.create(null, {
+        eventType: 'run_created',
+        eventData: { deploymentId: 'test-deployment', workflowName: 'mc-wait-race', input: [] },
+      });
+      const runId = created.run!.runId;
+      await worldA.events.create(runId, { eventType: 'run_started' });
+      const waitId = `mc-wait-${i}`;
+      await worldA.events.create(runId, {
+        eventType: 'wait_created',
+        correlationId: waitId,
+        eventData: { resumeAt: new Date(Date.now() + 60_000) },
+      });
+
+      const [waitResult, completedResult] = await Promise.allSettled([
+        worldA.events.create(runId, {
+          eventType: 'wait_completed',
+          correlationId: waitId,
+          eventData: {},
+        }),
+        worldB.events.create(runId, { eventType: 'run_completed', eventData: { output: [] } }),
+      ]);
+      expect(completedResult.status).toBe('fulfilled');
+
+      const log = await worldA.events.list({
+        runId,
+        pagination: { sortOrder: 'asc', limit: 100 },
+      });
+      const completedEvent = log.data.find((e) => e.eventType === 'run_completed');
+      if (!completedEvent) throw new Error(`iteration ${i}: run_completed missing from log`);
+      const completedSlot = eventIdToSlot(completedEvent.eventId);
+      const waitEvents = log.data.filter((e) => e.eventType === 'wait_completed');
+
+      if (waitResult.status === 'fulfilled') {
+        const waitEvent = waitResult.value.event;
+        if (!waitEvent) throw new Error(`iteration ${i}: completion carried no event`);
+        const waitSlot = eventIdToSlot(waitEvent.eventId);
+        expect(
+          waitSlot,
+          `iteration ${i}: wait_completed landed after the terminal event`,
+        ).toBeLessThan(completedSlot ?? Number.NEGATIVE_INFINITY);
+        expect(waitEvents).toHaveLength(1);
+      } else {
+        const err = waitResult.reason as Error;
+        expect(
+          RunExpiredError.is(err),
+          `iteration ${i}: unexpected rejection ${String(err)}`,
+        ).toBe(true);
+        expect(waitEvents, `iteration ${i}: refused completion left an event row`).toHaveLength(0);
+      }
+    }
+  }, 120_000);
 });

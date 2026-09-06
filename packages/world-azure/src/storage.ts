@@ -949,16 +949,39 @@ export function createStorage(config: CosmosStorageConfig): Storage {
    * Internal: transition a wait entity to completed (called from events.create
    * for wait_completed). Duplicate completions -> EntityConflictError so
    * at-least-once wake-up deliveries never append duplicate wait events.
+   * The run doc rides the batch behind its etag (same fence as hook_received)
+   * so a racing terminal transition 412s; the re-read refuses with
+   * RunExpiredError instead of landing behind the terminal event.
    */
   async function completeWaitFromEvent(
     runId: string,
     correlationId: string,
     body: EventBody,
+    initialRunDoc?: CosmosDoc,
   ): Promise<{ wait: Wait; eventDoc: CosmosDoc }> {
     let lastError: unknown;
     for (let attempt = 0; attempt < MAX_TRANSITION_ATTEMPTS; attempt++) {
+      // Fence before the wait read: terminal cleanup deletes wait docs, so a
+      // post-terminal arrival must refuse as expired, not as wait-not-found.
+      const fencedRunDoc = attempt === 0 && initialRunDoc ? initialRunDoc : await getRunDoc(runId);
+      if (!fencedRunDoc) {
+        throw new WorkflowRunNotFoundError(runId);
+      }
+      if (isTerminalWorkflowRunStatus(fencedRunDoc.status as string)) {
+        throw new RunExpiredError(
+          `Cannot complete wait on run in terminal state "${fencedRunDoc.status}"`,
+        );
+      }
+
       const doc = await readRunPartitionDoc(runId, `wait:${runId}:${correlationId}`);
       if (!doc) {
+        // A miss can mean terminal cleanup already deleted the wait.
+        const recheck = await getRunDoc(runId);
+        if (recheck && isTerminalWorkflowRunStatus(recheck.status as string)) {
+          throw new RunExpiredError(
+            `Cannot complete wait on run in terminal state "${recheck.status}"`,
+          );
+        }
         throw new WorkflowWorldError(`Wait "${correlationId}" not found`, { status: 404 });
       }
       if (doc.status === 'completed') {
@@ -978,6 +1001,12 @@ export function createStorage(config: CosmosStorageConfig): Storage {
             id: doc.id as string,
             ...(typeof doc._etag === 'string' && { ifMatch: doc._etag }),
             resourceBody: toResourceBody(doc),
+          },
+          {
+            operationType: BulkOperationType.Replace,
+            id: fencedRunDoc.id as string,
+            ...(typeof fencedRunDoc._etag === 'string' && { ifMatch: fencedRunDoc._etag }),
+            resourceBody: toResourceBody(fencedRunDoc),
           },
         ]);
       } catch (error: unknown) {
@@ -1718,6 +1747,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
           effectiveRunId,
           correlationId as string,
           body,
+          runDoc,
         );
         return { event: toEvent(eventDoc, resolveData), wait };
       }

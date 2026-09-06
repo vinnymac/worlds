@@ -165,6 +165,43 @@ describe('adversarial v5 surfaces (Redis integration)', () => {
       expect(run.status).toBe('completed');
     });
 
+    it('rejects a pre-validated wait_completed that lost a race to run_completed', async () => {
+      const runId = await createRunningRun();
+      const waitId = 'adv-wait-1';
+      await events.create(runId, {
+        eventType: 'wait_created',
+        correlationId: waitId,
+        eventData: { resumeAt: new Date(Date.now() + 60_000) },
+      });
+
+      // Gate the wait-entity GET inside wait_completed validation.
+      const gate = gatedRedis(redis, (k) => k === `${keyPrefix}wait:${runId}:${waitId}`);
+      const gatedEvents = createEventsStorage({ redis: gate.proxy, keyPrefix });
+
+      gate.arm();
+      const waitAppend = gatedEvents.create(runId, {
+        eventType: 'wait_completed',
+        correlationId: waitId,
+      });
+      await gate.reached(); // validation passed, paused before the commit
+
+      const completed = await events.create(runId, {
+        eventType: 'run_completed',
+        eventData: { output: 'done' },
+      });
+      expect(completed.run?.status).toBe('completed');
+
+      gate.release();
+      // The committing Lua re-reads the run and refuses the stale completion.
+      await expect(waitAppend).rejects.toThrow(/terminal state/);
+
+      const log = await events.list({ runId });
+      expect(log.data.at(-1)?.eventType).toBe('run_completed');
+      expect(log.data.some((e) => e.eventType === 'wait_completed')).toBe(false);
+      const run = await runs.get(runId);
+      expect(run.status).toBe('completed');
+    });
+
     it('still records run_cancelled on an already-cancelled run (idempotent path unaffected)', async () => {
       const runId = await createRunningRun();
       await events.create(runId, { eventType: 'run_cancelled' });
