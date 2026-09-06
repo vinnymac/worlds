@@ -10,7 +10,8 @@ interface MessageEnvelope {
   /** ulid-based id for this message; stable across delivery attempts, which
    * the runtime relies on for the inline-step ownership lease */
   messageId: string;
-  /** original idempotency key (preserved across retries) */
+  /** effective idempotency key (caller's, else the messageId fallback), so
+   * ack and dead-letter release the exact reservation `queue()` took */
   idempotencyKey?: string;
   queueName: ValidQueueName;
   /** 1-indexed attempt counter */
@@ -190,7 +191,7 @@ export function createQueue(
 
     const envelope: MessageEnvelope = {
       messageId,
-      idempotencyKey: opts?.idempotencyKey,
+      idempotencyKey,
       queueName,
       attempt: 1,
       message,

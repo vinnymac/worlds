@@ -40,8 +40,13 @@ export function createWorld(
       ? new Redis(config.redis, { enableAutoPipelining: autoPipelining })
       : new Redis({ enableAutoPipelining: autoPipelining, ...config.redis });
 
-  // Create MySQL connection pool
-  const pool = mysql.createPool(config.databaseUrl);
+  // Create MySQL connection pool. Sized above the default worker concurrency
+  // so queue dispatches do not queue behind the mysql2 default of 10.
+  const pool = mysql.createPool({
+    uri: config.databaseUrl,
+    connectionLimit: config.connectionLimit ?? 25,
+    waitForConnections: true,
+  });
   const db = drizzle(pool, { schema, mode: 'default' });
 
   const queue = createQueue(redis, config);
