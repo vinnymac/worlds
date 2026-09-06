@@ -14,6 +14,7 @@ import {
   type StartedNetwork,
   type StartedTestContainer,
 } from 'testcontainers';
+import { decodeTime, ulid } from 'ulid';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
 import {
   createEventsStorage,
@@ -1015,6 +1016,186 @@ describe('Storage (Upstash Redis integration)', () => {
         'step_created',
       );
       expect(fullEvent.eventData).toEqual({ stepName: 'chargeCard', input: ['card-1'] });
+    });
+  });
+
+  describe('pre-slot (v4) run routing', () => {
+    const indexKeyOf = (runId: string) => `${keyPrefix}events:by_run:${runId}`;
+
+    /** Seed a v4-shaped run raw: entity stamped with a pre-slot specVersion
+     * and a `wevt_` ULID log scored by epoch ms, exactly as 4.x wrote it. */
+    async function seedV4Run(specVersion = 3) {
+      const runId = `wrun_${ulid()}`;
+      const now = new Date();
+      const entity = {
+        runId,
+        deploymentId: 'deploy-v4',
+        workflowName: 'v4-workflow',
+        specVersion,
+        input: [],
+        status: 'running' as const,
+        createdAt: now,
+        updatedAt: now,
+        startedAt: now,
+      };
+      await redis.set(`${keyPrefix}run:${runId}`, JSON.stringify(entity));
+      const seedEvent = async (eventType: string, eventData?: unknown) => {
+        const eventId = `wevt_${ulid()}`;
+        await redis.set(
+          `${keyPrefix}event:${runId}:${eventId}`,
+          JSON.stringify({
+            eventType,
+            runId,
+            eventId,
+            createdAt: new Date(),
+            specVersion,
+            eventData,
+          }),
+        );
+        await redis.zadd(indexKeyOf(runId), {
+          score: decodeTime(eventId.slice('wevt_'.length)),
+          member: eventId,
+        });
+        return eventId;
+      };
+      await seedEvent('run_created', {
+        deploymentId: 'deploy-v4',
+        workflowName: 'v4-workflow',
+        input: [],
+      });
+      await seedEvent('run_started');
+      await seedEvent('step_created', { stepName: 'v4-step', input: [] });
+      return { runId };
+    }
+
+    it.each([2, 3, 5])(
+      'routes appends on a v4 run (specVersion %i) to the legacy wevt_ path',
+      async (specVersion) => {
+        const { runId } = await seedV4Run(specVersion);
+        const before = Date.now();
+        const result = await events.create(runId, {
+          eventType: 'wait_completed',
+          correlationId: 'wait-1',
+        });
+
+        // (a) legacy path: wevt_ id with a sane epoch-ms score
+        expect(result.event!.eventId).toMatch(/^wevt_/);
+        const score = Number(await redis.zscore(indexKeyOf(runId), result.event!.eventId));
+        expect(score).toBeGreaterThanOrEqual(before);
+        expect(score).toBeLessThanOrEqual(Date.now());
+
+        // (b) the log never gains an evnt_ id
+        const members = await redis.zrange<string[]>(indexKeyOf(runId), 0, -1);
+        expect(members).toHaveLength(4);
+        for (const member of members) {
+          expect(member).toMatch(/^wevt_/);
+        }
+      },
+    );
+
+    it('cancels a v4 run via the legacy path without corrupting the log', async () => {
+      const { runId } = await seedV4Run();
+      const result = await events.create(runId, { eventType: 'run_cancelled' });
+      expect(result.run!.status).toBe('cancelled');
+
+      const members = await redis.zrange<string[]>(indexKeyOf(runId), 0, -1);
+      expect(members).toHaveLength(3);
+      for (const member of members) {
+        expect(member).toMatch(/^wevt_/);
+      }
+    });
+
+    it('refuses slot-only event types on a v4 run', async () => {
+      const { runId } = await seedV4Run();
+      await expect(
+        events.create(runId, {
+          eventType: 'step_created',
+          correlationId: 'step-new',
+          eventData: { stepName: 'x', input: [] },
+        }),
+      ).rejects.toThrow(/pre-slot run/);
+
+      const members = await redis.zrange<string[]>(indexKeyOf(runId), 0, -1);
+      expect(members).toHaveLength(3);
+    });
+
+    it('Lua guard refuses a slot append against a ULID log when routing is bypassed', async () => {
+      // step_completed skips the run validation read, so the specVersion
+      // router never sees the run; only the in-script tail guard is left.
+      const { runId } = await seedV4Run();
+      const stepId = 'v4-step-1';
+      const now = new Date();
+      await redis.set(
+        `${keyPrefix}step:${runId}:${stepId}`,
+        JSON.stringify({
+          runId,
+          stepId,
+          stepName: 'v4-step',
+          status: 'running',
+          input: [],
+          attempt: 1,
+          createdAt: now,
+          updatedAt: now,
+          startedAt: now,
+        }),
+      );
+
+      await expect(
+        events.create(runId, {
+          eventType: 'step_completed',
+          correlationId: stepId,
+          eventData: { result: 'done' },
+        }),
+      ).rejects.toThrow(/event log identity conflict/);
+
+      const members = await redis.zrange<string[]>(indexKeyOf(runId), 0, -1);
+      expect(members).toHaveLength(3);
+      for (const member of members) {
+        expect(member).toMatch(/^wevt_/);
+      }
+    });
+
+    it('Lua guard refuses a legacy-mode write against a slot log', async () => {
+      const run = await createRun();
+      // Mis-stamp the entity as pre-slot while the log already holds slot
+      // ids. The REST client auto-deserializes GET, so mutate the object.
+      const stored = await redis.get<Record<string, unknown>>(`${keyPrefix}run:${run.runId}`);
+      await redis.set(
+        `${keyPrefix}run:${run.runId}`,
+        JSON.stringify({ ...stored, specVersion: 3 }),
+      );
+
+      await expect(
+        events.create(run.runId, { eventType: 'wait_completed', correlationId: 'w1' }),
+      ).rejects.toThrow(/refusing to mint a wevt_ id into a slot log/);
+
+      const members = await redis.zrange<string[]>(indexKeyOf(run.runId), 0, -1);
+      for (const member of members) {
+        expect(member).toMatch(/^evnt_/);
+      }
+    });
+
+    it('leaves fresh v5 runs on dense slots from 1', async () => {
+      const run = await createRun();
+      await events.create(run.runId, { eventType: 'run_started' });
+
+      const withScores = await redis.zrange<(string | number)[]>(indexKeyOf(run.runId), 0, -1, {
+        withScores: true,
+      });
+      const ids = withScores.filter((_, i) => i % 2 === 0).map(String);
+      const scores = withScores.filter((_, i) => i % 2 === 1).map(Number);
+      expect(ids.map((id) => eventIdToSlot(id))).toEqual([1, 2]);
+      expect(scores).toEqual([1, 2]);
+    });
+
+    it('refuses to create a new run with a pre-slot specVersion', async () => {
+      await expect(
+        events.create(null, {
+          eventType: 'run_created',
+          specVersion: 3,
+          eventData: { deploymentId: 'deploy-v4', workflowName: 'v4-workflow', input: [] },
+        }),
+      ).rejects.toThrow(/pre-slot specVersion/);
     });
   });
 });
