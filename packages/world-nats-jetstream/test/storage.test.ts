@@ -377,6 +377,52 @@ describe('Storage (NATS JetStream integration)', () => {
         }),
       ).rejects.toMatchObject({ name: 'EntityConflictError' });
     });
+
+    it('leaves the wait untouched when the commit fence refuses the completion', async () => {
+      // The fence can only answer once the slot is taken, so a completion
+      // that loses the race to a terminal transition (or, as staged here, to
+      // TTL compaction of the run entity) is refused after the point where
+      // the wait used to have been flipped already. Entity and log must
+      // still agree: no wait_completed event means no completed wait.
+      const run = await createRun();
+      await world.events.create(run.runId, { eventType: 'run_started' });
+      const correlationId = 'wait-fence-refusal';
+      await world.events.create(run.runId, {
+        eventType: 'wait_created',
+        correlationId,
+        eventData: { resumeAt: new Date(Date.now() + 60_000) },
+      });
+
+      // Drop the run entity so the fence refuses deterministically. The
+      // pre-validation above reads no run and lets wait_completed through.
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const kvm = new Kvm(jetstream(nc));
+        const runsBucket = await kvm.create('test_runs', { history: 10 });
+        const waitsBucket = await kvm.create('test_waits', { history: 1 });
+        await runsBucket.delete(run.runId);
+
+        await expect(
+          world.events.create(run.runId, {
+            eventType: 'wait_completed',
+            correlationId,
+            eventData: {},
+          }),
+        ).rejects.toMatchObject({ name: 'EntityConflictError' });
+
+        const log = await world.events.list({
+          runId: run.runId,
+          pagination: { sortOrder: 'asc', limit: 100 },
+        });
+        expect(log.data.filter((e) => e.eventType === 'wait_completed')).toHaveLength(0);
+
+        const entry = await waitsBucket.get(`${run.runId}.${correlationId}`);
+        if (!entry) throw new Error('wait entity vanished');
+        expect(parse<{ status: string }>(entry.string()).status).toBe('waiting');
+      } finally {
+        await nc.close();
+      }
+    });
   });
 
   describe('Creation-event races', () => {
