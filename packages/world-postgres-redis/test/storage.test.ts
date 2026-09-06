@@ -463,9 +463,9 @@ describe('Storage (Postgres integration)', () => {
     });
 
     it('propagates WorkflowRunNotFoundError', async () => {
-      await expect(runs.waitForTerminalStatus!('wrun_wait_missing', { timeoutMs: 100 })).rejects.toSatisfy(
-        (error) => WorkflowRunNotFoundError.is(error),
-      );
+      await expect(
+        runs.waitForTerminalStatus!('wrun_wait_missing', { timeoutMs: 100 }),
+      ).rejects.toSatisfy((error) => WorkflowRunNotFoundError.is(error));
     });
   });
 

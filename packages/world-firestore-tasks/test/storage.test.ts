@@ -1942,9 +1942,9 @@ describe('Storage (Firestore integration)', () => {
     it('refuses to apply events to a run stamped by a newer world', async () => {
       const runId = await newerWorldRun();
 
-      await expect(
-        storage.events.create(runId, { eventType: 'run_started' }),
-      ).rejects.toSatisfy((err) => RunNotSupportedError.is(err));
+      await expect(storage.events.create(runId, { eventType: 'run_started' })).rejects.toSatisfy(
+        (err) => RunNotSupportedError.is(err),
+      );
       await expect(
         storage.events.create(runId, {
           eventType: 'step_created',

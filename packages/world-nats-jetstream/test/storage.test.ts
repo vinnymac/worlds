@@ -738,9 +738,7 @@ describe('Storage (NATS JetStream integration)', () => {
 
         // Both sides agree on the resolved claim.
         const claimEntry = await claims.get(claimKey);
-        expect(claimEntry && new TextDecoder().decode(claimEntry.value)).toBe(
-          healer.event.eventId,
-        );
+        expect(claimEntry && new TextDecoder().decode(claimEntry.value)).toBe(healer.event.eventId);
       } finally {
         await nc.close();
       }
