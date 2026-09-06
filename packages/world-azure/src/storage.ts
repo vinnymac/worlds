@@ -360,6 +360,12 @@ function deserializeEvent(doc: Record<string, unknown>): Event {
  */
 function deserializeHook(doc: Record<string, unknown>): Hook {
   const data = stripCosmosMetadata(doc);
+  // encodeCbor maps an absent metadata to CBOR null, so decoding it back must
+  // return undefined: core hydrates any defined hook.metadata through devalue
+  // and a null there throws `Invalid input` in getHookByToken.
+  const metadata = data.metadata
+    ? (decodeCbor(convertBuffersToUint8Array(data.metadata)) ?? undefined)
+    : undefined;
   return HookSchema.parse({
     runId: data.runId,
     hookId: data.hookId,
@@ -369,7 +375,7 @@ function deserializeHook(doc: Record<string, unknown>): Hook {
     environment: data.environment || '',
     specVersion: data.specVersion,
     createdAt: fromCosmosTimestamp(data.createdAt) || new Date(),
-    metadata: data.metadata ? decodeCbor(convertBuffersToUint8Array(data.metadata)) : undefined,
+    metadata,
     isWebhook: data.isWebhook,
   });
 }
