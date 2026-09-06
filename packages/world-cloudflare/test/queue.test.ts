@@ -1,6 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { parse, stringify } from '@fantasticfour/shared';
+import { EntityConflictError, RunExpiredError } from '@workflow/errors';
 import type { ValidQueueName } from '@workflow/world';
 import type { Mock } from 'vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -383,6 +384,30 @@ describe('Queue (Cloudflare Queues integration)', () => {
           messageId: 'msg_cloudflare_123',
         }),
       );
+    });
+
+    it('should ack status-less terminal errors (RunExpired / EntityConflict) as permanent', async () => {
+      for (const error of [
+        new RunExpiredError('run already terminal'),
+        new EntityConflictError('duplicate lifecycle event'),
+      ]) {
+        const handler = vi.fn().mockRejectedValue(error);
+        const queueHandler = queue.createQueueHandler('workflow:', handler);
+
+        const response = await queueHandler(
+          envelopeRequest({
+            messageId: `msg_perm_${error.name}`,
+            queueName: 'workflow:test-queue',
+            message: { data: 'test' },
+          }),
+        );
+
+        // These carry no HTTP status upstream; a 500 here would burn the
+        // whole retry budget on a verdict that cannot change.
+        expect(response.status).toBe(200);
+        const body = (await response.json()) as { permanent?: boolean };
+        expect(body.permanent).toBe(true);
+      }
     });
 
     it('should re-send a delayed copy and ack when the handler returns timeoutSeconds', async () => {

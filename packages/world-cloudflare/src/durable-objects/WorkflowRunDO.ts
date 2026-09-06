@@ -209,7 +209,7 @@ export class WorkflowRunDO extends DurableObject {
 
   /**
    * List events with real limit/cursor pagination. Events are keyed by their
-   * monotonic ULID eventId, so storage order == event order.
+   * zero-padded slot eventId, so storage order == slot order.
    */
   async listEvents(params?: {
     limit?: number;

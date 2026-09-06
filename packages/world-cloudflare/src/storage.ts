@@ -211,6 +211,26 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
     return env.WORKFLOW_DB.get(id);
   };
 
+  const runIndexEntry = (runId: string, run: Pick<WorkflowRun, 'createdAt' | 'status'>): string =>
+    JSON.stringify({
+      runId,
+      createdAt: new Date(run.createdAt).toISOString(),
+      status: run.status,
+    });
+
+  /**
+   * Crash repair for the run index, mirroring the hook re-index path in
+   * apply-event.ts: a crash between the DO commit and the KV put leaves a
+   * committed run invisible to runs.list. Re-check on the run's next touch
+   * and complete the partial write.
+   */
+  const ensureRunIndexed = async (runId: string, run: WorkflowRun): Promise<void> => {
+    const key = `run:${run.workflowName}:${runId}`;
+    const existing = await env.WORKFLOW_INDEX.get(key);
+    if (existing !== null) return;
+    await env.WORKFLOW_INDEX.put(key, runIndexEntry(runId, run));
+  };
+
   const parseRun = (run: WorkflowRun): WorkflowRun => WorkflowRunSchema.parse(compact(run));
   const parseStep = (step: Step): Step => StepSchema.parse(compact(step));
   const parseHook = (hook: Hook): Hook => HookSchema.parse(compact(hook));
@@ -351,6 +371,15 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         });
 
         if (!outcome.ok) {
+          // A duplicate run_created is the retry of a create whose KV index
+          // write may have been lost to a crash after the DO commit. Repair
+          // the index before rejecting so the run stays listable.
+          if (outcome.code === 'ENTITY_CONFLICT' && data.eventType === 'run_created') {
+            const existingRun = await stub.getRun();
+            if (existingRun) {
+              await ensureRunIndexed(effectiveRunId, existingRun);
+            }
+          }
           throwOutcomeError(outcome, effectiveRunId, data);
         }
 
@@ -364,13 +393,18 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           kvWrites.push(
             env.WORKFLOW_INDEX.put(
               `run:${outcome.runCreated.workflowName}:${effectiveRunId}`,
-              JSON.stringify({
-                runId: effectiveRunId,
-                createdAt: outcome.runCreated.createdAt.toISOString(),
+              runIndexEntry(effectiveRunId, {
+                createdAt: outcome.runCreated.createdAt,
                 status: 'pending',
               }),
             ),
           );
+        } else if (data.eventType === 'run_started' && outcome.run) {
+          // Every run passes through run_started (first start plus replays),
+          // so this is the natural next touch after a crashed index write:
+          // one KV read here re-completes it. Skipped when runCreated already
+          // queued the put above (resilient bootstrap).
+          kvWrites.push(ensureRunIndexed(effectiveRunId, outcome.run));
         }
         if (outcome.hookToIndex) {
           const serialized = stringify(outcome.hookToIndex);

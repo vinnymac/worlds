@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { WorkflowWorldError } from '@workflow/errors';
+import { EntityConflictError, RunExpiredError, WorkflowWorldError } from '@workflow/errors';
 import { createWorkflowUrl } from '@workflow/utils';
 import { MessageId, type Queue, type QueuePayload, type ValidQueueName } from '@workflow/world';
 import { parse, stringify } from '@fantasticfour/shared';
@@ -21,7 +21,9 @@ function isPermanentError(err: unknown): boolean {
   if (err instanceof WorkflowWorldError && err.status !== undefined) {
     return PERMANENT_ERROR_STATUSES.has(err.status);
   }
-  return false;
+  // Terminal verdicts that carry no HTTP status upstream: the outcome cannot
+  // change on redelivery, so retrying only burns the delivery budget.
+  return EntityConflictError.is(err) || RunExpiredError.is(err);
 }
 
 /** Caps at 60 seconds. */

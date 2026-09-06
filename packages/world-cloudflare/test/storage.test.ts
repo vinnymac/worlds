@@ -1667,6 +1667,56 @@ describe('Storage (Cloudflare Durable Objects integration)', () => {
     });
   });
 
+  describe('run index crash repair', () => {
+    it('re-indexes a committed run on run_started after the KV index write was lost', async () => {
+      const run = await createRun({
+        deploymentId: 'test-deployment',
+        workflowName: 'repair-workflow',
+        input: [],
+      });
+      const key = `run:repair-workflow:${run.runId}`;
+
+      // Simulate the crash window: DO commit landed, KV put did not.
+      await mockEnv.WORKFLOW_INDEX.delete(key);
+      const missing = await storage.runs.list({ workflowName: 'repair-workflow' });
+      expect(missing.data.map((r) => r.runId)).not.toContain(run.runId);
+
+      // The next touch every run makes: run_started repairs the index.
+      await storage.events.create(run.runId, { eventType: 'run_started' });
+
+      expect(await mockEnv.WORKFLOW_INDEX.get(key)).not.toBeNull();
+      const listed = await storage.runs.list({ workflowName: 'repair-workflow' });
+      expect(listed.data.map((r) => r.runId)).toContain(run.runId);
+    });
+
+    it('re-indexes on a duplicate run_created retry before rejecting it', async () => {
+      const run = await createRun({
+        deploymentId: 'test-deployment',
+        workflowName: 'repair-retry-workflow',
+        input: [],
+      });
+      const key = `run:repair-retry-workflow:${run.runId}`;
+      await mockEnv.WORKFLOW_INDEX.delete(key);
+
+      // The caller's retry of the crashed create still rejects as a
+      // duplicate, but completes the partial index write first.
+      await expect(
+        storage.events.create(run.runId, {
+          eventType: 'run_created',
+          eventData: {
+            deploymentId: 'test-deployment',
+            workflowName: 'repair-retry-workflow',
+            input: [],
+          },
+        }),
+      ).rejects.toBeInstanceOf(EntityConflictError);
+
+      expect(await mockEnv.WORKFLOW_INDEX.get(key)).not.toBeNull();
+      const listed = await storage.runs.list({ workflowName: 'repair-retry-workflow' });
+      expect(listed.data.map((r) => r.runId)).toContain(run.runId);
+    });
+  });
+
   describe('sinceCursor delta', () => {
     it('returns the events strictly after the cursor alongside the created event', async () => {
       const run = await createRun({

@@ -40,16 +40,21 @@ export class StreamDO extends DurableObject {
    * Append a chunk. The index is allocated inside the transaction, so
    * concurrent writers can never collide or skip.
    */
-  async writeChunk(data: Uint8Array): Promise<number> {
+  async writeChunk(data: Uint8Array): Promise<number | null> {
+    // `null` = stream already closed. Returned as a sentinel rather than
+    // thrown: an exception crossing the DO RPC boundary is also reported by
+    // workerd as an uncaught rejection, and (as with WorkflowRunDO outcomes)
+    // typed errors would not survive the boundary anyway. The streamer
+    // converts the sentinel into the thrown error.
     return await this.ctx.storage.transaction(async (txn) => {
       const meta = (await txn.get<StreamMeta>(META_KEY)) ?? { count: 0, closed: false };
       if (meta.closed) {
-        throw new Error('Cannot write to a closed stream');
+        return null;
       }
-      const index = meta.count;
-      await txn.put(chunkKey(index), data);
-      await txn.put<StreamMeta>(META_KEY, { count: index + 1, closed: false });
-      return index;
+      const next = meta.count;
+      await txn.put(chunkKey(next), data);
+      await txn.put<StreamMeta>(META_KEY, { count: next + 1, closed: false });
+      return next;
     });
   }
 
