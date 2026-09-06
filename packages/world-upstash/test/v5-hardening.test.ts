@@ -14,7 +14,7 @@ import { SPEC_VERSION_CURRENT } from '@workflow/world';
 import { Client } from '@upstash/qstash';
 import { RedisContainer } from '@testcontainers/redis';
 import { Redis } from '@upstash/redis';
-import { EntityConflictError, RunExpiredError, RunNotSupportedError } from '@workflow/errors';
+import { EntityConflictError, RunNotSupportedError } from '@workflow/errors';
 import {
   GenericContainer,
   Network,
@@ -313,7 +313,9 @@ describe('v5 hardening regressions', () => {
       const racingEvents = createEventsStorage({ redis: wrapped, keyPrefix });
       await expect(
         racingEvents.create(run.runId, { eventType: 'wait_completed', correlationId: waitId }),
-      ).rejects.toBeInstanceOf(RunExpiredError);
+        // EntityConflictError, not RunExpiredError: core's wakeUpRun folds any
+        // other refusal into an AggregateError for the caller.
+      ).rejects.toBeInstanceOf(EntityConflictError);
 
       expect(raced).toBe(true);
       const log = await events.list({ runId: run.runId });

@@ -1537,7 +1537,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
       // wait_completed: transition wait to 'completed'; duplicate
       // completions (wakeUpRun racing natural wake) are rejected with
       // EntityConflictError, which core swallows. Arrivals after the
-      // run's terminal event are refused with RunExpiredError.
+      // run's terminal event are refused the same way.
       // ============================================================
       case 'wait_completed': {
         if (!correlationId) {
@@ -1563,9 +1563,12 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
           }
           // Terminal fence: the run doc is read in the same transaction, so
           // a completion racing the terminal transition either commits ahead
-          // of it or retries, re-reads, and refuses here.
+          // of it or retries, re-reads, and refuses here. EntityConflictError,
+          // not RunExpiredError: core's wakeUpRun counts only
+          // EntityConflictError as a benign refusal and turns anything else
+          // into an AggregateError for the caller.
           if (runStatus && isTerminalWorkflowRunStatus(runStatus)) {
-            throw new RunExpiredError(
+            throw new EntityConflictError(
               `Cannot complete wait on run in terminal state "${runStatus}"`,
             );
           }

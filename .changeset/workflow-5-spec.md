@@ -37,9 +37,16 @@ Breaking changes shared by all worlds:
 Behavior changes worth checking against your callers:
 
 - Deliveries that arrive after a run reaches a terminal status are refused
-  with RunExpiredError. This covers hook_received and wait_completed in every
-  world. Previously several worlds appended these behind the terminal event,
-  which produced an unreadable log rather than an error.
+  rather than appended behind the terminal event, which produced an unreadable
+  log. hook_received is refused with RunExpiredError, matching world-local and
+  world-postgres. wait_completed is refused with EntityConflictError: it is a
+  stricter guard than either reference keeps, and EntityConflictError is the
+  only refusal core's wakeUpRun counts as benign, so waking a run that already
+  ended still returns a stoppedCount instead of raising an AggregateError.
+- hook_disposed is deliberately not fenced. The runtime issues it after a
+  terminal transition by design and the disposal destroys the hook entity
+  before the append, so refusing it would leave a torn hook with no journal
+  entry. Both references append it on terminal runs too.
 - experimentalSetAttributes refuses a run stamped with a newer spec version,
   matching the event path.
 - events.create with eventCount 0 now reports the skipped span instead of

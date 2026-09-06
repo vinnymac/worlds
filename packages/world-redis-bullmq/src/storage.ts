@@ -1867,7 +1867,9 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         };
 
         // The Lua commit re-checks the run status: a completion that lost a
-        // race to a terminal transition is refused, not appended.
+        // race to a terminal transition is refused, not appended. The refusal
+        // is EntityConflictError, the only one core's wakeUpRun treats as
+        // benign rather than folding into an AggregateError for the caller.
         let result: [number, string];
         try {
           result = (await scripts.wfCasCompleteWaitWithEvent(
@@ -1883,7 +1885,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           )) as [number, string];
         } catch (err) {
           if (err instanceof Error && err.message.includes('post-terminal append rejected')) {
-            throw new RunExpiredError(
+            throw new EntityConflictError(
               `Cannot complete wait "${data.correlationId}" on run "${effectiveRunId}" in a terminal state`,
             );
           }
@@ -2255,8 +2257,12 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
 
     // Hook deliveries originate outside the run and can race a terminal
     // transition past the validation reads above; the commit re-checks.
+    // hook_disposed is deliberately NOT fenced: the disposal above already
+    // destroyed the hook entity, so refusing here would strand the teardown
+    // with no journal entry. Both references append it on terminal runs, and
+    // core issues it after terminal transitions by design.
     const storedEvent = await appendEventAtNextSlot(eventBody, {
-      rejectIfRunTerminal: data.eventType === 'hook_received' || data.eventType === 'hook_disposed',
+      rejectIfRunTerminal: data.eventType === 'hook_received',
     });
     const parsed = EventSchema.parse(storedEvent);
 

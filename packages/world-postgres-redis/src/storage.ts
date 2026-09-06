@@ -552,7 +552,9 @@ async function handleLegacyEvent(
       // hook_received and wait_completed guard against a concurrent terminal
       // transition: FOR UPDATE takes the run row lock, blocking until any
       // in-flight terminal UPDATE commits, then observes the post-commit
-      // status.
+      // status. A refused hook delivery is RunExpiredError; a refused wait
+      // completion is EntityConflictError, the only refusal core's wakeUpRun
+      // treats as benign rather than folding into an AggregateError.
       const [insertedEvent] =
         data.eventType === 'hook_received' || data.eventType === 'wait_completed'
           ? await drizzle.transaction(async (tx) => {
@@ -566,6 +568,11 @@ async function handleLegacyEvent(
                 throw new WorkflowRunNotFoundError(runId);
               }
               if (isTerminalWorkflowRunStatus(runRow.status)) {
+                if (data.eventType === 'wait_completed') {
+                  throw new EntityConflictError(
+                    `Cannot complete wait "${data.correlationId}" on run in terminal state "${runRow.status}"`,
+                  );
+                }
                 throw new RunExpiredError(
                   `Workflow run "${runId}" is already in terminal state "${runRow.status}"`,
                 );
@@ -1587,7 +1594,9 @@ export function createEventsStorage(
     // Handle wait_completed event: transition wait to 'completed' and append
     // the event behind the run row lock, mirroring hook_received. A run racing
     // into a terminal state commits first and this delivery is refused, so a
-    // wait_completed can never land behind the terminal event.
+    // wait_completed can never land behind the terminal event. The refusal is
+    // EntityConflictError, the only one core's wakeUpRun treats as benign
+    // rather than folding into an AggregateError for the caller.
     if (data.eventType === 'wait_completed') {
       const waitId = `${effectiveRunId}-${data.correlationId}`;
       value = await drizzle.transaction(async (tx) => {
@@ -1601,8 +1610,8 @@ export function createEventsStorage(
           throw new WorkflowRunNotFoundError(effectiveRunId);
         }
         if (isTerminalWorkflowRunStatus(runRow.status)) {
-          throw new RunExpiredError(
-            `Workflow run "${effectiveRunId}" is already in terminal state "${runRow.status}"`,
+          throw new EntityConflictError(
+            `Cannot complete wait "${data.correlationId}" on run in terminal state "${runRow.status}"`,
           );
         }
         // Conditional UPDATE rejects duplicate completions.

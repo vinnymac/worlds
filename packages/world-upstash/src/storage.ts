@@ -1763,7 +1763,10 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         if (result[0] === -2) {
           // Commit-time terminal fence: the run went terminal after the
           // validation read, so the delivery must not land behind it.
-          throw new RunExpiredError(
+          // EntityConflictError, not RunExpiredError: core's wakeUpRun counts
+          // only EntityConflictError as a benign refusal and turns anything
+          // else into an AggregateError for the caller.
+          throw new EntityConflictError(
             `Cannot complete wait "${data.correlationId}" on run in terminal state "${result[1]}"`,
           );
         }

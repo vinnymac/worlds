@@ -1288,7 +1288,15 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
       // Hook deliveries and wait completions must never land behind the
       // terminal event; the commit-time fence below closes the racing window.
-      if (data.eventType === 'hook_received' || data.eventType === 'wait_completed') {
+      // A refused wait completion is EntityConflictError, the only refusal
+      // core's wakeUpRun treats as benign rather than folding into an
+      // AggregateError for the caller.
+      if (data.eventType === 'wait_completed') {
+        throw new EntityConflictError(
+          `Cannot complete wait "${data.correlationId}" on run in terminal state "${currentRun.status}"`,
+        );
+      }
+      if (data.eventType === 'hook_received') {
         throw new RunExpiredError(
           `Cannot deliver ${data.eventType} on run in terminal state "${currentRun.status}"`,
         );
@@ -2101,6 +2109,11 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         },
       );
       if (appended === null) {
+        if (data.eventType === 'wait_completed') {
+          throw new EntityConflictError(
+            `Cannot complete wait "${data.correlationId}" on run "${effectiveRunId}" that reached a terminal state`,
+          );
+        }
         throw new RunExpiredError(
           `Cannot deliver ${data.eventType} on run "${effectiveRunId}" that reached a terminal state`,
         );

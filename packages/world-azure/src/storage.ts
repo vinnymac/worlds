@@ -914,8 +914,11 @@ export function createStorage(config: CosmosStorageConfig): Storage {
    * for wait_completed). Duplicate completions -> EntityConflictError so
    * at-least-once wake-up deliveries never append duplicate wait events.
    * The run doc rides the batch behind its etag (same fence as hook_received)
-   * so a racing terminal transition 412s; the re-read refuses with
-   * RunExpiredError instead of landing behind the terminal event.
+   * so a racing terminal transition 412s; the re-read refuses instead of
+   * landing behind the terminal event. The refusal is EntityConflictError,
+   * not RunExpiredError: core's wakeUpRun counts only EntityConflictError as
+   * a benign refusal and turns anything else into an AggregateError for the
+   * caller, which waking a run that already ended would hit every time.
    */
   async function completeWaitFromEvent(
     runId: string,
@@ -932,7 +935,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         throw new WorkflowRunNotFoundError(runId);
       }
       if (isTerminalWorkflowRunStatus(fencedRunDoc.status as string)) {
-        throw new RunExpiredError(
+        throw new EntityConflictError(
           `Cannot complete wait on run in terminal state "${fencedRunDoc.status}"`,
         );
       }
@@ -942,7 +945,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         // A miss can mean terminal cleanup already deleted the wait.
         const recheck = await getRunDoc(runId);
         if (recheck && isTerminalWorkflowRunStatus(recheck.status as string)) {
-          throw new RunExpiredError(
+          throw new EntityConflictError(
             `Cannot complete wait on run in terminal state "${recheck.status}"`,
           );
         }
