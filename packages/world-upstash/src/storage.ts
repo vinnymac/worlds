@@ -62,8 +62,6 @@ interface UpstashStorageConfig {
   keyPrefix: string;
   /** See `UpstashWorldConfig.maxEventsPerRun`. */
   maxEventsPerRun?: number;
-  /** See `UpstashWorldConfig.claimTtlSeconds`. */
-  claimTtlSeconds?: number;
 }
 
 /** Max retries for optimistic (compare-and-swap) entity updates. Statuses
@@ -89,29 +87,6 @@ function resolveMaxEventsPerRun(configured: number | undefined): number {
   const raw = process.env.WORKFLOW_MAX_EVENTS;
   const parsed = raw !== undefined ? Number(raw) : Number.NaN;
   return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_EVENTS_PER_RUN;
-}
-
-/** Default TTL for attr_set dedup claim keys: 30 days. */
-const DEFAULT_CLAIM_TTL_SECONDS = 30 * 24 * 60 * 60;
-
-/** Resolve the attr_set claim TTL: explicit config, then
- * `WORKFLOW_UPSTASH_CLAIM_TTL_SECONDS`, then the 30-day default. `0` retains
- * claims forever; anything else must be a non-negative integer. */
-function resolveClaimTtlSeconds(configured: number | undefined): number {
-  const validate = (value: number, source: string): number => {
-    if (!Number.isInteger(value) || value < 0) {
-      throw new TypeError(`${source} must be a non-negative integer, received ${String(value)}`);
-    }
-    return value;
-  };
-  if (configured !== undefined) {
-    return validate(configured, 'claimTtlSeconds');
-  }
-  const raw = process.env.WORKFLOW_UPSTASH_CLAIM_TTL_SECONDS;
-  if (raw !== undefined && raw !== '') {
-    return validate(Number(raw), 'WORKFLOW_UPSTASH_CLAIM_TTL_SECONDS');
-  }
-  return DEFAULT_CLAIM_TTL_SECONDS;
 }
 
 /** Epoch ms encoded in the trailing ULID of a legacy `wevt_<ulid>` event id.
@@ -378,6 +353,45 @@ const LUA_CAS_UPDATE_ENTITY = `
 `;
 
 /**
+ * Atomically apply an attr_set: dedup check, run-entity CAS, and event append
+ * fused in one script, mirroring the hook token claim pattern of
+ * LUA_CREATE_HOOK_WITH_EVENT. The dedup arbiter is the event log itself (the
+ * by-correlation index): a workflow-writer correlationId that already holds
+ * an event is a replay. Because the dedup marker IS the committed event, a
+ * crash can never strand a claim without its apply (the pre-fusion defect),
+ * a CAS mismatch leaves nothing behind so the retry works, and the dedup
+ * lives exactly as long as the log with no TTL to expire.
+ *
+ * KEYS[1] = run key
+ * KEYS[2] = events by run index key
+ * KEYS[3] = events by correlation index key (or placeholder)
+ * ARGV[1] = 'sha1:' + SHA-1 of the expected current run JSON
+ * ARGV[2] = updated run JSON
+ * ARGV[3] = event JSON (placeholder id)
+ * ARGV[4] = placeholder
+ * ARGV[5] = event key prefix
+ * ARGV[6] = has correlation ("1" or "0")
+ * ARGV[7] = dedup by correlation ("1" or "0"; workflow-writer only)
+ * Returns: [-1, ''] when the run doesn't exist, [2, ''] on duplicate,
+ *          [0, ''] on CAS mismatch, [1, eventId] on success
+ */
+const LUA_CAS_ATTR_SET_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
+  local existing = redis.call('GET', KEYS[1])
+  if not existing then
+    return {-1, ''}
+  end
+  if ARGV[7] == '1' and redis.call('ZCARD', KEYS[3]) > 0 then
+    return {2, ''}
+  end
+  if 'sha1:' .. redis.sha1hex(existing) ~= ARGV[1] then
+    return {0, ''}
+  end
+  redis.call('SET', KEYS[1], ARGV[2])
+  local eventId = appendEvent(KEYS[2], ARGV[6] == '1' and KEYS[3] or '', ARGV[5], ARGV[3], ARGV[4])
+  return {1, eventId}
+`;
+
+/**
  * Atomically claim a hook token and create the hook entity, indexes, and
  * creation event. The by-token key is the claim arbiter (SETNX):
  * - A DIFFERENT hookId already owning the token -> cross-run conflict; the
@@ -583,6 +597,11 @@ export function createRunsStorage(config: UpstashStorageConfig): Storage['runs']
       if (!existing) {
         throw new WorkflowRunNotFoundError(runId);
       }
+      // Same version choke point as events.create: never mutate a run whose
+      // spec this World cannot read.
+      if (requiresNewerWorld(existing.value.specVersion)) {
+        throw new RunNotSupportedError(existing.value.specVersion!, SPEC_VERSION_CURRENT);
+      }
       const currentAttributes = existing.value.attributes ?? {};
       validateAttributeChanges(changes, {
         existingKeys: Object.keys(currentAttributes),
@@ -677,7 +696,6 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
   const { redis, keyPrefix } = config;
   const ulid = monotonicFactory();
   const maxEventsPerRun = resolveMaxEventsPerRun(config.maxEventsPerRun);
-  const claimTtlSeconds = resolveClaimTtlSeconds(config.claimTtlSeconds);
 
   // Slot ids are only unique within a run, so every event key and correlation
   // index is scoped by runId.
@@ -702,11 +720,6 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
   const waitKey = (runId: string, correlationId: string) =>
     `${keyPrefix}wait:${runId}:${correlationId}`;
   const waitsIndexKey = (runId: string) => `${keyPrefix}waits:by_run:${runId}`;
-
-  // Dedup claim for workflow-writer attr_set events, keyed by correlationId.
-  // TTL-bounded because nothing else deletes claims and Upstash bills storage.
-  const attrClaimKey = (runId: string, correlationId: string) =>
-    `${keyPrefix}attr_claim:${runId}:${correlationId}`;
 
   /** Batch-fetch events by id in MGETs instead of N sequential GETs. This is
    * the dominant cost of every replay's event-log read under load, since
@@ -1078,14 +1091,19 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       return result;
     }
     const committedSlot = eventIdToSlot(result.event.eventId);
-    if (committedSlot === null || askedFor < FIRST_EVENT_SLOT || committedSlot <= askedFor + 1) {
+    // eventCount 0 is a legitimate empty-log snapshot expecting slot
+    // FIRST_EVENT_SLOT, so the span must still be reported; only clamp
+    // negatives. (Deliberate divergence from world-local, which drops the
+    // report at 0 in violation of the bump-and-report contract.)
+    const heldEvents = Math.max(0, askedFor);
+    if (committedSlot === null || committedSlot <= heldEvents + 1) {
       return result;
     }
-    const span = committedSlot - askedFor - 1;
+    const span = committedSlot - heldEvents - 1;
     const runId = result.event.runId;
     const skippedIds = await redis.zrange<string[]>(
       eventsIndexKey(runId),
-      askedFor + 1,
+      heldEvents + FIRST_EVENT_SLOT,
       committedSlot - 1,
       { byScore: true },
     );
@@ -1733,6 +1751,12 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     // ============================================================
     // Entity transition events (entity updated via CAS, then the event is
     // appended by the generic store below)
+    //
+    // Known crash window: the CAS and the append are two EVALs, so a crash
+    // between them leaves the entity transitioned without its event. The
+    // fused *_WITH_EVENT scripts (creates, wait_completed, attr_set) do not
+    // have this window; fusing the transitions below would mean per-type
+    // scripts plus rewiring the generic-store return path, so it is deferred.
     // ============================================================
 
     // Handle run_started event: transition run to running via CAS
@@ -1864,11 +1888,14 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       );
     }
 
-    // Handle attr_set event: merge the changes onto the run entity via CAS.
-    // A workflow-writer attr_set with a correlationId is deduplicated by an
-    // atomic claim, so a replayed event cannot apply (or log) twice.
+    // Handle attr_set event: merge the changes onto the run entity AND append
+    // the event in one fused script (see LUA_CAS_ATTR_SET_WITH_EVENT). The
+    // committed event doubles as the replay dedup marker, so a crash or CAS
+    // failure leaves no half-state and a retry is never a false duplicate.
     if (data.eventType === 'attr_set') {
       const eventData = data.eventData;
+      const dedupByCorrelation =
+        Boolean(data.correlationId) && eventData.writer.type === 'workflow';
       for (let attempt = 0; ; attempt++) {
         if (attempt >= MAX_CAS_ATTEMPTS) {
           throw new WorkflowWorldError(`Concurrent update contention on run "${effectiveRunId}"`, {
@@ -1883,35 +1910,55 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           existingKeys: Object.keys(existing.value.attributes ?? {}),
           allowReservedAttributes: eventData.allowReservedAttributes === true,
         });
-        // Claim only after validation: a validation failure must leave the
-        // correlationId unclaimed so a retry is not misreported as a dup.
-        if (attempt === 0 && data.correlationId && eventData.writer.type === 'workflow') {
-          const claimed = await redis.set(
-            attrClaimKey(effectiveRunId, data.correlationId),
-            '1',
-            claimTtlSeconds > 0 ? { nx: true, ex: claimTtlSeconds } : { nx: true },
-          );
-          if (claimed !== 'OK') {
-            throw new EntityConflictError(`Attribute event "${data.correlationId}" already exists`);
-          }
-        }
         const updated = {
           ...existing.value,
           attributes: applyAttributeChanges(existing.value.attributes ?? {}, eventData.changes),
           updatedAt: now,
         };
-        const result = await redis.eval<string[], number>(
-          LUA_CAS_UPDATE_ENTITY,
-          [runKey(effectiveRunId)],
-          [existing.digest, stringify(updated)],
+        const placeholder = eventIdPlaceholder();
+        const event = {
+          ...data,
+          runId: effectiveRunId,
+          eventId: placeholder,
+          createdAt: now,
+          specVersion: effectiveSpecVersion,
+        };
+        const result = await redis.eval<string[], [number, string]>(
+          LUA_CAS_ATTR_SET_WITH_EVENT,
+          [
+            runKey(effectiveRunId),
+            eventsIndexKey(effectiveRunId),
+            data.correlationId
+              ? eventsByCorrelationKey(effectiveRunId, data.correlationId)
+              : '__unused__',
+          ],
+          [
+            existing.digest,
+            stringify(updated),
+            stringify(event),
+            placeholder,
+            eventKeyPrefix(effectiveRunId),
+            data.correlationId ? '1' : '0',
+            dedupByCorrelation ? '1' : '0',
+          ],
         );
-        if (result === -1) {
+        if (result[0] === -1) {
           throw new WorkflowRunNotFoundError(effectiveRunId);
         }
-        if (result === 1) {
-          run = WorkflowRunSchema.parse(compact(updated));
-          break;
+        if (result[0] === 2) {
+          throw new EntityConflictError(`Attribute event "${data.correlationId}" already exists`);
         }
+        if (result[0] === 1) {
+          const storedEvent = { ...event, eventId: String(result[1]) };
+          run = WorkflowRunSchema.parse(compact(updated));
+          const parsedEvent = EventSchema.parse(storedEvent);
+          return {
+            event: stripEventDataRefs(parsedEvent, resolveData),
+            run,
+            maxEvents: maxEventsPerRun,
+          };
+        }
+        // CAS mismatch: nothing was written or claimed; re-read and re-apply.
       }
     }
 

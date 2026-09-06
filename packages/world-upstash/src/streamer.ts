@@ -158,8 +158,25 @@ export function createStreamer(config: UpstashStreamerConfig): Streamer {
                   return;
                 }
 
-                // No new data -- check if stream is closed
+                // No new data -- check if stream is closed. A final write can
+                // land between the LRANGE above and this flag read (the
+                // writer's close only follows durable writes), so the stream
+                // may only end after an empty read issued AFTER observing the
+                // flag; a non-empty re-read drains now and re-checks on the
+                // next pull.
                 if (await readClosedFlag(redis, closedKey)) {
+                  const finalChunks = await redis.lrange<string>(
+                    chunksKey,
+                    currentIndex,
+                    currentIndex + 99,
+                  );
+                  if (finalChunks.length > 0) {
+                    for (const chunk of finalChunks) {
+                      controller.enqueue(decodeChunk(chunk));
+                      currentIndex++;
+                    }
+                    return;
+                  }
                   controller.close();
                   return;
                 }

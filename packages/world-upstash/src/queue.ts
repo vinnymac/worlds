@@ -362,8 +362,20 @@ export function createQueue(config: QStashQueueConfig): Queue {
             }
           }
 
-          const { queueName, payload, messageId, deliveryCount, republishCount } =
-            parse<QueueMessageBody>(await req.text());
+          const body = parse<QueueMessageBody>(await req.text());
+          // Envelope shape guard: the v4 wire format carried the workflow
+          // payload under `message`; delivering such a body would hand the
+          // handler `undefined` and ACK the message for good. Refuse with a
+          // named non-2xx error instead so the delivery stays visible in the
+          // QStash retry/DLQ path.
+          if (typeof body !== 'object' || body === null || !('payload' in body)) {
+            const detail =
+              `[world-upstash] InvalidQueueEnvelopeError: queue body has no 'payload' field ` +
+              `(a v4 'message' envelope?). Drain in-flight 4.x messages before upgrading.`;
+            console.error(detail);
+            return new Response(detail, { status: 500 });
+          }
+          const { queueName, payload, messageId, deliveryCount, republishCount } = body;
 
           const retried = Number.parseInt(req.headers.get('upstash-retried') || '0', 10);
           // 1-based delivery counter (matches world-local's
