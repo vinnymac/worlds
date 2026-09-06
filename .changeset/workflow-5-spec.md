@@ -27,10 +27,31 @@ Breaking changes shared by all worlds:
 - Streams move to the streams namespace with runId-first arguments.
 - The step queue is retired. Steps and waits ride the workflow topic;
   waits are plain delaySeconds continuations.
-- specVersion comes from SPEC_VERSION_CURRENT and every package exports a
-  createWorld factory.
+- specVersion is declared from the spec constants and every package exports a
+  createWorld factory. world-mysql and world-mysql-redis declare and stamp
+  from mintedSpecVersion() so an env pinned world can never stamp a run above
+  the version it advertises; the other eight use SPEC_VERSION_CURRENT.
 - New surface: attr_set events, experimentalSetAttributes, lazy step_started,
   run attributes, errorCode, and sinceCursor event deltas.
+
+Behavior changes worth checking against your callers:
+
+- Deliveries that arrive after a run reaches a terminal status are refused
+  with RunExpiredError. This covers hook_received and wait_completed in every
+  world. Previously several worlds appended these behind the terminal event,
+  which produced an unreadable log rather than an error.
+- experimentalSetAttributes refuses a run stamped with a newer spec version,
+  matching the event path.
+- events.create with eventCount 0 now reports the skipped span instead of
+  returning no events. Zero is a legitimate empty log snapshot, so callers
+  that treated an absent events field as "nothing skipped" will now receive
+  the span. This deliberately diverges from world-local, whose own guard
+  drops the report at zero against the spec contract.
+- world-upstash removes the claimTtlSeconds option. The attr_set claim, apply,
+  and append are now one atomic script deduplicated by the event log itself,
+  so there is no TTL keyed claim left to configure or to expire.
+- world-mysql-redis restores the connection pool sizing option its port
+  dropped, so queue workers no longer queue behind the driver default.
 
 Rollout warning: runs created by 4.x worlds cannot be replayed by 5.x code.
 There is no mixed scheme. Drain in-flight runs on the 4.x build before
