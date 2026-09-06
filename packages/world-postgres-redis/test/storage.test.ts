@@ -8,6 +8,7 @@ import { eventIdToSlot, FIRST_EVENT_SLOT, slotToEventId } from '@workflow/world'
 import postgres from 'postgres';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
 import { createClient } from '../src/drizzle/index.js';
+import { createRunUpdateSubscriber } from '../src/notify.js';
 import {
   createEventsStorage,
   createHooksStorage,
@@ -121,6 +122,7 @@ describe('Storage (Postgres integration)', () => {
   let container: Awaited<ReturnType<PostgreSqlContainer['start']>>;
   let sql: ReturnType<typeof postgres>;
   let drizzle: ReturnType<typeof createClient>;
+  let runStatusWaiter: ReturnType<typeof createRunUpdateSubscriber>;
   let runs: ReturnType<typeof createRunsStorage>;
   let steps: ReturnType<typeof createStepsStorage>;
   let hooks: ReturnType<typeof createHooksStorage>;
@@ -153,7 +155,8 @@ describe('Storage (Postgres integration)', () => {
     // Initialize database clients and storage
     sql = postgres(dbUrl, { max: 1 });
     drizzle = createClient(sql);
-    runs = createRunsStorage(drizzle);
+    runStatusWaiter = createRunUpdateSubscriber(sql);
+    runs = createRunsStorage(drizzle, runStatusWaiter);
     steps = createStepsStorage(drizzle);
     hooks = createHooksStorage(drizzle);
     events = createEventsStorage(drizzle);
@@ -339,6 +342,130 @@ describe('Storage (Postgres integration)', () => {
         expect(page2.data).toHaveLength(2);
         expect(page2.data[0].runId).not.toBe(page1.data[0].runId);
       });
+    });
+  });
+
+  describe('runs.getMany', () => {
+    it('returns runs in input order with null for missing ids', async () => {
+      const runA = await createRun(events, {
+        deploymentId: 'deployment-many-a',
+        workflowName: 'many-a',
+        input: [],
+      });
+      const runB = await createRun(events, {
+        deploymentId: 'deployment-many-b',
+        workflowName: 'many-b',
+        input: [],
+      });
+
+      const result = await runs.getMany!([runB.runId, 'wrun_missing', runA.runId, runA.runId]);
+
+      expect(result).toHaveLength(4);
+      expect(result[0]?.runId).toBe(runB.runId);
+      expect(result[1]).toBeNull();
+      expect(result[2]?.runId).toBe(runA.runId);
+      expect(result[3]?.runId).toBe(runA.runId);
+    });
+
+    it('returns an empty array for empty input', async () => {
+      expect(await runs.getMany!([])).toEqual([]);
+    });
+
+    it('strips input and output with resolveData none', async () => {
+      const run = await createRun(events, {
+        deploymentId: 'deployment-many-none',
+        workflowName: 'many-none',
+        input: ['payload'],
+      });
+
+      const [snapshot] = await runs.getMany!([run.runId], { resolveData: 'none' });
+      expect(snapshot?.runId).toBe(run.runId);
+      expect(snapshot?.input).toBeUndefined();
+      expect(snapshot?.output).toBeUndefined();
+    });
+  });
+
+  describe('runs.waitForTerminalStatus', () => {
+    it('returns immediately when the run is already terminal', async () => {
+      const run = await createRun(events, {
+        deploymentId: 'deployment-wait-done',
+        workflowName: 'wait-done',
+        input: [],
+      });
+      await updateRun(events, run.runId, 'run_completed', { output: ['done'] });
+
+      const startedAt = Date.now();
+      const result = await runs.waitForTerminalStatus!(run.runId, { timeoutMs: 5_000 });
+      expect(result.status).toBe('completed');
+      expect(Date.now() - startedAt).toBeLessThan(1_000);
+    });
+
+    it('returns the latest non-terminal snapshot when the timeout elapses', async () => {
+      const run = await createRun(events, {
+        deploymentId: 'deployment-wait-timeout',
+        workflowName: 'wait-timeout',
+        input: [],
+      });
+      await updateRun(events, run.runId, 'run_started');
+
+      const result = await runs.waitForTerminalStatus!(run.runId, { timeoutMs: 300 });
+      expect(result.status).toBe('running');
+    });
+
+    it('wakes on the run-update NOTIFY well before the poll backstop', async () => {
+      // Push the backstop out of reach so only the NOTIFY can win.
+      process.env.WORKFLOW_POSTGRES_RUN_STATUS_POLL_INTERVAL_MS = '60000';
+      try {
+        const run = await createRun(events, {
+          deploymentId: 'deployment-wait-notify',
+          workflowName: 'wait-notify',
+          input: [],
+        });
+        await updateRun(events, run.runId, 'run_started');
+
+        // Park briefly so the shared LISTEN connection is established before
+        // the terminal write fires its notification.
+        await runStatusWaiter.wait('wrun_listen_warmup', 250);
+
+        const startedAt = Date.now();
+        const wait = runs.waitForTerminalStatus!(run.runId, { timeoutMs: 20_000 });
+        await setTimeout(100);
+        await updateRun(events, run.runId, 'run_completed', { output: [] });
+
+        const result = await wait;
+        expect(result.status).toBe('completed');
+        expect(Date.now() - startedAt).toBeLessThan(8_000);
+      } finally {
+        delete process.env.WORKFLOW_POSTGRES_RUN_STATUS_POLL_INTERVAL_MS;
+      }
+    });
+
+    it('returns promptly when the abort signal fires', async () => {
+      const run = await createRun(events, {
+        deploymentId: 'deployment-wait-abort',
+        workflowName: 'wait-abort',
+        input: [],
+      });
+      await updateRun(events, run.runId, 'run_started');
+
+      const controller = new AbortController();
+      const startedAt = Date.now();
+      const wait = runs.waitForTerminalStatus!(run.runId, {
+        timeoutMs: 20_000,
+        signal: controller.signal,
+      });
+      await setTimeout(100);
+      controller.abort();
+
+      const result = await wait;
+      expect(result.status).toBe('running');
+      expect(Date.now() - startedAt).toBeLessThan(3_000);
+    });
+
+    it('propagates WorkflowRunNotFoundError', async () => {
+      await expect(runs.waitForTerminalStatus!('wrun_wait_missing', { timeoutMs: 100 })).rejects.toSatisfy(
+        (error) => WorkflowRunNotFoundError.is(error),
+      );
     });
   });
 

@@ -5,7 +5,11 @@ import createPostgres from 'postgres';
 import type { PostgresWorldConfig } from './config.js';
 import { createClient, type Drizzle } from './drizzle/index.js';
 import { createHealthCheck, type PostgresRedisHealthResult } from './health.js';
-import { createRunUpdateSubscriber, type RunUpdateListener } from './notify.js';
+import {
+  createRunUpdateSubscriber,
+  type RunStatusWaiter,
+  type RunUpdateListener,
+} from './notify.js';
 import { createQueue } from './queue.js';
 import {
   createEventsStorage,
@@ -16,9 +20,13 @@ import {
 } from './storage.js';
 import { createStreamer } from './streamer.js';
 
-function createStorage(drizzle: Drizzle, options: EventsStorageOptions): Storage {
+function createStorage(
+  drizzle: Drizzle,
+  options: EventsStorageOptions,
+  runStatusWaiter: RunStatusWaiter,
+): Storage {
   return {
-    runs: createRunsStorage(drizzle),
+    runs: createRunsStorage(drizzle, runStatusWaiter),
     events: createEventsStorage(drizzle, options),
     hooks: createHooksStorage(drizzle),
     steps: createStepsStorage(drizzle),
@@ -53,14 +61,20 @@ export function createWorld(
   const postgres = createPostgres(config.connectionString);
   const drizzle = createClient(postgres);
   const queue = createQueue(redis, drizzle, config);
-  const storage = createStorage(drizzle, { maxEventsPerRun: config.maxEventsPerRun });
+
+  // LISTEN/NOTIFY subscription for real-time run updates; also the wake
+  // behind runs.waitForTerminalStatus.
+  const runUpdateSubscriber = createRunUpdateSubscriber(postgres);
+
+  const storage = createStorage(
+    drizzle,
+    { maxEventsPerRun: config.maxEventsPerRun },
+    runUpdateSubscriber,
+  );
   const streamer = createStreamer(postgres, drizzle);
 
   // Health check (Enhancement 3)
   const getHealth = createHealthCheck(drizzle, redis, queue.outboxRelay);
-
-  // LISTEN/NOTIFY subscription for real-time run updates (Enhancement 2)
-  const runUpdateSubscriber = createRunUpdateSubscriber(postgres);
 
   return {
     // Event ids are slot-numbered and allocated at the commit inside the
@@ -89,5 +103,5 @@ export function createWorld(
 // Re-export schema for users who want to extend or inspect the database schema
 export type { PostgresWorldConfig } from './config.js';
 export type { PostgresRedisHealthResult } from './health.js';
-export type { RunUpdateListener, RunUpdateNotification } from './notify.js';
+export type { RunStatusWaiter, RunUpdateListener, RunUpdateNotification } from './notify.js';
 export * from './drizzle/schema.js';
