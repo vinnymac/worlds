@@ -200,46 +200,6 @@ function fromCosmosTimestamp(value: unknown): Date | undefined {
 }
 
 /**
- * Convert Buffer instances to plain Uint8Array.
- * Cosmos DB may return Buffer-like objects for binary data.
- */
-function convertBuffersToUint8Array(value: unknown): unknown {
-  if (value === null || value === undefined) return value;
-
-  if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
-    return new Uint8Array(
-      (value as Uint8Array).buffer,
-      (value as Uint8Array).byteOffset,
-      (value as Uint8Array).byteLength,
-    );
-  }
-
-  // Check for serialized Buffer objects: { type: 'Buffer', data: [...] }
-  if (
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    (value as Record<string, unknown>).type === 'Buffer' &&
-    Array.isArray((value as Record<string, unknown>).data)
-  ) {
-    return new Uint8Array((value as Record<string, unknown>).data as number[]);
-  }
-
-  if (Array.isArray(value)) {
-    return value.map(convertBuffersToUint8Array);
-  }
-
-  if (typeof value === 'object') {
-    const result: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-      result[key] = convertBuffersToUint8Array(val);
-    }
-    return result;
-  }
-
-  return value;
-}
-
-/**
  * Filter data based on ResolveData parameter.
  * When resolveData is 'none', strips specified keys to reduce data transfer.
  */
@@ -317,8 +277,8 @@ function deserializeRun(doc: Record<string, unknown>): WorkflowRun {
   const data = stripCosmosMetadata(doc);
   return deserializeRunError({
     ...data,
-    input: data.input ? decodeCbor(convertBuffersToUint8Array(data.input)) : undefined,
-    output: data.output ? decodeCbor(convertBuffersToUint8Array(data.output)) : undefined,
+    input: data.input ? decodeCbor(data.input) : undefined,
+    output: data.output ? decodeCbor(data.output) : undefined,
     createdAt: fromCosmosTimestamp(data.createdAt),
     updatedAt: fromCosmosTimestamp(data.updatedAt),
     startedAt: fromCosmosTimestamp(data.startedAt),
@@ -333,8 +293,8 @@ function deserializeStep(doc: Record<string, unknown>): Step {
   const data = stripCosmosMetadata(doc);
   return deserializeStepError({
     ...data,
-    input: data.input ? decodeCbor(convertBuffersToUint8Array(data.input)) : undefined,
-    output: data.output ? decodeCbor(convertBuffersToUint8Array(data.output)) : undefined,
+    input: data.input ? decodeCbor(data.input) : undefined,
+    output: data.output ? decodeCbor(data.output) : undefined,
     createdAt: fromCosmosTimestamp(data.createdAt),
     updatedAt: fromCosmosTimestamp(data.updatedAt),
     startedAt: fromCosmosTimestamp(data.startedAt),
@@ -350,7 +310,7 @@ function deserializeEvent(doc: Record<string, unknown>): Event {
   const data = stripCosmosMetadata(doc);
   return {
     ...data,
-    eventData: data.eventData ? decodeCbor(convertBuffersToUint8Array(data.eventData)) : undefined,
+    eventData: data.eventData ? decodeCbor(data.eventData) : undefined,
     createdAt: fromCosmosTimestamp(data.createdAt),
   } as Event;
 }
@@ -363,9 +323,7 @@ function deserializeHook(doc: Record<string, unknown>): Hook {
   // encodeCbor maps an absent metadata to CBOR null, so decoding it back must
   // return undefined: core hydrates any defined hook.metadata through devalue
   // and a null there throws `Invalid input` in getHookByToken.
-  const metadata = data.metadata
-    ? (decodeCbor(convertBuffersToUint8Array(data.metadata)) ?? undefined)
-    : undefined;
+  const metadata = data.metadata ? (decodeCbor(data.metadata) ?? undefined) : undefined;
   return HookSchema.parse({
     runId: data.runId,
     hookId: data.hookId,

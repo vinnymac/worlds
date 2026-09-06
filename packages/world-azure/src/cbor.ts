@@ -1,51 +1,25 @@
 import { decode, encode } from 'cbor-x';
 
-/**
- * Recursively reconstruct Buffer objects from Cosmos DB JSON representation.
- * Cosmos DB stores Buffers as { type: "Buffer", data: [1,2,3...] } or as plain objects with numeric keys.
- */
-function reconstructBuffers(value: unknown): unknown {
-  if (value === null || value === undefined) {
-    return value;
-  }
+/** Buffer's toJSON shape, which is how Cosmos returns a stored binary field. */
+interface SerializedBuffer {
+  type: 'Buffer';
+  data: number[];
+}
 
-  // Handle explicit Buffer JSON format: { type: "Buffer", data: [...] }
-  if (
+function isNumberArray(value: unknown): value is number[] {
+  return Array.isArray(value) && value.every((byte: unknown) => typeof byte === 'number');
+}
+
+function isSerializedBuffer(value: unknown): value is SerializedBuffer {
+  return (
     typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
     'type' in value &&
     value.type === 'Buffer' &&
     'data' in value &&
-    Array.isArray(value.data)
-  ) {
-    return Buffer.from(value.data);
-  }
-
-  // Handle numeric-keyed object that looks like a Uint8Array: { "0": 100, "1": 101, ... }
-  if (typeof value === 'object' && !Array.isArray(value)) {
-    const keys = Object.keys(value);
-    const isNumericSequence = keys.every((k, i) => k === String(i));
-    if (isNumericSequence && keys.length > 0) {
-      // Check if all values are numbers in byte range (0-255)
-      const values = Object.values(value);
-      if (values.every((v) => typeof v === 'number' && v >= 0 && v <= 255)) {
-        return new Uint8Array(values as number[]);
-      }
-    }
-
-    // Recursively process object properties
-    const result: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(value)) {
-      result[key] = reconstructBuffers(val);
-    }
-    return result;
-  }
-
-  // Recursively process arrays
-  if (Array.isArray(value)) {
-    return value.map(reconstructBuffers);
-  }
-
-  return value;
+    isNumberArray(value.data)
+  );
 }
 
 /**
@@ -72,7 +46,12 @@ export function encodeCbor(value: unknown): Uint8Array {
  * Decode CBOR-encoded data back to its original form.
  * Used when reading workflow input/output data from Cosmos DB.
  *
- * @param buffer - The CBOR-encoded data
+ * The Cosmos SDK JSON-serializes documents on the wire and cbor-x encodes to a
+ * Node Buffer, so a stored CBOR field arrives as Buffer's toJSON shape. That is
+ * recognized at the field root only. Decoded user data is never walked, so a
+ * payload that merely looks like binary round-trips untouched.
+ *
+ * @param buffer - The CBOR-encoded data, or a legacy pre-CBOR value
  * @returns Decoded value
  */
 export function decodeCbor(buffer: unknown): unknown {
@@ -80,17 +59,14 @@ export function decodeCbor(buffer: unknown): unknown {
     return undefined;
   }
 
-  if (buffer instanceof Uint8Array || Buffer.isBuffer(buffer)) {
-    return decode(buffer as Uint8Array);
+  if (buffer instanceof Uint8Array) {
+    return decode(buffer);
   }
 
-  // Reconstruct binary data serialized by Cosmos DB.
-  buffer = reconstructBuffers(buffer);
-
-  // Preserve decoded values written by earlier versions.
-  if (!(buffer instanceof Uint8Array) && !Buffer.isBuffer(buffer)) {
-    return buffer;
+  if (isSerializedBuffer(buffer)) {
+    return decode(new Uint8Array(buffer.data));
   }
 
-  return decode(buffer as Uint8Array);
+  // Preserve values written by versions that stored plain JSON, not CBOR.
+  return buffer;
 }
