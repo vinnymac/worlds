@@ -25,6 +25,12 @@ export interface MysqlRedisWorldConfig {
   maxEventsPerRun?: number;
 
   /**
+   * MySQL connection pool size (default: 25)
+   * Recommendation: 2x workers + 5 buffer
+   */
+  connectionLimit?: number;
+
+  /**
    * Batch commands issued in the same event-loop tick into one write. A win
    * once several runs are in flight and a marginal loss for a single serial
    * caller. Blocking worker connections opt out regardless.
