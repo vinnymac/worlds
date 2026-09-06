@@ -21,9 +21,8 @@ describe.skipIf(IS_WINDOWS)('Contention (real Cosmos DB emulator)', () => {
   let runsContainer: Container;
 
   beforeAll(async () => {
-    const { AzureCosmosDbEmulatorContainer } = await import(
-      '@testcontainers/azure-cosmosdb-emulator'
-    );
+    const { AzureCosmosDbEmulatorContainer } =
+      await import('@testcontainers/azure-cosmosdb-emulator');
     emulator = await new AzureCosmosDbEmulatorContainer(
       'mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview',
     ).start();
@@ -36,9 +35,18 @@ describe.skipIf(IS_WINDOWS)('Contention (real Cosmos DB emulator)', () => {
     });
     const { database } = await client.databases.createIfNotExists({ id: 'audit-db' });
     await Promise.all([
-      database.containers.createIfNotExists({ id: 'workflow_runs', partitionKey: { paths: ['/runId'] } }),
-      database.containers.createIfNotExists({ id: 'hooks_by_token', partitionKey: { paths: ['/token'] } }),
-      database.containers.createIfNotExists({ id: 'workflow_streams', partitionKey: { paths: ['/streamId'] } }),
+      database.containers.createIfNotExists({
+        id: 'workflow_runs',
+        partitionKey: { paths: ['/runId'] },
+      }),
+      database.containers.createIfNotExists({
+        id: 'hooks_by_token',
+        partitionKey: { paths: ['/token'] },
+      }),
+      database.containers.createIfNotExists({
+        id: 'workflow_streams',
+        partitionKey: { paths: ['/streamId'] },
+      }),
     ]);
     runsContainer = database.container('workflow_runs');
     storage = createStorage({

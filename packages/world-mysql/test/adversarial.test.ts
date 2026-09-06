@@ -20,11 +20,7 @@ import type { RowDataPacket } from 'mysql2/promise';
 import { monotonicFactory } from 'ulid';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
 import * as schema from '../src/schema.js';
-import {
-  createEventsStorage,
-  createHooksStorage,
-  createRunsStorage,
-} from '../src/storage.js';
+import { createEventsStorage, createHooksStorage, createRunsStorage } from '../src/storage.js';
 import { applyMigrations } from '../src/migrate.js';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
