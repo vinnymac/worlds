@@ -18,6 +18,8 @@ export interface E2eWorld {
   entry: string;
   /** Start backing services and return the env the world needs. */
   boot: () => Promise<WorldBoot>;
+  /** Budget for boot plus server start; raise it for slow emulators. */
+  bootTimeoutMs?: number;
 }
 
 /**
@@ -35,7 +37,7 @@ export function defineE2eSuite(target: E2eWorld): void {
       booted = await target.boot();
       server = await startAppServer(target.entry, booted.env);
       client = createClient(server);
-    }, 300_000);
+    }, target.bootTimeoutMs ?? 300_000);
 
     afterAll(async () => {
       if (server) await server.stop();

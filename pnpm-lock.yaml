@@ -83,6 +83,15 @@ importers:
       '@changesets/cli':
         specifier: ^3.0.0
         version: 3.0.0
+      '@testcontainers/azure-cosmosdb-emulator':
+        specifier: 12.1.0
+        version: 12.1.0(supports-color@8.1.1)
+      '@testcontainers/gcloud':
+        specifier: 12.1.0
+        version: 12.1.0(supports-color@8.1.1)
+      '@testcontainers/mysql':
+        specifier: 'catalog:'
+        version: 12.1.0(supports-color@8.1.1)
       '@testcontainers/postgresql':
         specifier: 'catalog:'
         version: 12.1.0(supports-color@8.1.1)
@@ -107,6 +116,9 @@ importers:
       oxlint:
         specifier: 1.79.0
         version: 1.79.0
+      testcontainers:
+        specifier: 'catalog:'
+        version: 12.1.0(supports-color@8.1.1)
       turbo:
         specifier: ^2.10.11
         version: 2.10.11
@@ -1565,10 +1577,6 @@ packages:
   '@google-cloud/tasks@7.0.0':
     resolution: {integrity: sha512-BJe5J4NyBFP/98/09LltESzd6YzRG+xZRyqhRaDVuEOIIzJk8zqTt9prT497CqLGGPdh6vd6R4tq5/LIGdXx/w==}
     engines: {node: '>=22'}
-
-  '@grpc/grpc-js@1.14.3':
-    resolution: {integrity: sha512-Iq8QQQ/7X3Sac15oB6p0FmUg/klxQvXLeileoqrTRGJYLV+/9tubbr9ipz0GKHjmXVsgFPo/+W+2cA8eNcR+XA==}
-    engines: {node: '>=12.10.0'}
 
   '@grpc/grpc-js@1.14.4':
     resolution: {integrity: sha512-k9Dj3DV/itK9D06Y8f190Qgop7/Ui+D0njFV3LHMPwPT75DpXLQohE9Wmz0QElrJnzsjB7KPWiKJbOl7IPDArQ==}
@@ -6996,11 +7004,6 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@grpc/grpc-js@1.14.3':
-    dependencies:
-      '@grpc/proto-loader': 0.8.0
-      '@js-sdsl/ordered-map': 4.4.2
-
   '@grpc/grpc-js@1.14.4':
     dependencies:
       '@grpc/proto-loader': 0.8.0
@@ -7922,6 +7925,15 @@ snapshots:
       - react-native-b4a
       - supports-color
 
+  '@testcontainers/azure-cosmosdb-emulator@12.1.0(supports-color@8.1.1)':
+    dependencies:
+      testcontainers: 12.1.0(supports-color@8.1.1)
+    transitivePeerDependencies:
+      - bare-abort-controller
+      - bare-buffer
+      - react-native-b4a
+      - supports-color
+
   '@testcontainers/gcloud@12.1.0(supports-color@10.2.2)':
     dependencies:
       '@grpc/grpc-js': 1.14.4
@@ -7932,9 +7944,28 @@ snapshots:
       - react-native-b4a
       - supports-color
 
+  '@testcontainers/gcloud@12.1.0(supports-color@8.1.1)':
+    dependencies:
+      '@grpc/grpc-js': 1.14.4
+      testcontainers: 12.1.0(supports-color@8.1.1)
+    transitivePeerDependencies:
+      - bare-abort-controller
+      - bare-buffer
+      - react-native-b4a
+      - supports-color
+
   '@testcontainers/mysql@12.1.0(supports-color@10.2.2)':
     dependencies:
       testcontainers: 12.1.0(supports-color@10.2.2)
+    transitivePeerDependencies:
+      - bare-abort-controller
+      - bare-buffer
+      - react-native-b4a
+      - supports-color
+
+  '@testcontainers/mysql@12.1.0(supports-color@8.1.1)':
+    dependencies:
+      testcontainers: 12.1.0(supports-color@8.1.1)
     transitivePeerDependencies:
       - bare-abort-controller
       - bare-buffer
@@ -9670,7 +9701,7 @@ snapshots:
   dockerode@5.0.1(supports-color@10.2.2):
     dependencies:
       '@balena/dockerignore': 1.0.2
-      '@grpc/grpc-js': 1.14.3
+      '@grpc/grpc-js': 1.14.4
       '@grpc/proto-loader': 0.7.15
       docker-modem: 5.0.7(supports-color@10.2.2)
       protobufjs: 7.5.6
@@ -9681,7 +9712,7 @@ snapshots:
   dockerode@5.0.1(supports-color@8.1.1):
     dependencies:
       '@balena/dockerignore': 1.0.2
-      '@grpc/grpc-js': 1.14.3
+      '@grpc/grpc-js': 1.14.4
       '@grpc/proto-loader': 0.7.15
       docker-modem: 5.0.7(supports-color@8.1.1)
       protobufjs: 7.5.6
