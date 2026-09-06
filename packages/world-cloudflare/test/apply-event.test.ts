@@ -15,6 +15,7 @@ import {
   EVENT_KEY_PREFIX,
   type EventStore,
   type EventStoreListOptions,
+  HOOK_KEY_PREFIX,
   STEP_KEY_PREFIX,
 } from '../src/apply-event.js';
 
@@ -111,11 +112,24 @@ describe('audit: LEGACY_RUN_NOT_SUPPORTED coverage across entry points', () => {
   const attempts: Array<[string, Record<string, unknown>]> = [
     // step_completed skips run validation entirely: only the baseSlot probe
     // stands between it and appending into a ULID log.
-    ['step_completed', { eventType: 'step_completed', correlationId: 's1', eventData: { result: 1 } }],
-    ['step_retrying', { eventType: 'step_retrying', correlationId: 's1', eventData: { error: 'x' } }],
+    [
+      'step_completed',
+      { eventType: 'step_completed', correlationId: 's1', eventData: { result: 1 } },
+    ],
+    [
+      'step_retrying',
+      { eventType: 'step_retrying', correlationId: 's1', eventData: { error: 'x' } },
+    ],
     ['run_cancelled', { eventType: 'run_cancelled' }],
     ['run_started', { eventType: 'run_started' }],
-    ['wait_created', { eventType: 'wait_created', correlationId: 'w1', eventData: { resumeAt: new Date(Date.now() + 1000) } }],
+    [
+      'wait_created',
+      {
+        eventType: 'wait_created',
+        correlationId: 'w1',
+        eventData: { resumeAt: new Date(Date.now() + 1000) },
+      },
+    ],
     ['hook_received', { eventType: 'hook_received', correlationId: 'h1' }],
   ];
 
@@ -168,7 +182,11 @@ describe('audit: eventPage precedence with a REAL bump (stale eventCount + since
     // Writer replayed only 1 event (stale) and last saw cursor slot 2.
     const outcome = await apply(
       store,
-      { eventType: 'wait_created', correlationId: 'w9', eventData: { resumeAt: new Date(Date.now() + 1000) } },
+      {
+        eventType: 'wait_created',
+        correlationId: 'w9',
+        eventData: { resumeAt: new Date(Date.now() + 1000) },
+      },
       { eventCount: 1, sinceCursor: slotToEventId(2) },
     );
     expect(outcome.ok).toBe(true);
@@ -188,7 +206,11 @@ describe('audit: eventPage precedence with a REAL bump (stale eventCount + since
 
     const outcome = await apply(
       store,
-      { eventType: 'wait_created', correlationId: 'w9', eventData: { resumeAt: new Date(Date.now() + 1000) } },
+      {
+        eventType: 'wait_created',
+        correlationId: 'w9',
+        eventData: { resumeAt: new Date(Date.now() + 1000) },
+      },
       { eventCount: 1 },
     );
     expect(outcome.ok).toBe(true);
@@ -200,21 +222,88 @@ describe('audit: eventPage precedence with a REAL bump (stale eventCount + since
     expect(outcome.eventPage?.hasMore).toBe(false);
   });
 
-  it('eventCount 0 suppresses the report (upstream world-local parity)', async () => {
+  it('eventCount 0 reports the full span (deliberate world-local divergence)', async () => {
     const { store, data } = rawStore();
     seedRun(data);
     seedSlotEvents(data, 2);
     const outcome = await apply(
       store,
-      { eventType: 'wait_created', correlationId: 'w9', eventData: { resumeAt: new Date(Date.now() + 1000) } },
+      {
+        eventType: 'wait_created',
+        correlationId: 'w9',
+        eventData: { resumeAt: new Date(Date.now() + 1000) },
+      },
       { eventCount: 0 },
     );
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
     expect(eventIdToSlot(outcome.event!.eventId)).toBe(3);
-    // askedFor < FIRST_EVENT_SLOT: no report. Matches world-local
-    // reportSkippedSlots exactly; the writer pays an events.list instead.
-    expect(outcome.eventPage).toBeUndefined();
+    // world-local suppresses the report for askedFor 0; an empty snapshot
+    // still deserves the span it skipped: slots 1..2.
+    expect(outcome.eventPage?.events.map((e) => eventIdToSlot(e.eventId))).toEqual([1, 2]);
+    expect(outcome.eventPage?.cursor).toBeNull();
+    expect(outcome.eventPage?.hasMore).toBe(false);
+  });
+
+  it('a negative eventCount clamps to 0 and reports the same full span', async () => {
+    const { store, data } = rawStore();
+    seedRun(data);
+    seedSlotEvents(data, 2);
+    const outcome = await apply(
+      store,
+      {
+        eventType: 'wait_created',
+        correlationId: 'w9',
+        eventData: { resumeAt: new Date(Date.now() + 1000) },
+      },
+      { eventCount: -4 },
+    );
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(eventIdToSlot(outcome.event!.eventId)).toBe(3);
+    expect(outcome.eventPage?.events.map((e) => eventIdToSlot(e.eventId))).toEqual([1, 2]);
+    expect(outcome.eventPage?.cursor).toBeNull();
+    expect(outcome.eventPage?.hasMore).toBe(false);
+  });
+});
+
+describe('audit: hook delivery after a terminal event is refused in the same store', () => {
+  it('refuses hook_received once run_completed committed, leaving no event row', async () => {
+    const { store, data } = rawStore();
+    seedRun(data);
+    seedSlotEvents(data, 2);
+    data.set(`${HOOK_KEY_PREFIX}h1`, {
+      runId: RUN_ID,
+      hookId: 'h1',
+      token: 'tok-h1',
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    // Terminal transition: commits the event and releases the hook in the
+    // same transaction the DO would run.
+    const completed = await apply(store, {
+      eventType: 'run_completed',
+      eventData: { output: [] },
+    });
+    expect(completed.ok).toBe(true);
+    if (!completed.ok) return;
+    expect(eventIdToSlot(completed.event!.eventId)).toBe(3);
+    expect(completed.releasedHooks).toEqual([{ hookId: 'h1', token: 'tok-h1' }]);
+
+    // The late delivery is refused and appends nothing.
+    const received = await apply(store, {
+      eventType: 'hook_received',
+      correlationId: 'h1',
+      eventData: { payload: [] },
+    });
+    expect(received.ok).toBe(false);
+    if (!received.ok) expect(received.code).toBe('HOOK_NOT_FOUND');
+    const eventTypes = Array.from(data.entries())
+      .filter(([key]) => key.startsWith(EVENT_KEY_PREFIX))
+      .map(([, value]) => (value as Event).eventType);
+    expect(eventTypes.filter((t) => t === 'hook_received')).toHaveLength(0);
+    expect(eventTypes).toHaveLength(3);
   });
 });
 

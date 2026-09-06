@@ -1,7 +1,12 @@
 import type { Container, FeedOptions, JSONValue, SqlQuerySpec } from '@azure/cosmos';
 import { EntityConflictError, HookNotFoundError, WorkflowRunNotFoundError } from '@workflow/errors';
 import type { Event, WorkflowRun, Step } from '@workflow/world';
-import { eventIdToSlot, FIRST_EVENT_SLOT, slotToEventId } from '@workflow/world';
+import {
+  eventIdToSlot,
+  FIRST_EVENT_SLOT,
+  slotToEventId,
+  SPEC_VERSION_MAX_SUPPORTED,
+} from '@workflow/world';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createStorage } from '../src/storage.js';
 
@@ -646,6 +651,39 @@ describe('Storage (Azure Cosmos DB integration)', () => {
       expect(result.hasMore).toBe(false);
     });
 
+    it('reports the full span for eventCount 0 and clamps negatives to 0', async () => {
+      const run = await createRun('slot-zero-workflow');
+      await storage.events.create(run.runId, { eventType: 'run_started' });
+
+      // Log holds slots 1..2. An empty snapshot (eventCount 0) still gets
+      // the report: deliberate divergence from world-local's suppression.
+      const zero = await storage.events.create(
+        run.runId,
+        {
+          eventType: 'wait_created',
+          correlationId: 'wait-zero',
+          eventData: { resumeAt: new Date(Date.now() + 60_000) },
+        },
+        { eventCount: 0 },
+      );
+      expect(zero.event?.eventId).toBe(slotToEventId(3));
+      expect(zero.events?.map((e) => e.eventId)).toEqual([slotToEventId(1), slotToEventId(2)]);
+      expect(zero.cursor).toBeNull();
+      expect(zero.hasMore).toBe(false);
+
+      const negative = await storage.events.create(
+        run.runId,
+        { eventType: 'wait_completed', correlationId: 'wait-zero', eventData: {} },
+        { eventCount: -3 },
+      );
+      expect(negative.event?.eventId).toBe(slotToEventId(4));
+      expect(negative.events?.map((e) => e.eventId)).toEqual([
+        slotToEventId(1),
+        slotToEventId(2),
+        slotToEventId(3),
+      ]);
+    });
+
     it('reports nothing when the expected slot was free', async () => {
       const run = await createRun('slot-free-workflow');
       const result = await storage.events.create(
@@ -686,6 +724,25 @@ describe('Storage (Azure Cosmos DB integration)', () => {
       expect(result.events?.map((e) => e.eventId)).toEqual([slotToEventId(2), slotToEventId(3)]);
       expect(result.cursor).toBe(slotToEventId(3));
       expect(result.hasMore).toBe(false);
+    });
+  });
+
+  describe('experimentalSetAttributes spec guard', () => {
+    it('refuses a run stamped beyond the supported spec', async () => {
+      const run = await createRun('future-spec-workflow');
+      const doc = mockData.get(`run:${run.runId}`);
+      if (!doc) throw new Error('run doc missing from mock store');
+      doc.specVersion = SPEC_VERSION_MAX_SUPPORTED + 1;
+
+      await expect(
+        storage.runs.experimentalSetAttributes!(run.runId, [{ key: 'k', value: 'v' }]),
+      ).rejects.toThrow(/requires spec version/);
+
+      // Nothing was mutated on the stored run doc.
+      const attributes = mockData.get(`run:${run.runId}`)?.attributes as
+        | Record<string, string>
+        | undefined;
+      expect(attributes?.k).toBeUndefined();
     });
   });
 

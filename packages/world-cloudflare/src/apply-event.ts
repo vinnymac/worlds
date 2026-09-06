@@ -310,15 +310,18 @@ async function decorateWithEventPage(
   // The report half of bump-and-report: the events occupying the slots
   // between the one the writer asked for and the one its write landed on.
   // `cursor` stays null: the report is a lower bound, not a read position.
-  const askedFor = ctx.eventCount;
+  // Deliberate divergence from world-local, which suppresses the report for
+  // eventCount 0: an empty snapshot still deserves the full span. Negatives clamp to 0.
+  const askedFor = Math.max(ctx.eventCount, FIRST_EVENT_SLOT - 1);
   const committedSlot = eventIdToSlot(outcome.event.eventId);
-  if (committedSlot === null || askedFor < FIRST_EVENT_SLOT || committedSlot <= askedFor + 1) {
+  if (committedSlot === null || committedSlot <= askedFor + 1) {
     return outcome;
   }
   const span = committedSlot - askedFor - 1;
   const entries = await store.list<Event>({
     prefix: EVENT_KEY_PREFIX,
-    startAfter: `${EVENT_KEY_PREFIX}${slotToEventId(askedFor)}`,
+    startAfter:
+      askedFor >= FIRST_EVENT_SLOT ? `${EVENT_KEY_PREFIX}${slotToEventId(askedFor)}` : undefined,
     end: `${EVENT_KEY_PREFIX}${outcome.event.eventId}`,
     limit: span,
   });
