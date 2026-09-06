@@ -360,9 +360,7 @@ const roundsCol = PHASES.reduce(
   'per-round delta%'.length + 2,
 );
 console.log('A/A noise floor (same dist both sides, any delta here is noise)');
-console.log(
-  `  ${pad('phase', 38)}${pad('per-round delta%', roundsCol)}${pad('floor%', 9)}worst%`,
-);
+console.log(`  ${pad('phase', 38)}${pad('per-round delta%', roundsCol)}${pad('floor%', 9)}worst%`);
 for (const phase of PHASES) {
   const row = aa[phase.name];
   console.log(
