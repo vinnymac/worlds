@@ -9,7 +9,7 @@
  * uniqueness rules: slots 1..N with no holes and no duplicates.
  */
 import { GenericContainer, type StartedTestContainer } from 'testcontainers';
-import { HookNotFoundError, RunExpiredError } from '@workflow/errors';
+import { EntityConflictError, HookNotFoundError, RunExpiredError } from '@workflow/errors';
 import { eventIdToSlot } from '@workflow/world';
 import { afterAll, beforeAll, describe, expect, it, test } from 'vitest';
 import { createWorld } from '../src/index.js';
@@ -153,7 +153,9 @@ describe('Multi-connection slot allocation race', () => {
           correlationId: 'mc-wait-post',
           eventData: {},
         }),
-      ).rejects.toSatisfy((err) => RunExpiredError.is(err));
+        // EntityConflictError, not RunExpiredError: core's wakeUpRun folds any
+        // other refusal into an AggregateError for the caller.
+      ).rejects.toSatisfy((err) => EntityConflictError.is(err));
       const log = await worldA.events.list({ runId, pagination: { sortOrder: 'asc', limit: 100 } });
       expect(log.data.filter((e) => e.eventType === 'wait_completed')).toHaveLength(0);
     }
@@ -202,9 +204,10 @@ describe('Multi-connection slot allocation race', () => {
         expect(waitEvents).toHaveLength(1);
       } else {
         const err = waitResult.reason as Error;
-        expect(RunExpiredError.is(err), `iteration ${i}: unexpected rejection ${String(err)}`).toBe(
-          true,
-        );
+        expect(
+          EntityConflictError.is(err),
+          `iteration ${i}: unexpected rejection ${String(err)}`,
+        ).toBe(true);
         expect(waitEvents, `iteration ${i}: refused completion left an event row`).toHaveLength(0);
       }
     }

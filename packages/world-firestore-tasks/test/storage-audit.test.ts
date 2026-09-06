@@ -234,7 +234,7 @@ describe('v5 migration audit (Firestore integration)', () => {
   // ATTACK: wait_completed arriving after the run's terminal event must be
   // refused, both after cleanup deleted the wait and in the pre-cleanup
   // window where the wait doc still exists.
-  it('wait_completed after a terminal event is refused with RunExpiredError and never lands behind it', async () => {
+  it('wait_completed after a terminal event is refused with EntityConflictError and never lands behind it', async () => {
     const run = await createRun();
     await storage.events.create(run.runId, {
       eventType: 'wait_created',
@@ -254,7 +254,7 @@ describe('v5 migration audit (Firestore integration)', () => {
       });
 
     // Terminal cleanup already deleted the wait.
-    await expect(deliver()).rejects.toMatchObject({ name: 'RunExpiredError' });
+    await expect(deliver()).rejects.toMatchObject({ name: 'EntityConflictError' });
 
     // Pre-cleanup window: restore the wait doc as if cleanup had not run yet.
     const runDoc = await firestore.collection('workflow_runs').doc(run.runId).get();
@@ -271,7 +271,7 @@ describe('v5 migration audit (Firestore integration)', () => {
       createdAt: new Date(),
       updatedAt: new Date(),
     });
-    await expect(deliver()).rejects.toMatchObject({ name: 'RunExpiredError' });
+    await expect(deliver()).rejects.toMatchObject({ name: 'EntityConflictError' });
 
     // The log ends at the terminal event and the wait was not mutated.
     expect(await eventSlots(run.runId)).toEqual(slotsAtTerminal);

@@ -268,9 +268,12 @@ describe.skipIf(IS_WINDOWS)('Contention (real Cosmos DB emulator)', () => {
         expect(waitEvents).toHaveLength(1);
       } else {
         const err = waitResult.reason as Error;
-        expect(RunExpiredError.is(err), `iteration ${i}: unexpected rejection ${String(err)}`).toBe(
-          true,
-        );
+        // EntityConflictError, not RunExpiredError: core's wakeUpRun folds any
+        // other refusal into an AggregateError for the caller.
+        expect(
+          EntityConflictError.is(err),
+          `iteration ${i}: unexpected rejection ${String(err)}`,
+        ).toBe(true);
         expect(waitEvents, `iteration ${i}: refused completion left an event row`).toHaveLength(0);
       }
     }

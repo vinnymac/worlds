@@ -4,7 +4,12 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { asEventRequest } from '@fantasticfour/testing';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
-import { HookNotFoundError, RunExpiredError, RunNotSupportedError } from '@workflow/errors';
+import {
+  EntityConflictError,
+  HookNotFoundError,
+  RunExpiredError,
+  RunNotSupportedError,
+} from '@workflow/errors';
 import type { WorkflowRun } from '@workflow/world';
 import { eventIdToSlot, slotToEventId, SPEC_VERSION_MAX_SUPPORTED } from '@workflow/world';
 import postgres from 'postgres';
@@ -373,7 +378,9 @@ describe('Adversarial audit (Postgres integration)', () => {
         'blocked',
       );
       const outcome = await completed;
-      expect(outcome).toBeInstanceOf(RunExpiredError);
+      // EntityConflictError, not RunExpiredError: core's wakeUpRun folds any
+      // other refusal into an AggregateError for the caller.
+      expect(outcome).toBeInstanceOf(EntityConflictError);
       // The sealed log stayed sealed and the wait entity was not consumed.
       const rows =
         await sql`SELECT id FROM workflow.workflow_events WHERE run_id = ${run.runId} AND type = 'wait_completed'`;

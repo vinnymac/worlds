@@ -5,6 +5,7 @@
  * made deterministic with a proxied Redis client that pauses a targeted GET.
  */
 import { RedisContainer } from '@testcontainers/redis';
+import { EntityConflictError } from '@workflow/errors';
 import { eventIdToSlot, SPEC_VERSION_MAX_SUPPORTED } from '@workflow/world';
 import { Redis } from 'ioredis';
 import { ulid } from 'ulid';
@@ -193,13 +194,57 @@ describe('adversarial v5 surfaces (Redis integration)', () => {
 
       gate.release();
       // The committing Lua re-reads the run and refuses the stale completion.
-      await expect(waitAppend).rejects.toThrow(/terminal state/);
+      // EntityConflictError, not RunExpiredError: core's wakeUpRun folds any
+      // other refusal into an AggregateError for the caller.
+      await expect(waitAppend).rejects.toBeInstanceOf(EntityConflictError);
 
       const log = await events.list({ runId });
       expect(log.data.at(-1)?.eventType).toBe('run_completed');
       expect(log.data.some((e) => e.eventType === 'wait_completed')).toBe(false);
       const run = await runs.get(runId);
       expect(run.status).toBe('completed');
+    });
+
+    it('journals a hook_disposed that lost a race to run_completed instead of tearing the hook out of the log', async () => {
+      const runId = await createRunningRun();
+      const hookId = 'adv-hook-dispose';
+      const token = 'adv-token-dispose';
+      await events.create(runId, {
+        eventType: 'hook_created',
+        correlationId: hookId,
+        eventData: { token },
+      });
+
+      // Gate the hook-existence GET inside hook_disposed validation, so the
+      // disposal is mid-flight when the run seals.
+      const gate = gatedRedis(redis, (k) => k === `${keyPrefix}hook:${hookId}`);
+      const gatedEvents = createEventsStorage({ redis: gate.proxy, keyPrefix });
+
+      gate.arm();
+      const disposal = gatedEvents.create(runId, {
+        eventType: 'hook_disposed',
+        correlationId: hookId,
+        eventData: { token },
+      });
+      await gate.reached(); // validation passed, paused before the disposal
+
+      // The terminal transition reaps the run's hooks.
+      await events.create(runId, { eventType: 'run_completed', eventData: { output: 'done' } });
+      gate.release();
+
+      // hook_disposed is replay-origin, not an external delivery: the runtime
+      // issues it after terminal transitions by design and both references
+      // append it on terminal runs. Fencing it here destroyed the hook and
+      // then refused the append, leaving a disposal no reader can see.
+      const disposed = await disposal;
+      expect(disposed.event?.eventType).toBe('hook_disposed');
+
+      // Entity and event agree: the hook is gone AND its disposal is journaled.
+      expect(await redis.get(`${keyPrefix}hook:${hookId}`)).toBeNull();
+      expect(await redis.get(`${keyPrefix}hooks:by_token:${token}`)).toBeNull();
+      const log = await events.list({ runId });
+      expect(log.data.filter((e) => e.eventType === 'hook_disposed')).toHaveLength(1);
+      expect(log.data.at(-1)?.eventType).toBe('hook_disposed');
     });
 
     it('still records run_cancelled on an already-cancelled run (idempotent path unaffected)', async () => {

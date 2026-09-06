@@ -11,6 +11,7 @@
  */
 import { MySqlContainer } from '@testcontainers/mysql';
 import {
+  EntityConflictError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -552,7 +553,9 @@ describe('Audit: adversarial v5 migration probes', () => {
       expect(state, 'completion must wait for the in-flight terminal tx').toBe('pending');
       await c1.commit();
       const outcome = await completed;
-      expect(outcome).toBeInstanceOf(RunExpiredError);
+      // EntityConflictError, not RunExpiredError: core's wakeUpRun folds any
+      // other refusal into an AggregateError for the caller.
+      expect(outcome).toBeInstanceOf(EntityConflictError);
       // The sealed log stayed sealed: no wait_completed row landed, and the
       // wait entity was not flipped to completed behind the terminal run.
       const [rows] = await connection.query<RowDataPacket[]>(

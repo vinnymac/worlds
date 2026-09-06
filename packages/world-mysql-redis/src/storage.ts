@@ -620,7 +620,9 @@ async function handleLegacyEvent(
     case 'hook_received': {
       // Both arrive externally, so both guard against a concurrent terminal
       // transition by taking the run row lock, mirroring the current-spec
-      // paths below.
+      // paths below. A refused hook delivery is RunExpiredError; a refused
+      // wait completion is EntityConflictError, the only refusal core's
+      // wakeUpRun treats as benign rather than folding into an AggregateError.
       const insertLegacyEvent = async (tx: DrizzleOrTx): Promise<InsertedEventRow> => {
         const inserted = await insertEventRow(tx, {
           runId,
@@ -646,6 +648,11 @@ async function handleLegacyEvent(
           throw new WorkflowRunNotFoundError(runId);
         }
         if (isTerminalWorkflowRunStatus(runRow.status)) {
+          if (data.eventType === 'wait_completed') {
+            throw new EntityConflictError(
+              `Cannot complete wait "${data.correlationId}" on run in terminal state "${runRow.status}"`,
+            );
+          }
           throw new RunExpiredError(
             `Workflow run "${runId}" is already in terminal state "${runRow.status}"`,
           );
@@ -1661,6 +1668,8 @@ export function createEventsStorage(
     // Handle wait_completed: append only if the run is not terminal. The run
     // row lock linearizes the append against a concurrent terminal
     // transition; the conditional UPDATE rejects duplicate completions.
+    // Both refusals are EntityConflictError, the only one core's wakeUpRun
+    // treats as benign rather than folding into an AggregateError.
     if (data.eventType === 'wait_completed') {
       const waitId = `${effectiveRunId}-${data.correlationId}`;
       value = await drizzle.transaction(async (tx) => {
@@ -1674,8 +1683,8 @@ export function createEventsStorage(
           throw new WorkflowRunNotFoundError(effectiveRunId);
         }
         if (isTerminalWorkflowRunStatus(runRow.status)) {
-          throw new RunExpiredError(
-            `Workflow run "${effectiveRunId}" is already in terminal state "${runRow.status}"`,
+          throw new EntityConflictError(
+            `Cannot complete wait "${data.correlationId}" on run in terminal state "${runRow.status}"`,
           );
         }
         const [updated] = await tx
