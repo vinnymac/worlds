@@ -133,7 +133,7 @@ async function pooled(total, concurrency, work) {
 // sides. `block` phases measure throughput under 16-way contention, which
 // cannot be interleaved per operation, so each side runs as a block and the
 // leading side alternates per round instead.
-const PHASES = [
+const ALL_PHASES = [
   {
     name: 'runs.create serial',
     ops: RUNS_SERIAL,
@@ -200,6 +200,26 @@ const PHASES = [
     },
   },
 ];
+
+// BENCH_PHASES filters phases by substring, so a suspect subset can be run at
+// a high round count without paying for phases already resolved.
+const phaseFilter = process.env.BENCH_PHASES?.split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const PHASES = phaseFilter
+  ? ALL_PHASES.filter((p) => phaseFilter.some((f) => p.name.includes(f)))
+  : ALL_PHASES;
+if (PHASES.length === 0) {
+  throw new Error(
+    `BENCH_PHASES matched no phase. Available: ${ALL_PHASES.map((p) => p.name).join(' | ')}`,
+  );
+}
+// The list phase reads the log the serial append phase writes, so it cannot be
+// selected without it.
+const needsAppends = PHASES.some((p) => p.name.includes('events.list'));
+if (needsAppends && !PHASES.some((p) => p.name === 'events.create serial one run')) {
+  throw new Error('events.list requires "events.create serial one run" in BENCH_PHASES');
+}
 
 let sideCounter = 0;
 function makeSide(createWorld, tag) {
