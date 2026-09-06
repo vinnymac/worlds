@@ -1,0 +1,7 @@
+{
+  "name": "@fantasticfour/e2e-app",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Minimal app compiled by `wf build` for the end-to-end runtime suite. Not a workspace package; `workflow` resolves from the repo root.",
+  "type": "module"
+}

@@ -6,6 +6,7 @@ catalog:
   '@testcontainers/postgresql': ^12.1.0
   '@testcontainers/redis': ^12.1.0
   '@types/node': ^24.13.3
+  '@workflow/cli': 5.0.0-beta.48
   '@workflow/core': 5.0.0-beta.48
   '@workflow/errors': 5.0.0-beta.20
   '@workflow/utils': 5.0.0-beta.10
@@ -22,6 +23,7 @@ catalog:
   typescript: 7.0.2
   ulid: ^3.0.2
   vitest: ^4.1.11
+  workflow: 5.0.0-beta.48
 
 # pnpm v11: Allow build scripts for required native dependencies
 # See: https://pnpm.io/11.x/migration#build-scripts-blocking
@@ -136,6 +138,8 @@ minimumReleaseAgeExclude:
   - '@workflow/world@4.5.0'
   - workflow@4.8.5
   # workflow 5 beta line (young releases, tracked deliberately)
+  - '@workflow/builders@5.0.0-beta.48'
+  - '@workflow/cli@5.0.0-beta.48'
   - '@workflow/core@5.0.0-beta.48'
   - '@workflow/errors@5.0.0-beta.20'
   - '@workflow/utils@5.0.0-beta.10'
