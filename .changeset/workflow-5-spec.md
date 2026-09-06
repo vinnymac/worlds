@@ -34,7 +34,12 @@ Breaking changes shared by all worlds:
 
 Rollout warning: runs created by 4.x worlds cannot be replayed by 5.x code.
 There is no mixed scheme. Drain in-flight runs on the 4.x build before
-deploying these versions. SQL worlds ship schema migrations (world-mysql
-0005, world-postgres-redis 0007, world-mysql-redis 0008); world-upstash also
+deploying these versions. Every world now enforces log identity in the
+store: a slot id is never written into a ULID era log nor the reverse, and a
+violation fails loudly instead of corrupting. Pre-slot runs either continue
+on their legacy path (SQL worlds via marker tables; redis family for
+continuation event types) or are refused with a descriptive error naming the
+run. SQL worlds ship schema migrations (world-mysql 0005,
+world-postgres-redis 0007, world-mysql-redis 0008); world-upstash also
 renames the queue wire field from message to payload, so in-flight QStash
 messages need the same drain.
