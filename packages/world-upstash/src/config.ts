@@ -82,13 +82,4 @@ export interface UpstashWorldConfig {
    * Ignored in `'qstash'` mode, which the hosted service already paces.
    * @default 10 */
   loopbackConcurrency?: number;
-
-  /** TTL (seconds) on attr_set dedup claim keys, the SETNX arbiters that
-   * stop a replayed workflow-writer attr_set from applying twice. Claims
-   * are pure overhead once a run is terminal, and nothing else deletes
-   * them, so the TTL bounds billable growth. Duplicates race within
-   * delivery windows (seconds to minutes), making a month-long TTL a wide
-   * safety margin. `0` retains claims forever.
-   * @default process.env.WORKFLOW_UPSTASH_CLAIM_TTL_SECONDS || 2_592_000 (30 days) */
-  claimTtlSeconds?: number;
 }

@@ -12,13 +12,8 @@ import {
 import { createStreamer } from './streamer.js';
 import { instrumentRedis } from './util.js';
 
-function createStorage(
-  redis: Redis,
-  keyPrefix: string,
-  maxEventsPerRun?: number,
-  claimTtlSeconds?: number,
-): Storage {
-  const config = { redis, keyPrefix, maxEventsPerRun, claimTtlSeconds };
+function createStorage(redis: Redis, keyPrefix: string, maxEventsPerRun?: number): Storage {
+  const config = { redis, keyPrefix, maxEventsPerRun };
   return {
     runs: createRunsStorage(config),
     events: createEventsStorage(config),
@@ -59,12 +54,7 @@ export function createWorld(config: UpstashWorldConfig = {}): World {
     loopbackConcurrency: config.loopbackConcurrency,
   });
 
-  const storage = createStorage(
-    storageRedis,
-    keyPrefix,
-    config.maxEventsPerRun,
-    config.claimTtlSeconds,
-  );
+  const storage = createStorage(storageRedis, keyPrefix, config.maxEventsPerRun);
   const streamer = createStreamer({ redis: streamerRedis, keyPrefix });
 
   return {
