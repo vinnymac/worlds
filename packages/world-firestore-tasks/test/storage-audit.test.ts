@@ -60,11 +60,7 @@ describe('v5 migration audit (Firestore integration)', () => {
   }
 
   async function eventSlots(runId: string): Promise<number[]> {
-    const snap = await firestore
-      .collection('workflow_runs')
-      .doc(runId)
-      .collection('events')
-      .get();
+    const snap = await firestore.collection('workflow_runs').doc(runId).collection('events').get();
     return snap.docs.map((d) => eventIdToSlot(d.id)!).sort((a, b) => a - b);
   }
 
