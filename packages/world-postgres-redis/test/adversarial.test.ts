@@ -341,6 +341,48 @@ describe('Adversarial audit (Postgres integration)', () => {
         }
       }
     }, 120_000);
+
+    it('D4. wait_completed blocks on an uncommitted terminal UPDATE and is refused post-commit', async () => {
+      const run = await createRun(events);
+      const waitCorrelationId = `audit-wait-${ulid()}`;
+      await events.create(run.runId, {
+        eventType: 'wait_created',
+        correlationId: waitCorrelationId,
+        eventData: { resumeAt: new Date(Date.now() + 60_000) },
+      });
+      await events.create(run.runId, asEventRequest({ eventType: 'run_started' }));
+
+      let completed: Promise<unknown> | undefined;
+      let midTransactionState: unknown;
+      await sql.begin(async (tx) => {
+        await tx`UPDATE workflow.workflow_runs SET status = 'completed', completed_at = now(), updated_at = now() WHERE id = ${run.runId}`;
+        // The delivery must park on the FOR UPDATE run row lock held here.
+        completed = eventsB
+          .create(
+            run.runId,
+            asEventRequest({ eventType: 'wait_completed', correlationId: waitCorrelationId }),
+          )
+          .then(
+            () => 'delivered',
+            (e: unknown) => e,
+          );
+        midTransactionState = await Promise.race([completed, delay(500).then(() => 'blocked')]);
+        // Returning commits the terminal transition.
+      });
+      expect(midTransactionState, 'delivery must wait for the in-flight terminal tx').toBe(
+        'blocked',
+      );
+      const outcome = await completed;
+      expect(outcome).toBeInstanceOf(RunExpiredError);
+      // The sealed log stayed sealed and the wait entity was not consumed.
+      const rows =
+        await sql`SELECT id FROM workflow.workflow_events WHERE run_id = ${run.runId} AND type = 'wait_completed'`;
+      expect(rows.length).toBe(0);
+      const waitRows =
+        await sql`SELECT status FROM workflow.workflow_waits WHERE wait_id = ${`${run.runId}-${waitCorrelationId}`}`;
+      expect(waitRows.length).toBe(1);
+      expect(String(waitRows[0].status)).toBe('waiting');
+    }, 60_000);
   });
 
   // Migration 0007 against a database that already holds 4.x rows: the

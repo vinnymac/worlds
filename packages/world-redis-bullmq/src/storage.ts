@@ -503,8 +503,18 @@ const LUA_CREATE_WAIT_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
  * ARGV[5] = event key prefix
  * Returns: [-1, ''] if the wait doesn't exist, [0, ''] on CAS mismatch,
  *          [1, eventId] on success
+ * Completions originate outside the run (timers/callbacks), so the commit
+ * re-checks the run status and refuses to land behind a terminal event.
  */
 const LUA_CAS_COMPLETE_WAIT_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
+  local runJson = redis.call('GET', KEYS[4])
+  if runJson then
+    local status = cjson.decode(runJson)['status']
+    if status == 'completed' or status == 'failed' or status == 'cancelled' then
+      error({err = 'post-terminal append rejected on ' .. KEYS[2]
+        .. ': run is ' .. status})
+    end
+  end
   local existing = redis.call('GET', KEYS[1])
   if not existing then
     return {-1, ''}
@@ -1856,17 +1866,29 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           specVersion: effectiveSpecVersion,
         };
 
-        const result = (await scripts.wfCasCompleteWaitWithEvent(
-          waitKey(effectiveRunId, data.correlationId),
-          eventsIndexKey(effectiveRunId),
-          eventsByCorrelationKey(effectiveRunId, data.correlationId),
-          runKey(effectiveRunId),
-          casDigest(existingData),
-          stringifyWithUint8Array(updatedWait),
-          stringifyWithUint8Array(event),
-          placeholder,
-          eventKeyPrefix(effectiveRunId),
-        )) as [number, string];
+        // The Lua commit re-checks the run status: a completion that lost a
+        // race to a terminal transition is refused, not appended.
+        let result: [number, string];
+        try {
+          result = (await scripts.wfCasCompleteWaitWithEvent(
+            waitKey(effectiveRunId, data.correlationId),
+            eventsIndexKey(effectiveRunId),
+            eventsByCorrelationKey(effectiveRunId, data.correlationId),
+            runKey(effectiveRunId),
+            casDigest(existingData),
+            stringifyWithUint8Array(updatedWait),
+            stringifyWithUint8Array(event),
+            placeholder,
+            eventKeyPrefix(effectiveRunId),
+          )) as [number, string];
+        } catch (err) {
+          if (err instanceof Error && err.message.includes('post-terminal append rejected')) {
+            throw new RunExpiredError(
+              `Cannot complete wait "${data.correlationId}" on run "${effectiveRunId}" in a terminal state`,
+            );
+          }
+          throw err;
+        }
 
         if (result[0] === 1) {
           const storedEvent = { ...event, eventId: result[1] };

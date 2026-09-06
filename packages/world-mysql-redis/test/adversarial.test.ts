@@ -610,4 +610,57 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
       await c1.destroy();
     }
   }, 30_000);
+
+  it('J. wait_completed blocks on an uncommitted terminal UPDATE and refuses after commit', async () => {
+    const run = await createRun();
+    const waitId = `audit-w-${ulid()}`;
+    await events.create(run.runId, {
+      eventType: 'wait_created',
+      correlationId: waitId,
+      eventData: { resumeAt: new Date(Date.now() + 60_000) },
+    });
+    const c1 = await mysql.createConnection(dbUrl);
+    try {
+      await c1.beginTransaction();
+      await c1.query(
+        "UPDATE `workflow`.`workflow_runs` SET `status` = 'completed', `completed_at` = NOW(3), `updated_at` = NOW(3) WHERE `id` = ?",
+        [run.runId],
+      );
+      // The unlocked pre-checks pass (run looks live, wait row is waiting),
+      // so the completion must park on the run row's FOR UPDATE lock.
+      let state: 'pending' | 'settled' = 'pending';
+      const completed = events
+        .create(run.runId, {
+          eventType: 'wait_completed',
+          correlationId: waitId,
+        })
+        .then(
+          () => 'delivered' as const,
+          (e: unknown) => e,
+        )
+        .finally(() => {
+          state = 'settled';
+        });
+      await new Promise((r) => setTimeout(r, 700));
+      expect(state, 'completion must wait for the in-flight terminal tx').toBe('pending');
+      await c1.commit();
+      const outcome = await completed;
+      expect(outcome).toBeInstanceOf(RunExpiredError);
+      // The sealed log stayed sealed: no wait_completed row landed, and the
+      // wait entity was not flipped to completed behind the terminal run.
+      const [rows] = await connection.query<RowDataPacket[]>(
+        "SELECT `id` FROM `workflow`.`workflow_events` WHERE `run_id` = ? AND `type` = 'wait_completed'",
+        [run.runId],
+      );
+      expect(rows).toHaveLength(0);
+      const [waitRows] = await connection.query<RowDataPacket[]>(
+        'SELECT `status` FROM `workflow`.`workflow_waits` WHERE `wait_id` = ?',
+        [`${run.runId}-${waitId}`],
+      );
+      expect(waitRows).toHaveLength(1);
+      expect(waitRows[0].status).toBe('waiting');
+    } finally {
+      await c1.destroy();
+    }
+  }, 30_000);
 });

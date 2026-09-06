@@ -618,8 +618,9 @@ async function handleLegacyEvent(
     }
     case 'wait_completed':
     case 'hook_received': {
-      // hook_received guards against a concurrent terminal transition by
-      // taking the run row lock, mirroring the current-spec path below.
+      // Both arrive externally, so both guard against a concurrent terminal
+      // transition by taking the run row lock, mirroring the current-spec
+      // paths below.
       const insertLegacyEvent = async (tx: DrizzleOrTx): Promise<InsertedEventRow> => {
         const inserted = await insertEventRow(tx, {
           runId,
@@ -634,26 +635,23 @@ async function handleLegacyEvent(
         }
         return inserted;
       };
-      const inserted =
-        data.eventType === 'hook_received'
-          ? await drizzle.transaction(async (tx) => {
-              const [runRow] = await tx
-                .select({ status: schema.runs.status })
-                .from(schema.runs)
-                .where(eq(schema.runs.runId, runId))
-                .limit(1)
-                .for('update');
-              if (!runRow) {
-                throw new WorkflowRunNotFoundError(runId);
-              }
-              if (isTerminalWorkflowRunStatus(runRow.status)) {
-                throw new RunExpiredError(
-                  `Workflow run "${runId}" is already in terminal state "${runRow.status}"`,
-                );
-              }
-              return insertLegacyEvent(tx);
-            }, SLOT_INSERT_TRANSACTION)
-          : await drizzle.transaction(insertLegacyEvent, SLOT_INSERT_TRANSACTION);
+      const inserted = await drizzle.transaction(async (tx) => {
+        const [runRow] = await tx
+          .select({ status: schema.runs.status })
+          .from(schema.runs)
+          .where(eq(schema.runs.runId, runId))
+          .limit(1)
+          .for('update');
+        if (!runRow) {
+          throw new WorkflowRunNotFoundError(runId);
+        }
+        if (isTerminalWorkflowRunStatus(runRow.status)) {
+          throw new RunExpiredError(
+            `Workflow run "${runId}" is already in terminal state "${runRow.status}"`,
+          );
+        }
+        return insertLegacyEvent(tx);
+      }, SLOT_INSERT_TRANSACTION);
       const event = EventSchema.parse({ ...data, ...compact(inserted), runId, eventId });
       return { event: stripEventDataRefs(event, resolveData) };
     }
@@ -1660,32 +1658,66 @@ export function createEventsStorage(
       wait = await fetchWait(waitId);
     }
 
-    // Handle wait_completed: conditional UPDATE rejects duplicate completions.
+    // Handle wait_completed: append only if the run is not terminal. The run
+    // row lock linearizes the append against a concurrent terminal
+    // transition; the conditional UPDATE rejects duplicate completions.
     if (data.eventType === 'wait_completed') {
       const waitId = `${effectiveRunId}-${data.correlationId}`;
-      const [updated] = await drizzle
-        .update(schema.waits)
-        .set({ status: 'completed', completedAt: now })
-        .where(and(eq(schema.waits.waitId, waitId), eq(schema.waits.status, 'waiting')));
-      if (updated.affectedRows === 0) {
-        const [existing] = await drizzle
-          .select({ status: schema.waits.status })
-          .from(schema.waits)
-          .where(eq(schema.waits.waitId, waitId))
-          .limit(1);
-        if (!existing) {
-          throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, { status: 404 });
+      value = await drizzle.transaction(async (tx) => {
+        const [runRow] = await tx
+          .select({ status: schema.runs.status })
+          .from(schema.runs)
+          .where(eq(schema.runs.runId, effectiveRunId))
+          .limit(1)
+          .for('update');
+        if (!runRow) {
+          throw new WorkflowRunNotFoundError(effectiveRunId);
         }
-        if (existing.status === 'completed') {
-          throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
+        if (isTerminalWorkflowRunStatus(runRow.status)) {
+          throw new RunExpiredError(
+            `Workflow run "${effectiveRunId}" is already in terminal state "${runRow.status}"`,
+          );
         }
-      } else {
-        wait = await fetchWait(waitId);
-      }
+        const [updated] = await tx
+          .update(schema.waits)
+          .set({ status: 'completed', completedAt: now })
+          .where(and(eq(schema.waits.waitId, waitId), eq(schema.waits.status, 'waiting')));
+        if (updated.affectedRows === 0) {
+          const [existing] = await tx
+            .select({ status: schema.waits.status })
+            .from(schema.waits)
+            .where(eq(schema.waits.waitId, waitId))
+            .limit(1);
+          if (!existing) {
+            throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, { status: 404 });
+          }
+          if (existing.status === 'completed') {
+            throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
+          }
+        } else {
+          wait = await fetchWait(waitId, tx);
+        }
+        const inserted = await insertEventRow(tx, {
+          runId: effectiveRunId,
+          eventId: await getEventId(tx),
+          correlationId: data.correlationId,
+          eventType: data.eventType,
+          eventData: storedEventData,
+          occurredAt: params?.occurredAt,
+          specVersion: effectiveSpecVersion,
+        });
+        if (!inserted) {
+          throw new EntityConflictError(
+            `Event for wait "${data.correlationId}" could not be created`,
+          );
+        }
+        eventId = inserted.eventId;
+        return compact(inserted);
+      }, SLOT_INSERT_TRANSACTION);
     }
 
-    async function fetchWait(waitId: string): Promise<Wait | undefined> {
-      const [row] = await drizzle
+    async function fetchWait(waitId: string, db: DrizzleOrTx = drizzle): Promise<Wait | undefined> {
+      const [row] = await db
         .select()
         .from(schema.waits)
         .where(eq(schema.waits.waitId, waitId))

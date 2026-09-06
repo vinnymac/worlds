@@ -17,6 +17,7 @@ import {
   type EventStoreListOptions,
   HOOK_KEY_PREFIX,
   STEP_KEY_PREFIX,
+  WAIT_KEY_PREFIX,
 } from '../src/apply-event.js';
 
 function rawStore(): { store: EventStore; data: Map<string, unknown> } {
@@ -303,6 +304,46 @@ describe('audit: hook delivery after a terminal event is refused in the same sto
       .filter(([key]) => key.startsWith(EVENT_KEY_PREFIX))
       .map(([, value]) => (value as Event).eventType);
     expect(eventTypes.filter((t) => t === 'hook_received')).toHaveLength(0);
+    expect(eventTypes).toHaveLength(3);
+  });
+
+  it('refuses wait_completed once run_completed committed, leaving no event row', async () => {
+    const { store, data } = rawStore();
+    seedRun(data);
+    seedSlotEvents(data, 2);
+    data.set(`${WAIT_KEY_PREFIX}w1`, {
+      waitId: `${RUN_ID}-w1`,
+      runId: RUN_ID,
+      status: 'waiting',
+      resumeAt: new Date(Date.now() + 1000),
+      createdAt: new Date(),
+      updatedAt: new Date(),
+      specVersion: 4,
+    });
+
+    // Terminal transition: commits the event and deletes the wait entity in
+    // the same transaction the DO would run.
+    const completed = await apply(store, {
+      eventType: 'run_completed',
+      eventData: { output: [] },
+    });
+    expect(completed.ok).toBe(true);
+    if (!completed.ok) return;
+    expect(eventIdToSlot(completed.event!.eventId)).toBe(3);
+    expect(data.has(`${WAIT_KEY_PREFIX}w1`)).toBe(false);
+
+    // The late completion is refused and appends nothing.
+    const late = await apply(store, {
+      eventType: 'wait_completed',
+      correlationId: 'w1',
+      eventData: {},
+    });
+    expect(late.ok).toBe(false);
+    if (!late.ok) expect(late.code).toBe('WAIT_NOT_FOUND');
+    const eventTypes = Array.from(data.entries())
+      .filter(([key]) => key.startsWith(EVENT_KEY_PREFIX))
+      .map(([, value]) => (value as Event).eventType);
+    expect(eventTypes.filter((t) => t === 'wait_completed')).toHaveLength(0);
     expect(eventTypes).toHaveLength(3);
   });
 });

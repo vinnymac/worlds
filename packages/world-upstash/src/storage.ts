@@ -196,15 +196,27 @@ const LUA_APPEND_EVENT_FN = `
  *
  * KEYS[1] = events by run index key
  * KEYS[2] = events by correlation index key (or placeholder)
+ * KEYS[3] = run key
  * ARGV[1] = event key prefix (event:{runId}:)
  * ARGV[2] = event JSON (with placeholder id in slot mode, final in explicit)
  * ARGV[3] = placeholder
  * ARGV[4] = has correlation ("1" or "0")
  * ARGV[5] = explicit event ID ('' = allocate a slot)
  * ARGV[6] = explicit score ('' unless explicit)
+ * ARGV[7] = reject when the run is terminal ("1" or "0")
  * Returns: the committed event ID
  */
 const LUA_APPEND_EVENT = `${LUA_APPEND_EVENT_FN}
+  if ARGV[7] == '1' then
+    local runJson = redis.call('GET', KEYS[3])
+    if runJson then
+      local status = cjson.decode(runJson)['status']
+      if status == 'completed' or status == 'failed' or status == 'cancelled' then
+        error({err = 'post-terminal append rejected on ' .. KEYS[1]
+          .. ': run is ' .. status})
+      end
+    end
+  end
   if ARGV[5] ~= '' then
     local top = redis.call('ZREVRANGE', KEYS[1], 0, 0)
     if top[1] and string.sub(top[1], 1, 5) == 'evnt_' then
@@ -481,18 +493,30 @@ const LUA_CREATE_WAIT_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
  * the loser re-reads, sees status 'completed', and rejects with
  * EntityConflictError instead of appending a duplicate event.
  *
+ * Terminal fence: the run status is re-read at the commit, so a delivery
+ * that lost a race to run_completed/run_failed/run_cancelled is refused
+ * instead of landing behind the terminal event.
+ *
  * KEYS[1] = wait key
  * KEYS[2] = events by run index key
  * KEYS[3] = events by correlation index key
+ * KEYS[4] = run key
  * ARGV[1] = 'sha1:' + SHA-1 of the expected current wait JSON
  * ARGV[2] = updated wait JSON
  * ARGV[3] = event JSON (placeholder id)
  * ARGV[4] = placeholder
  * ARGV[5] = event key prefix
- * Returns: [-1, ''] if the wait doesn't exist, [0, ''] on CAS mismatch,
- *          [1, eventId] on success
+ * Returns: [-2, status] when the run is terminal, [-1, ''] if the wait
+ *          doesn't exist, [0, ''] on CAS mismatch, [1, eventId] on success
  */
 const LUA_CAS_COMPLETE_WAIT_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
+  local runJson = redis.call('GET', KEYS[4])
+  if runJson then
+    local status = cjson.decode(runJson)['status']
+    if status == 'completed' or status == 'failed' or status == 'cancelled' then
+      return {-2, status}
+    end
+  end
   local existing = redis.call('GET', KEYS[1])
   if not existing then
     return {-1, ''}
@@ -1719,6 +1743,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             waitKey(effectiveRunId, data.correlationId),
             eventsIndexKey(effectiveRunId),
             eventsByCorrelationKey(effectiveRunId, data.correlationId),
+            runKey(effectiveRunId),
           ],
           [
             existingRead.digest,
@@ -1734,6 +1759,13 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           wait = WaitSchema.parse(compact(updatedWait));
           const parsed = EventSchema.parse(storedEvent);
           return { event: stripEventDataRefs(parsed, resolveData), wait };
+        }
+        if (result[0] === -2) {
+          // Commit-time terminal fence: the run went terminal after the
+          // validation read, so the delivery must not land behind it.
+          throw new RunExpiredError(
+            `Cannot complete wait "${data.correlationId}" on run in terminal state "${result[1]}"`,
+          );
         }
         if (result[0] === -1) {
           throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, {
