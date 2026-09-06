@@ -148,16 +148,21 @@ function isWrongLastSequence(err: unknown): boolean {
   return apiError?.err_code === 10071 || err.message.includes('wrong last sequence');
 }
 
-/** Atomic create; false means the key already exists. Infra errors rethrow:
- * misreading them as "taken" would walk the slot probe past real holes. */
-async function tryCreate(bucket: KV, key: string, value: string): Promise<boolean> {
+/** Atomic create returning the new revision; null means the key already
+ * exists. Infra errors rethrow: misreading them as "taken" would walk the
+ * slot probe past real holes. */
+async function tryCreateRev(bucket: KV, key: string, value: string): Promise<number | null> {
   try {
-    await bucket.create(key, value);
-    return true;
+    return await bucket.create(key, value);
   } catch (err) {
-    if (isWrongLastSequence(err)) return false;
+    if (isWrongLastSequence(err)) return null;
     throw err;
   }
+}
+
+/** Atomic create; false means the key already exists. */
+async function tryCreate(bucket: KV, key: string, value: string): Promise<boolean> {
+  return (await tryCreateRev(bucket, key, value)) !== null;
 }
 
 type CasResult =
@@ -272,7 +277,7 @@ async function collectIndexKeys(bucket: KV, prefix: string): Promise<string[]> {
 }
 
 /** An event object as persisted (before schema validation). */
-interface StoredEventShape {
+export interface StoredEventShape {
   eventType: string;
   runId: string;
   eventId: string;
@@ -447,6 +452,280 @@ const CLAIM_HEALING = 'healing';
 const CLAIM_POLL_INTERVAL_MS = 25;
 const CLAIM_POLL_TIMEOUT_MS = 3_000;
 
+/** Buckets backing one run's slot-numbered event log. */
+export interface EventLogBuckets {
+  events: KV;
+  counts: KV;
+}
+
+/** The run's committed event count: the advisory counter, or (cold counter)
+ * the max slot found in the stored log. Never overstates the log. A log
+ * holding non-slot (`wevt_`) ids is a v4 legacy log and refuses loudly:
+ * appending a slot id into it would silently corrupt replay order. */
+export async function readEventCount(buckets: EventLogBuckets, runId: string): Promise<number> {
+  const entry = await getLiveEntry(buckets.counts, runId);
+  if (entry) {
+    const count = Number(kvValueToString(entry.value));
+    if (!Number.isInteger(count) || count < 0) {
+      throw new WorkflowWorldError(`Corrupt event counter for run "${runId}"`, { status: 500 });
+    }
+    return count;
+  }
+  let max = 0;
+  for (const eventId of await collectIndexKeys(buckets.events, `${runId}.`)) {
+    const slot = eventIdToSlot(eventId);
+    if (slot === null) {
+      throw new WorkflowWorldError(
+        `Run "${runId}" has a legacy (non slot-numbered) event log (found "${eventId}"); ` +
+          `refusing to append slot-numbered events. Drain this run on a 4.x deployment.`,
+        { status: 500 },
+      );
+    }
+    if (slot > max) max = slot;
+  }
+  return max;
+}
+
+/** Advance the advisory counter to `slot`, forward-only. Best effort: the
+ * committed event is the truth, a stale counter only costs probes. */
+export async function advanceEventCount(
+  buckets: EventLogBuckets,
+  runId: string,
+  slot: number,
+): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const entry = await getLiveEntry(buckets.counts, runId);
+    if (!entry) {
+      if (await tryCreate(buckets.counts, runId, `${slot}`)) return;
+      continue;
+    }
+    const current = Number(kvValueToString(entry.value));
+    if (Number.isInteger(current) && current >= slot) return;
+    try {
+      await buckets.counts.update(runId, `${slot}`, entry.revision);
+      return;
+    } catch (err) {
+      if (!isWrongLastSequence(err)) throw err;
+    }
+  }
+  debug(`event counter for ${runId} not advanced to ${slot}; next append re-probes`);
+}
+
+/**
+ * Append an event at the next free slot of the run's log.
+ *
+ * The slot is taken by the same KV `create()` that lands the event: the
+ * key `<runId>.<slotToEventId(slot)>` can be created exactly once, so two
+ * concurrent appends can never share a position. A losing probe means the
+ * store advanced; the loser takes the next position, keeping the log dense
+ * from slot 1 (the probe start never exceeds the committed count + 1).
+ *
+ * `ensureOwnership` is the creation-claim fence: it is re-checked before
+ * every commit attempt, and a false answer aborts with null so a writer
+ * resuming from a long stall adopts the healer's event instead of
+ * appending a duplicate.
+ */
+export async function appendEventAtNextSlot(
+  buckets: EventLogBuckets,
+  event: Omit<StoredEventShape, 'eventId'>,
+): Promise<StoredEventShape>;
+export async function appendEventAtNextSlot(
+  buckets: EventLogBuckets,
+  event: Omit<StoredEventShape, 'eventId'>,
+  ensureOwnership: () => Promise<boolean>,
+): Promise<StoredEventShape | null>;
+export async function appendEventAtNextSlot(
+  buckets: EventLogBuckets,
+  event: Omit<StoredEventShape, 'eventId'>,
+  ensureOwnership?: () => Promise<boolean>,
+): Promise<StoredEventShape | null> {
+  const start = (await readEventCount(buckets, event.runId)) + FIRST_EVENT_SLOT;
+  for (let slot = start; slot < start + MAX_SLOT_PROBES; slot++) {
+    if (ensureOwnership && !(await ensureOwnership())) return null;
+    const eventId = slotToEventId(slot);
+    const stored: StoredEventShape = { ...event, eventId };
+    if (await tryCreate(buckets.events, eventKey(event.runId, eventId), stringify(stored))) {
+      await advanceEventCount(buckets, event.runId, slot);
+      return stored;
+    }
+  }
+  throw new WorkflowWorldError(
+    `Slot contention on run "${event.runId}" did not settle after ${MAX_SLOT_PROBES} probes`,
+    { status: 409 },
+  );
+}
+
+/** Locate an already-committed creation event for (eventType, correlationId)
+ * in the run's log. Bounded by the log length; only used on the rare heal
+ * and adopt paths. Non-slot (legacy) ids are skipped: legacy logs never
+ * participate in claim arbitration. */
+export async function findCreationEvent(
+  buckets: EventLogBuckets,
+  runId: string,
+  eventType: string,
+  correlationId: string | undefined,
+): Promise<StoredEventShape | null> {
+  const eventIds = (await collectIndexKeys(buckets.events, `${runId}.`))
+    .filter((id) => eventIdToSlot(id) !== null)
+    .sort(compareIds);
+  for (const eventId of eventIds) {
+    const entry = await getLiveEntry(buckets.events, eventKey(runId, eventId));
+    if (!entry) continue;
+    const event = parse<StoredEventShape>(kvValueToString(entry.value));
+    if (event.eventType === eventType && event.correlationId === correlationId) {
+      return event;
+    }
+  }
+  return null;
+}
+
+export type CreationOutcome =
+  | { type: 'appended' | 'adopted'; event: StoredEventShape }
+  | { type: 'exists' };
+
+/** Collaborators for one creation-claim arbitration. */
+export interface CreationEventDeps {
+  claims: KV;
+  /** Commit the creation event; must return null once `ensureOwnership`
+   * answers false (the claim moved and the appender must adopt). */
+  append: (ensureOwnership: () => Promise<boolean>) => Promise<StoredEventShape | null>;
+  /** Locate an already-committed creation event for this claim. */
+  findExisting: () => Promise<StoredEventShape | null>;
+  /** Read a committed event of this run by id. */
+  readEvent: (eventId: string) => Promise<StoredEventShape | null>;
+}
+
+/**
+ * Exactly-once gate for a creation event: the atomic claim `create()`
+ * elects one appender per (runId, correlationId, eventType); everyone else
+ * observes the committed event id ('exists'). A claim stuck at 'pending'
+ * past the poll window means the winner crashed; one healer takes over via
+ * revision CAS. The healer first scans the log and adopts an event the
+ * winner already committed (a crash between append and claim resolution),
+ * and every appender re-verifies its claim revision before each commit
+ * attempt, so a winner resuming from a long stall adopts the healer's
+ * event instead of appending a duplicate. A claim stuck at 'healing' means
+ * the healer crashed too: give up with 'exists' rather than risk a
+ * duplicate append.
+ */
+export async function ensureCreationEvent(
+  claimKey: string,
+  deps: CreationEventDeps,
+): Promise<CreationOutcome> {
+  const ownershipAt = (revision: number, state: string) => async (): Promise<boolean> => {
+    const entry = await getLiveEntry(deps.claims, claimKey);
+    return entry !== null && entry.revision === revision && kvValueToString(entry.value) === state;
+  };
+
+  /** The claim moved under an appender: wait for its holder to resolve it
+   * to an event id, then adopt that event. */
+  const adoptResolvedClaim = async (): Promise<CreationOutcome> => {
+    const deadline = Date.now() + CLAIM_POLL_TIMEOUT_MS;
+    for (;;) {
+      const entry = await getLiveEntry(deps.claims, claimKey);
+      if (!entry) return { type: 'exists' };
+      const value = kvValueToString(entry.value);
+      if (value !== CLAIM_PENDING && value !== CLAIM_HEALING) {
+        const event = await deps.readEvent(value);
+        if (!event) {
+          throw new WorkflowWorldError(
+            `Creation claim "${claimKey}" resolved to unreadable event "${value}"`,
+            { status: 500 },
+          );
+        }
+        return { type: 'adopted', event };
+      }
+      if (Date.now() >= deadline) {
+        throw new WorkflowWorldError(
+          `Creation claim "${claimKey}" was taken over but never resolved`,
+          { status: 409 },
+        );
+      }
+      await delay(CLAIM_POLL_INTERVAL_MS);
+    }
+  };
+
+  /** Append under a held claim, then resolve the claim with a revision CAS
+   * so a takeover during the append is always detected. */
+  const commitAsOwner = async (revision: number, state: string): Promise<CreationOutcome> => {
+    const event = await deps.append(ownershipAt(revision, state));
+    if (event === null) {
+      return adoptResolvedClaim();
+    }
+    try {
+      await deps.claims.update(claimKey, event.eventId, revision);
+      return { type: 'appended', event };
+    } catch (err) {
+      if (!isWrongLastSequence(err)) throw err;
+      const resolved = await adoptResolvedClaim();
+      if (resolved.type !== 'exists' && resolved.event.eventId === event.eventId) {
+        return { type: 'appended', event };
+      }
+      throw new WorkflowWorldError(
+        `Duplicate creation event on "${claimKey}": committed ${event.eventId} ` +
+          `but the claim resolved elsewhere`,
+        { status: 500 },
+      );
+    }
+  };
+
+  const createdRev = await tryCreateRev(deps.claims, claimKey, CLAIM_PENDING);
+  if (createdRev !== null) {
+    return commitAsOwner(createdRev, CLAIM_PENDING);
+  }
+
+  let deadline = Date.now() + CLAIM_POLL_TIMEOUT_MS;
+  let sawHealing = false;
+  for (;;) {
+    const entry = await getLiveEntry(deps.claims, claimKey);
+    if (!entry) {
+      // Tombstoned between create() and get() (compaction race): reject
+      // rather than risk a duplicate append.
+      return { type: 'exists' };
+    }
+    const value = kvValueToString(entry.value);
+    if (value !== CLAIM_PENDING && value !== CLAIM_HEALING) {
+      return { type: 'exists' };
+    }
+    if (value === CLAIM_HEALING && !sawHealing) {
+      sawHealing = true;
+      deadline = Date.now() + CLAIM_POLL_TIMEOUT_MS;
+    }
+    if (Date.now() >= deadline) {
+      if (sawHealing) return { type: 'exists' };
+      let healingRev: number;
+      try {
+        healingRev = await deps.claims.update(claimKey, CLAIM_HEALING, entry.revision);
+      } catch (err) {
+        if (!isWrongLastSequence(err)) throw err;
+        continue; // another delivery moved the claim; re-read
+      }
+      // The winner may have appended before crashing (claim left 'pending'
+      // with the event committed): adopt its event, never append a second.
+      const existing = await deps.findExisting();
+      if (existing) {
+        try {
+          await deps.claims.update(claimKey, existing.eventId, healingRev);
+        } catch (err) {
+          if (!isWrongLastSequence(err)) throw err;
+          const latest = await getLiveEntry(deps.claims, claimKey);
+          const latestValue = latest ? kvValueToString(latest.value) : null;
+          if (latestValue !== existing.eventId) {
+            throw new WorkflowWorldError(
+              `Creation claim "${claimKey}" diverged during heal: ` +
+                `found ${existing.eventId}, claim holds ${String(latestValue)}`,
+              { status: 500 },
+            );
+          }
+        }
+        return { type: 'adopted', event: existing };
+      }
+      return commitAsOwner(healingRev, CLAIM_HEALING);
+    }
+    await delay(CLAIM_POLL_INTERVAL_MS);
+  }
+}
+
 /**
  * Create storage for workflow events using JetStream KV Store
  */
@@ -565,126 +844,29 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
   // Slot allocation
   // ------------------------------------------------------------------
 
-  /** The run's committed event count: the advisory counter, or (cold counter)
-   * the max slot found in the stored log. Never overstates the log. */
-  async function readEventCount(runId: string): Promise<number> {
-    const entry = await getLiveEntry(eventCountsBucket, runId);
-    if (entry) {
-      const count = Number(kvValueToString(entry.value));
-      if (!Number.isInteger(count) || count < 0) {
-        throw new WorkflowWorldError(`Corrupt event counter for run "${runId}"`, { status: 500 });
-      }
-      return count;
-    }
-    let max = 0;
-    for (const eventId of await collectIndexKeys(eventsBucket, `${runId}.`)) {
-      const slot = eventIdToSlot(eventId);
-      if (slot !== null && slot > max) max = slot;
-    }
-    return max;
+  const logBuckets = (): EventLogBuckets => ({ events: eventsBucket, counts: eventCountsBucket });
+
+  /** Append a non-creation event at the next free slot of this run's log. */
+  function appendEvent(event: Omit<StoredEventShape, 'eventId'>): Promise<StoredEventShape> {
+    return appendEventAtNextSlot(logBuckets(), event);
   }
 
-  /** Advance the advisory counter to `slot`, forward-only. Best effort: the
-   * committed event is the truth, a stale counter only costs probes. */
-  async function advanceEventCount(runId: string, slot: number): Promise<void> {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const entry = await getLiveEntry(eventCountsBucket, runId);
-      if (!entry) {
-        if (await tryCreate(eventCountsBucket, runId, `${slot}`)) return;
-        continue;
-      }
-      const current = Number(kvValueToString(entry.value));
-      if (Number.isInteger(current) && current >= slot) return;
-      try {
-        await eventCountsBucket.update(runId, `${slot}`, entry.revision);
-        return;
-      } catch (err) {
-        if (!isWrongLastSequence(err)) throw err;
-      }
-    }
-    debug(`event counter for ${runId} not advanced to ${slot}; next append re-probes`);
-  }
-
-  /**
-   * Append an event at the next free slot of the run's log.
-   *
-   * The slot is taken by the same KV `create()` that lands the event: the
-   * key `<runId>.<slotToEventId(slot)>` can be created exactly once, so two
-   * concurrent appends can never share a position. A losing probe means the
-   * store advanced; the loser takes the next position, keeping the log dense
-   * from slot 1 (the probe start never exceeds the committed count + 1).
-   */
-  async function appendEventAtNextSlot(
-    event: Omit<StoredEventShape, 'eventId'>,
-  ): Promise<StoredEventShape> {
-    const start = (await readEventCount(event.runId)) + FIRST_EVENT_SLOT;
-    for (let slot = start; slot < start + MAX_SLOT_PROBES; slot++) {
-      const eventId = slotToEventId(slot);
-      const stored: StoredEventShape = { ...event, eventId };
-      if (await tryCreate(eventsBucket, eventKey(event.runId, eventId), stringify(stored))) {
-        await advanceEventCount(event.runId, slot);
-        return stored;
-      }
-    }
-    throw new WorkflowWorldError(
-      `Slot contention on run "${event.runId}" did not settle after ${MAX_SLOT_PROBES} probes`,
-      { status: 409 },
-    );
-  }
-
-  type CreationOutcome = { type: 'appended'; event: StoredEventShape } | { type: 'exists' };
-
-  /**
-   * Exactly-once gate for a creation event: the atomic claim `create()`
-   * elects one appender per (runId, correlationId, eventType); everyone else
-   * observes the committed event id ('exists'). A claim stuck at 'pending'
-   * past the poll window means the winner crashed between claim and append;
-   * one healer takes over via revision CAS and completes the append. A claim
-   * stuck at 'healing' means the healer crashed too: give up with 'exists'
-   * rather than risk a duplicate append.
-   */
-  async function ensureCreationEvent(
+  /** Arbitrate one creation event through the claims bucket. */
+  function ensureCreation(
     runId: string,
     claimSuffix: string,
-    append: () => Promise<StoredEventShape>,
+    body: Omit<StoredEventShape, 'eventId'>,
   ): Promise<CreationOutcome> {
-    const claimKey = `${runId}.${claimSuffix}`;
-    if (await tryCreate(creationClaimsBucket, claimKey, CLAIM_PENDING)) {
-      const event = await append();
-      await creationClaimsBucket.put(claimKey, event.eventId);
-      return { type: 'appended', event };
-    }
-    let deadline = Date.now() + CLAIM_POLL_TIMEOUT_MS;
-    let sawHealing = false;
-    for (;;) {
-      const entry = await getLiveEntry(creationClaimsBucket, claimKey);
-      if (!entry) {
-        // Tombstoned between create() and get() (compaction race): reject
-        // rather than risk a duplicate append.
-        return { type: 'exists' };
-      }
-      const value = kvValueToString(entry.value);
-      if (value !== CLAIM_PENDING && value !== CLAIM_HEALING) {
-        return { type: 'exists' };
-      }
-      if (value === CLAIM_HEALING && !sawHealing) {
-        sawHealing = true;
-        deadline = Date.now() + CLAIM_POLL_TIMEOUT_MS;
-      }
-      if (Date.now() >= deadline) {
-        if (sawHealing) return { type: 'exists' };
-        try {
-          await creationClaimsBucket.update(claimKey, CLAIM_HEALING, entry.revision);
-        } catch (err) {
-          if (!isWrongLastSequence(err)) throw err;
-          continue; // another delivery moved the claim; re-read
-        }
-        const event = await append();
-        await creationClaimsBucket.put(claimKey, event.eventId);
-        return { type: 'appended', event };
-      }
-      await delay(CLAIM_POLL_INTERVAL_MS);
-    }
+    const buckets = logBuckets();
+    return ensureCreationEvent(`${runId}.${claimSuffix}`, {
+      claims: creationClaimsBucket,
+      append: (ensureOwnership) => appendEventAtNextSlot(buckets, body, ensureOwnership),
+      findExisting: () => findCreationEvent(buckets, runId, body.eventType, body.correlationId),
+      readEvent: async (eventId) => {
+        const entry = await getLiveEntry(eventsBucket, eventKey(runId, eventId));
+        return entry ? parse<StoredEventShape>(kvValueToString(entry.value)) : null;
+      },
+    });
   }
 
   /**
@@ -833,6 +1015,18 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
       case 'wait_completed':
       case 'hook_received': {
+        // Identity guard: a legacy (wevt_) event must never land in a
+        // slot-numbered log; mixed identities silently corrupt replay order.
+        const existingIds = await collectIndexKeys(eventsBucket, `${runId}.`);
+        const slotted = existingIds.find((id) => eventIdToSlot(id) !== null);
+        if (slotted !== undefined) {
+          throw new WorkflowWorldError(
+            `Run "${runId}" is marked legacy (specVersion ` +
+              `${currentRun.specVersion ?? 'undefined'}) but its log is slot-numbered ` +
+              `(found "${slotted}"); refusing to append a legacy event`,
+            { status: 500 },
+          );
+        }
         const createdAt = new Date();
         const event: StoredEventShape = {
           ...data,
@@ -960,9 +1154,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           // The synthetic run_created lands before the run_started appended
           // below, so it takes the earlier slot and replays first. The claim
           // makes it exactly-once against a concurrent run_created writer.
-          await ensureCreationEvent(effectiveRunId, `__run__.run_created`, () =>
-            appendEventAtNextSlot(runCreatedBody),
-          );
+          await ensureCreation(effectiveRunId, `__run__.run_created`, runCreatedBody);
           currentRun = { status: 'pending', specVersion: effectiveSpecVersion };
         } else {
           // Run already exists (concurrent run_created won the race):
@@ -975,10 +1167,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           }
           // Heal a run_created writer that crashed between its entity create
           // and its event append: the claim protocol keeps this exactly-once.
-          if ((await readEventCount(effectiveRunId)) === 0) {
-            await ensureCreationEvent(effectiveRunId, `__run__.run_created`, () =>
-              appendEventAtNextSlot(runCreatedBody),
-            );
+          if ((await readEventCount(logBuckets(), effectiveRunId)) === 0) {
+            await ensureCreation(effectiveRunId, `__run__.run_created`, runCreatedBody);
           }
         }
       }
@@ -1017,7 +1207,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       // Idempotent operation
       if (data.eventType === 'run_cancelled' && currentRun.status === 'cancelled') {
         const fullRunEntry = await getLiveEntry(runsBucket, effectiveRunId);
-        const stored = await appendEventAtNextSlot({
+        const stored = await appendEvent({
           ...data,
           runId: effectiveRunId,
           createdAt: new Date(),
@@ -1162,18 +1352,16 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       await indexRunStatus(effectiveRunId, 'pending');
       run = WorkflowRunSchema.parse(compact(newRun));
 
-      const outcome = await ensureCreationEvent(effectiveRunId, `__run__.run_created`, () =>
-        appendEventAtNextSlot({
-          ...data,
-          runId: effectiveRunId,
-          createdAt: now,
-          specVersion: effectiveSpecVersion,
-        }),
-      );
+      const outcome = await ensureCreation(effectiveRunId, `__run__.run_created`, {
+        ...data,
+        runId: effectiveRunId,
+        createdAt: now,
+        specVersion: effectiveSpecVersion,
+      });
       // 'exists' here means the resilient-start bootstrap healed the event
       // between our entity create and our claim; read it back from slot 1.
       const storedEvent =
-        outcome.type === 'appended'
+        outcome.type !== 'exists'
           ? outcome.event
           : await (async () => {
               const entry = await getLiveEntry(
@@ -1213,17 +1401,12 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
       const stepKey = `${effectiveRunId}.${data.correlationId}`;
       const created = await tryCreate(stepsBucket, stepKey, stringify(newStep));
-      const outcome = await ensureCreationEvent(
-        effectiveRunId,
-        `${data.correlationId}.step_created`,
-        () =>
-          appendEventAtNextSlot({
-            ...data,
-            runId: effectiveRunId,
-            createdAt: now,
-            specVersion: effectiveSpecVersion,
-          }),
-      );
+      const outcome = await ensureCreation(effectiveRunId, `${data.correlationId}.step_created`, {
+        ...data,
+        runId: effectiveRunId,
+        createdAt: now,
+        specVersion: effectiveSpecVersion,
+      });
       if (outcome.type === 'exists') {
         throw new EntityConflictError(`Step "${data.correlationId}" already exists`);
       }
@@ -1302,7 +1485,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         // conflicting holder) so the workflow fails gracefully when the
         // hook is awaited, instead of throwing here. The rightful owner's
         // token mapping is left untouched.
-        const conflictEvent = await appendEventAtNextSlot({
+        const conflictEvent = await appendEvent({
           eventType: 'hook_conflict',
           correlationId: data.correlationId,
           eventData: {
@@ -1327,14 +1510,12 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         // event writes. The claims bucket arbitrates: a true duplicate
         // throws EntityConflictError (so the runtime's replay catch path
         // swallows it), an orphan is healed by the claim winner.
-        const outcome = await ensureCreationEvent(effectiveRunId, `${hookId}.hook_created`, () =>
-          appendEventAtNextSlot({
-            ...data,
-            runId: effectiveRunId,
-            createdAt: now,
-            specVersion: effectiveSpecVersion,
-          }),
-        );
+        const outcome = await ensureCreation(effectiveRunId, `${hookId}.hook_created`, {
+          ...data,
+          runId: effectiveRunId,
+          createdAt: now,
+          specVersion: effectiveSpecVersion,
+        });
         if (outcome.type === 'exists') {
           throw new EntityConflictError(`Hook "${hookId}" already created`);
         }
@@ -1359,14 +1540,12 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
       await hooksBucket.put(hookId, stringify(newHook));
       await indexHook(effectiveRunId, hookId);
-      const outcome = await ensureCreationEvent(effectiveRunId, `${hookId}.hook_created`, () =>
-        appendEventAtNextSlot({
-          ...data,
-          runId: effectiveRunId,
-          createdAt: now,
-          specVersion: effectiveSpecVersion,
-        }),
-      );
+      const outcome = await ensureCreation(effectiveRunId, `${hookId}.hook_created`, {
+        ...data,
+        runId: effectiveRunId,
+        createdAt: now,
+        specVersion: effectiveSpecVersion,
+      });
       if (outcome.type === 'exists') {
         throw new EntityConflictError(`Hook "${hookId}" already created`);
       }
@@ -1388,17 +1567,12 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         updatedAt: now,
       };
       const created = await tryCreate(waitsBucket, waitKey, stringify(newWait));
-      const outcome = await ensureCreationEvent(
-        effectiveRunId,
-        `${data.correlationId}.wait_created`,
-        () =>
-          appendEventAtNextSlot({
-            ...data,
-            runId: effectiveRunId,
-            createdAt: now,
-            specVersion: effectiveSpecVersion,
-          }),
-      );
+      const outcome = await ensureCreation(effectiveRunId, `${data.correlationId}.wait_created`, {
+        ...data,
+        runId: effectiveRunId,
+        createdAt: now,
+        specVersion: effectiveSpecVersion,
+      });
       if (outcome.type === 'exists') {
         throw new EntityConflictError(`Wait "${data.correlationId}" already exists`);
       }
@@ -1674,16 +1848,14 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           throw new EntityConflictError(`Step "${stepId}" already created`);
         }
         await indexStep(effectiveRunId, stepId);
-        const outcome = await ensureCreationEvent(effectiveRunId, `${stepId}.step_created`, () =>
-          appendEventAtNextSlot({
-            eventType: 'step_created',
-            runId: effectiveRunId,
-            createdAt: now,
-            specVersion: effectiveSpecVersion,
-            correlationId: stepId,
-            eventData: { stepName: lazyData.stepName, input: lazyData.input },
-          }),
-        );
+        const outcome = await ensureCreation(effectiveRunId, `${stepId}.step_created`, {
+          eventType: 'step_created',
+          runId: effectiveRunId,
+          createdAt: now,
+          specVersion: effectiveSpecVersion,
+          correlationId: stepId,
+          eventData: { stepName: lazyData.stepName, input: lazyData.input },
+        });
         if (outcome.type === 'exists') {
           throw new EntityConflictError(`Step "${stepId}" already created`);
         }
@@ -1873,7 +2045,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       delete (eventBody as { eventData?: unknown }).eventData;
     }
 
-    const storedEvent = await appendEventAtNextSlot(eventBody);
+    const storedEvent = await appendEvent(eventBody);
     const parsed = EventSchema.parse(storedEvent);
 
     // Preload all events for run_started to reduce TTFB

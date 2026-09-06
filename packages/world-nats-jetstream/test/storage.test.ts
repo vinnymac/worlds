@@ -1,13 +1,22 @@
 import { GenericContainer, type StartedTestContainer } from 'testcontainers';
 import type { WorkflowRun, Step } from '@workflow/world';
-import { eventIdToSlot, slotToEventId } from '@workflow/world';
+import { eventIdToSlot, slotToEventId, SPEC_VERSION_CURRENT } from '@workflow/world';
 import { connect } from '@nats-io/transport-node';
 import { jetstream } from '@nats-io/jetstream';
 import { Kvm } from '@nats-io/kv';
 import { ulid } from 'ulid';
 import { afterAll, beforeAll, describe, expect, it, test } from 'vitest';
 import { expectEventType, expectRejectedWith } from '@fantasticfour/testing';
+import { parse, stringify } from '@fantasticfour/shared';
 import { createWorld } from '../src/index.js';
+import {
+  appendEventAtNextSlot,
+  ensureCreationEvent,
+  findCreationEvent,
+  type CreationEventDeps,
+  type EventLogBuckets,
+  type StoredEventShape,
+} from '../src/storage.js';
 
 describe('Storage (NATS JetStream integration)', () => {
   if (process.platform === 'win32') {
@@ -573,6 +582,295 @@ describe('Storage (NATS JetStream integration)', () => {
         eventList.data.filter((e) => e.eventType === 'step_created' && e.correlationId === stepId),
       ).toHaveLength(1);
     }, 30_000);
+
+    it('a redelivery adopts a creation event whose winner crashed before resolving its claim', async () => {
+      // Crash window three: entity, event and counter written, claim left
+      // 'pending' (a crash between the append and the claim resolution).
+      // The healer must find the committed event and adopt it, never append
+      // a second one.
+      const run = await createRun();
+      const stepId = 'step-claim-adopt';
+
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const kvm = new Kvm(jetstream(nc));
+        const stepsBucket = await kvm.create('test_steps', { history: 10 });
+        const eventsBucket = await kvm.create('test_events', { history: 10 });
+        const countsBucket = await kvm.create('test_event_counts', { history: 1 });
+        const claimsBucket = await kvm.create('test_creation_claims', { history: 1 });
+
+        const now = new Date();
+        await stepsBucket.create(
+          `${run.runId}.${stepId}`,
+          stringify({
+            runId: run.runId,
+            stepId,
+            stepName: 'test-step',
+            input: ['input1'],
+            status: 'pending',
+            attempt: 0,
+            specVersion: run.specVersion,
+            createdAt: now,
+            updatedAt: now,
+          }),
+        );
+        await eventsBucket.create(
+          `${run.runId}.${slotToEventId(2)}`,
+          stringify({
+            eventType: 'step_created',
+            runId: run.runId,
+            eventId: slotToEventId(2),
+            correlationId: stepId,
+            eventData: { stepName: 'test-step', input: ['input1'] },
+            createdAt: now,
+            specVersion: run.specVersion,
+          }),
+        );
+        await countsBucket.put(run.runId, '2');
+        await claimsBucket.create(`${run.runId}.${stepId}.step_created`, 'pending');
+      } finally {
+        await nc.close();
+      }
+
+      const healed = await world.events.create(run.runId, {
+        eventType: 'step_created',
+        correlationId: stepId,
+        eventData: { stepName: 'test-step', input: ['input1'] },
+      });
+      // The redelivery adopts the crashed winner's event at slot 2.
+      expect(healed.event?.eventId).toBe(slotToEventId(2));
+      expect(healed.step?.stepId).toBe(stepId);
+
+      const eventList = await world.events.list({ runId: run.runId });
+      expect(
+        eventList.data.filter((e) => e.eventType === 'step_created' && e.correlationId === stepId),
+      ).toHaveLength(1);
+
+      // The claim now resolves to the adopted event id.
+      const verify = await connect({ servers: natsUrl });
+      try {
+        const claims = await new Kvm(jetstream(verify)).create('test_creation_claims', {
+          history: 1,
+        });
+        const entry = await claims.get(`${run.runId}.${stepId}.step_created`);
+        expect(entry && new TextDecoder().decode(entry.value)).toBe(slotToEventId(2));
+      } finally {
+        await verify.close();
+      }
+
+      // And a further redelivery is now a true duplicate.
+      await expect(
+        world.events.create(run.runId, {
+          eventType: 'step_created',
+          correlationId: stepId,
+          eventData: { stepName: 'test-step', input: ['input1'] },
+        }),
+      ).rejects.toMatchObject({ name: 'EntityConflictError' });
+    }, 30_000);
+
+    it('a winner resuming from a stall adopts the healer event instead of double-appending', async () => {
+      // Frozen winner: claims, stalls past the takeover window, wakes after
+      // the healer appended. Its pre-commit ownership check must abort the
+      // append and adopt the healer's event, leaving one event and a claim
+      // both sides agree on.
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const kvm = new Kvm(jetstream(nc));
+        const events = await kvm.create('test_events', { history: 10 });
+        const counts = await kvm.create('test_event_counts', { history: 1 });
+        const claims = await kvm.create('test_creation_claims', { history: 1 });
+        const buckets: EventLogBuckets = { events, counts };
+
+        const runId = `wrun_${ulid()}`;
+        const stepId = 'step-frozen-winner';
+        const claimKey = `${runId}.${stepId}.step_created`;
+        const body: Omit<StoredEventShape, 'eventId'> = {
+          eventType: 'step_created',
+          runId,
+          correlationId: stepId,
+          eventData: { stepName: 'test-step', input: [] },
+          createdAt: new Date(),
+          specVersion: SPEC_VERSION_CURRENT,
+        };
+        const makeDeps = (beforeAppend?: Promise<void>): CreationEventDeps => ({
+          claims,
+          append: async (ensureOwnership) => {
+            if (beforeAppend) await beforeAppend;
+            return appendEventAtNextSlot(buckets, body, ensureOwnership);
+          },
+          findExisting: () => findCreationEvent(buckets, runId, 'step_created', stepId),
+          readEvent: async (eventId) => {
+            const entry = await events.get(`${runId}.${eventId}`);
+            if (!entry || entry.operation !== 'PUT') return null;
+            return parse<StoredEventShape>(new TextDecoder().decode(entry.value));
+          },
+        });
+
+        let releaseWinner!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          releaseWinner = resolve;
+        });
+        const winner = ensureCreationEvent(claimKey, makeDeps(gate));
+
+        // Wait for the winner's claim so the healer takes the takeover path.
+        for (;;) {
+          const entry = await claims.get(claimKey);
+          if (entry && entry.operation === 'PUT') break;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+
+        const healer = await ensureCreationEvent(claimKey, makeDeps());
+        if (healer.type === 'exists') throw new Error('healer should have appended');
+        expect(healer.type).toBe('appended');
+        expect(healer.event.eventId).toBe(slotToEventId(1));
+
+        releaseWinner();
+        const winnerOutcome = await winner;
+        if (winnerOutcome.type === 'exists') throw new Error('winner should have adopted');
+        expect(winnerOutcome.type).toBe('adopted');
+        expect(winnerOutcome.event.eventId).toBe(healer.event.eventId);
+
+        // Exactly one creation event in the log.
+        const keys: string[] = [];
+        const iter = await events.keys(`${runId}.>`);
+        for await (const key of iter) keys.push(key);
+        expect(keys).toEqual([`${runId}.${slotToEventId(1)}`]);
+
+        // Both sides agree on the resolved claim.
+        const claimEntry = await claims.get(claimKey);
+        expect(claimEntry && new TextDecoder().decode(claimEntry.value)).toBe(
+          healer.event.eventId,
+        );
+      } finally {
+        await nc.close();
+      }
+    }, 30_000);
+  });
+
+  describe('Legacy log identity guard', () => {
+    it('refuses a slot append into a wevt_ (v4) event log', async () => {
+      // A v4 run: legacy spec run entity, wevt_ ULID events. step_completed
+      // skips run validation, so before the guard it reached the slot
+      // appender and wrote evnt_...001 into the ULID log, which sorts before
+      // every wevt_ id and silently corrupts replay order.
+      const runId = `wrun_${ulid()}`;
+      const stepId = 'legacy-step';
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const kvm = new Kvm(jetstream(nc));
+        const runsBucket = await kvm.create('test_runs', { history: 10 });
+        const stepsBucket = await kvm.create('test_steps', { history: 10 });
+        const eventsBucket = await kvm.create('test_events', { history: 10 });
+        const now = new Date();
+        await runsBucket.create(
+          runId,
+          stringify({
+            runId,
+            deploymentId: 'test-deployment',
+            workflowName: 'legacy-flow',
+            specVersion: 3,
+            status: 'running',
+            input: [],
+            attributes: {},
+            createdAt: now,
+            updatedAt: now,
+          }),
+        );
+        await stepsBucket.create(
+          `${runId}.${stepId}`,
+          stringify({
+            runId,
+            stepId,
+            stepName: 'legacy-step',
+            input: [],
+            status: 'running',
+            attempt: 1,
+            specVersion: 3,
+            createdAt: now,
+            updatedAt: now,
+          }),
+        );
+        await eventsBucket.create(
+          `${runId}.wevt_${ulid()}`,
+          stringify({
+            eventType: 'run_created',
+            runId,
+            eventId: `wevt_${ulid()}`,
+            createdAt: now,
+            specVersion: 3,
+          }),
+        );
+
+        await expect(
+          world.events.create(runId, {
+            eventType: 'step_completed',
+            correlationId: stepId,
+            eventData: { result: 1 },
+          }),
+        ).rejects.toThrow(/legacy/);
+
+        // No slot id ever lands in the legacy log.
+        const keys: string[] = [];
+        const iter = await eventsBucket.keys(`${runId}.>`);
+        for await (const key of iter) keys.push(key);
+        expect(keys.filter((k) => k.includes('.evnt_'))).toHaveLength(0);
+      } finally {
+        await nc.close();
+      }
+    });
+
+    it('refuses a legacy event into a slot-numbered log', async () => {
+      // The reverse direction: a run entity marked legacy (specVersion <= 1
+      // routes through handleLegacyEvent) whose log is already slot-numbered
+      // must not receive a wevt_ event.
+      const runId = `wrun_${ulid()}`;
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const kvm = new Kvm(jetstream(nc));
+        const runsBucket = await kvm.create('test_runs', { history: 10 });
+        const eventsBucket = await kvm.create('test_events', { history: 10 });
+        const now = new Date();
+        await runsBucket.create(
+          runId,
+          stringify({
+            runId,
+            deploymentId: 'test-deployment',
+            workflowName: 'legacy-flow',
+            specVersion: 1,
+            status: 'running',
+            input: [],
+            attributes: {},
+            createdAt: now,
+            updatedAt: now,
+          }),
+        );
+        await eventsBucket.create(
+          `${runId}.${slotToEventId(1)}`,
+          stringify({
+            eventType: 'run_created',
+            runId,
+            eventId: slotToEventId(1),
+            createdAt: now,
+            specVersion: SPEC_VERSION_CURRENT,
+          }),
+        );
+
+        await expect(
+          world.events.create(runId, {
+            eventType: 'wait_completed',
+            correlationId: 'legacy-wait',
+            eventData: {},
+          }),
+        ).rejects.toThrow(/slot-numbered/);
+
+        const keys: string[] = [];
+        const iter = await eventsBucket.keys(`${runId}.>`);
+        for await (const key of iter) keys.push(key);
+        expect(keys.filter((k) => k.includes('.wevt_'))).toHaveLength(0);
+      } finally {
+        await nc.close();
+      }
+    });
   });
 
   describe('KV revision correctness', () => {
