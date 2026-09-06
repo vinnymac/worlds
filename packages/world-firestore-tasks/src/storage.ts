@@ -66,8 +66,9 @@ interface FirestoreStorageConfig {
 const DEFAULT_MAX_EVENTS_PER_RUN = 25_000;
 
 /** Upper bound on whole-transaction retries when a slot race or transaction
- * contention aborts a commit. */
-const MAX_CREATE_ATTEMPTS = 30;
+ * contention aborts a commit. Each collision round commits at least one
+ * writer, so this must exceed the largest plausible same-run fan-out. */
+const MAX_CREATE_ATTEMPTS = 100;
 
 /** A lost slot race surfaces as ALREADY_EXISTS (6) from the event doc create,
  * or as ABORTED (10) when the transaction's read set changed underneath it.
@@ -140,17 +141,46 @@ function fromFirestoreTimestamp(timestamp: unknown): Date | undefined {
  *
  * To work around this, we serialize values that contain nested arrays as JSON strings.
  */
-function hasNestedArrays(value: unknown): boolean {
-  if (!Array.isArray(value)) return false;
-
-  for (const item of value) {
-    if (Array.isArray(item)) return true;
-    if (typeof item === 'object' && item !== null && hasNestedArrays(item)) {
-      return true;
-    }
+function hasNestedArrays(value: unknown, parentIsArray = false): boolean {
+  if (Array.isArray(value)) {
+    if (parentIsArray) return true;
+    return value.some((item) => hasNestedArrays(item, true));
   }
-
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    !isBufferLike(value) &&
+    !(value instanceof Date)
+  ) {
+    // Arrays nested through maps still violate the Firestore rule.
+    return Object.values(value).some((item) => hasNestedArrays(item, false));
+  }
   return false;
+}
+
+/** JSON replacer for the nested-array path: binary values survive the round
+ * trip via an explicit marker instead of Buffer's ambiguous toJSON shape. */
+function bytesReplacer(this: Record<string, unknown>, key: string, value: unknown): unknown {
+  const original = this[key];
+  if (isBufferLike(original)) {
+    return { __wkf_bytes__: Buffer.from(original).toString('base64') };
+  }
+  return value;
+}
+
+function bytesReviver(_key: string, value: unknown): unknown {
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    typeof (value as Record<string, unknown>).__wkf_bytes__ === 'string' &&
+    Object.keys(value).length === 1
+  ) {
+    return new Uint8Array(
+      Buffer.from((value as Record<string, unknown>).__wkf_bytes__ as string, 'base64'),
+    );
+  }
+  return value;
 }
 
 /**
@@ -162,7 +192,7 @@ function serializeNestedArrays(value: unknown): unknown {
 
   if (hasNestedArrays(value)) {
     // Serialize to JSON with marker
-    return JSON.stringify({ __nested_array__: value });
+    return JSON.stringify({ __nested_array__: value }, bytesReplacer);
   }
 
   return value;
@@ -193,15 +223,8 @@ function convertBuffersToUint8Array(value: unknown): unknown {
     return value.toDate();
   }
 
-  // Check for serialized Buffer objects: { type: 'Buffer', data: [...] }
-  if (
-    typeof value === 'object' &&
-    !Array.isArray(value) &&
-    (value as Record<string, unknown>).type === 'Buffer' &&
-    Array.isArray((value as Record<string, unknown>).data)
-  ) {
-    return new Uint8Array((value as Record<string, unknown>).data as number[]);
-  }
+  // Only genuine binary instances convert. A user payload shaped like
+  // Buffer's toJSON output ({ type: 'Buffer', data: [...] }) is data.
 
   if (Array.isArray(value)) {
     let result: unknown[] | undefined;
@@ -241,7 +264,7 @@ function deserializeNestedArrays(value: unknown): unknown {
   if (typeof value === 'string') {
     if (!value.startsWith('{"__nested_array__":')) return value;
     try {
-      const parsed = JSON.parse(value);
+      const parsed = JSON.parse(value, bytesReviver);
       if (parsed && typeof parsed === 'object' && '__nested_array__' in parsed) {
         return convertBuffersToUint8Array(parsed.__nested_array__);
       }
@@ -252,6 +275,23 @@ function deserializeNestedArrays(value: unknown): unknown {
   }
 
   return convertBuffersToUint8Array(value);
+}
+
+/** Per-value nested-array serialization for eventData maps, mirroring the
+ * run/step input treatment so replay reads back the original shape. */
+function serializeEventData(eventData: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(eventData).map(([key, value]) => [key, serializeNestedArrays(value)]),
+  );
+}
+
+function deserializeEventData(eventData: unknown): unknown {
+  if (eventData === null || typeof eventData !== 'object' || Array.isArray(eventData)) {
+    return convertBuffersToUint8Array(eventData);
+  }
+  return Object.fromEntries(
+    Object.entries(eventData).map(([key, value]) => [key, deserializeNestedArrays(value)]),
+  );
 }
 
 /**
@@ -355,9 +395,18 @@ function waitFromDoc(data: FirebaseFirestore.DocumentData): Wait {
 function eventFromDoc(data: FirebaseFirestore.DocumentData): Event {
   return {
     ...data,
-    eventData: convertBuffersToUint8Array(data.eventData),
+    eventData: deserializeEventData(data.eventData),
     createdAt: fromFirestoreTimestamp(data.createdAt),
   } as Event;
+}
+
+/** Parse a stored event record back to the spec shape for responses. */
+function parseEventRecord(record: Record<string, unknown>): Event {
+  return EventSchema.parse(
+    record.eventData !== undefined
+      ? { ...record, eventData: deserializeEventData(record.eventData) }
+      : record,
+  );
 }
 
 export function createStorage(config: FirestoreStorageConfig): Storage {
@@ -593,6 +642,11 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
           if (correlationId !== undefined && record.correlationId === undefined) {
             record.correlationId = correlationId;
           }
+          // Firestore rejects directly nested arrays; store eventData values
+          // through the same serialization the run/step inputs use.
+          if (record.eventData !== undefined) {
+            record.eventData = serializeEventData(record.eventData as Record<string, unknown>);
+          }
           return { eventId, eventRef: eventsCol.doc(eventId), record };
         },
       };
@@ -657,6 +711,17 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
       data.eventType === 'run_failed' ||
       data.eventType === 'run_cancelled';
 
+    // Newer-spec choke point covering every event type, including the
+    // entity-free default case. specVersion is immutable once stamped, so a
+    // plain read suffices; the per-case transactional guards stay as the
+    // race-tight backstop.
+    if (data.eventType !== 'run_created') {
+      const specSnap = await runRef.get();
+      if (specSnap.exists) {
+        assertSpecSupported((specSnap.data() as FirebaseFirestore.DocumentData).specVersion);
+      }
+    }
+
     let result: EventResult;
 
     switch (data.eventType) {
@@ -717,7 +782,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             updatedAt: now,
           };
           return {
-            event: stripEventDataRefs(EventSchema.parse(record), resolveData),
+            event: stripEventDataRefs(parseEventRecord(record), resolveData),
             run,
             maxEvents: maxEventsPerRun,
           };
@@ -928,7 +993,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
           result = { run: txResult.unchangedRun };
         } else {
           result = {
-            event: stripEventDataRefs(EventSchema.parse(txResult.record), resolveData),
+            event: stripEventDataRefs(parseEventRecord(txResult.record), resolveData),
             run:
               txResult.bootstrappedRun ?? txResult.unchangedRun ?? (await getRun(effectiveRunId)),
           };
@@ -987,7 +1052,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
           tx.update(runRef, { attributes, updatedAt: now });
 
           return {
-            event: stripEventDataRefs(EventSchema.parse(record), resolveData),
+            event: stripEventDataRefs(parseEventRecord(record), resolveData),
             run: { ...currentRun, attributes, updatedAt: now },
           };
         });
@@ -1057,7 +1122,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             createdAt: now,
             updatedAt: now,
           };
-          return { event: stripEventDataRefs(EventSchema.parse(record), resolveData), step };
+          return { event: stripEventDataRefs(parseEventRecord(record), resolveData), step };
         });
         break;
       }
@@ -1230,7 +1295,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
         );
 
         result = {
-          event: stripEventDataRefs(EventSchema.parse(txOut.record), resolveData),
+          event: stripEventDataRefs(parseEventRecord(txOut.record), resolveData),
           step: await getStep(effectiveRunId, correlationId),
           ...(txOut.stepCreated ? { stepCreated: true as const } : {}),
         };
@@ -1305,7 +1370,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
               const { eventRef, record } = allocator.allocate();
               tx.create(eventRef, record);
               return {
-                event: stripEventDataRefs(EventSchema.parse(record), resolveData),
+                event: stripEventDataRefs(parseEventRecord(record), resolveData),
                 hook: hookFromDoc(existing),
               };
             }
@@ -1318,7 +1383,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
               eventData: { token: hookData.token, conflictingRunId: existing.runId },
             });
             tx.create(eventRef, record);
-            return { event: stripEventDataRefs(EventSchema.parse(record), resolveData) };
+            return { event: stripEventDataRefs(parseEventRecord(record), resolveData) };
           }
 
           const now = new Date();
@@ -1340,7 +1405,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
           tx.set(tokenRef, hookDoc);
 
           return {
-            event: stripEventDataRefs(EventSchema.parse(record), resolveData),
+            event: stripEventDataRefs(parseEventRecord(record), resolveData),
             hook: HookSchema.parse(compact({ ...hookDoc, metadata: hookData.metadata })),
           };
         });
@@ -1375,7 +1440,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
           if (typeof hookDoc.token === 'string' && hookDoc.token.length > 0) {
             tx.delete(firestore.collection('hooks_by_token').doc(hookDoc.token));
           }
-          return { event: stripEventDataRefs(EventSchema.parse(record), resolveData) };
+          return { event: stripEventDataRefs(parseEventRecord(record), resolveData) };
         });
         break;
       }
@@ -1405,7 +1470,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
           );
           const { eventRef, record } = allocator.allocate();
           tx.create(eventRef, record);
-          return { event: stripEventDataRefs(EventSchema.parse(record), resolveData) };
+          return { event: stripEventDataRefs(parseEventRecord(record), resolveData) };
         });
         break;
       }
@@ -1461,7 +1526,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
           tx.create(waitRef, waitDoc);
 
           return {
-            event: stripEventDataRefs(EventSchema.parse(record), resolveData),
+            event: stripEventDataRefs(parseEventRecord(record), resolveData),
             wait: WaitSchema.parse(compact(waitDoc)),
           };
         });
@@ -1500,7 +1565,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
           tx.update(waitRef, { status: 'completed', completedAt: now, updatedAt: now });
 
           return {
-            event: stripEventDataRefs(EventSchema.parse(record), resolveData),
+            event: stripEventDataRefs(parseEventRecord(record), resolveData),
             wait: waitFromDoc({
               ...waitDoc,
               status: 'completed',
@@ -1518,7 +1583,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
         result = await runEventTransaction(async (tx, allocator) => {
           const { eventRef, record } = allocator.allocate();
           tx.create(eventRef, record);
-          return { event: stripEventDataRefs(EventSchema.parse(record), resolveData) };
+          return { event: stripEventDataRefs(parseEventRecord(record), resolveData) };
         });
         break;
       }
@@ -1583,6 +1648,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
       if (!snap.exists) {
         throw new WorkflowRunNotFoundError(runId);
       }
+      assertSpecSupported((snap.data() as FirebaseFirestore.DocumentData).specVersion);
       const current = ((snap.data() as FirebaseFirestore.DocumentData).attributes ?? {}) as Record<
         string,
         string
