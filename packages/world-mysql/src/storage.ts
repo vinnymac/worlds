@@ -44,6 +44,7 @@ import {
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  mintedSpecVersion,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   slotToEventId,
@@ -753,8 +754,10 @@ export function createEventsStorage(
       }
     }
 
-    // specVersion is always sent by the runtime, but we provide a fallback for safety
-    const effectiveSpecVersion: number = data.specVersion ?? SPEC_VERSION_CURRENT;
+    // specVersion is always sent by the runtime; the fallback is the same
+    // minted value the world declares, so an env-pinned world (see
+    // WORKFLOW_SEALED_LOG) never stamps a run above what it advertises.
+    const effectiveSpecVersion: number = data.specVersion ?? mintedSpecVersion();
     const resolveData = params?.resolveData ?? 'all';
     const now = new Date();
 

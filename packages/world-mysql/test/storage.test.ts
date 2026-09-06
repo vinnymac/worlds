@@ -2,12 +2,13 @@ import { expectEventType, expectRejectedWith } from '@fantasticfour/testing';
 import { MySqlContainer } from '@testcontainers/mysql';
 import { EntityConflictError, TooEarlyError } from '@workflow/errors';
 import type { Step, WorkflowRun } from '@workflow/world';
-import { eventIdToSlot, FIRST_EVENT_SLOT, slotToEventId } from '@workflow/world';
+import { eventIdToSlot, FIRST_EVENT_SLOT, mintedSpecVersion, slotToEventId } from '@workflow/world';
 import { drizzle } from 'drizzle-orm/mysql2';
 import type { MySql2Database } from 'drizzle-orm/mysql2';
 import mysql from 'mysql2/promise';
 import type { RowDataPacket } from 'mysql2/promise';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
+import { createMysqlWorld } from '../src/index.js';
 import * as schema from '../src/schema.js';
 import {
   createEventsStorage,
@@ -26,6 +27,7 @@ describe('Storage (MySQL integration)', () => {
   let container: Awaited<ReturnType<MySqlContainer['start']>>;
   let connection: mysql.Connection;
   let pool: mysql.Pool;
+  let dbUrl: string;
   let db: MySql2Database<typeof schema>;
   let runs: ReturnType<typeof createRunsStorage>;
   let steps: ReturnType<typeof createStepsStorage>;
@@ -75,7 +77,7 @@ describe('Storage (MySQL integration)', () => {
       .withCommand(['--default-authentication-plugin=mysql_native_password'])
       .start();
 
-    const dbUrl = `mysql://root:root@${container.getHost()}:${container.getPort()}/main`;
+    dbUrl = `mysql://root:root@${container.getHost()}:${container.getPort()}/main`;
     connection = await mysql.createConnection(dbUrl);
 
     await applyMigrations(connection);
@@ -423,6 +425,21 @@ describe('Storage (MySQL integration)', () => {
       eventData: { token: 'token-spec-version' },
     });
     expect(hookResult.hook?.specVersion).toBeTypeOf('number');
+  });
+
+  it('stamps created runs with the same spec version the world declares', async () => {
+    // Single source: the declaration and the stamped default both come from
+    // mintedSpecVersion(), so an env-pinned world (WORKFLOW_SEALED_LOG=0)
+    // can never stamp a run above what it advertises.
+    const run = await createRun();
+    expect(run.specVersion).toBe(mintedSpecVersion());
+
+    const world = createMysqlWorld({ databaseUrl: dbUrl });
+    try {
+      expect(world.specVersion).toBe(run.specVersion);
+    } finally {
+      await world.close();
+    }
   });
 
   describe('Terminal transition guards', () => {
