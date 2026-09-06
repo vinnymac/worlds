@@ -40,13 +40,13 @@ import {
   HookSchema,
   isChildEntityCreationEvent,
   isHookEventRequiringExistence,
-  isLegacySpecVersion,
   isStepEventType,
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   StepSchema,
   stripEventDataRefs,
   validateAttributeChanges,
@@ -99,6 +99,15 @@ function resolveMaxEventsPerRun(configured: number | undefined): number {
  * Legacy (pre-slot) runs keep time-ordered scores; slot runs never use this. */
 function eventIdTime(eventId: string): number {
   return decodeTime(eventId.slice(eventId.lastIndexOf('_') + 1));
+}
+
+/** True when the run's log predates slot identity. Covers true legacy runs
+ * (spec <= 1 or unstamped) AND v4 event-sourced runs (spec 2..5): both hold
+ * `wevt_` ULID logs scored by epoch ms, over which slot arithmetic would
+ * mint an `evnt_` id at a nonsense position. The committing Lua enforces the
+ * same boundary from the log tail itself. */
+function isPreSlotSpecVersion(v: number | undefined): boolean {
+  return v === undefined || v < SPEC_VERSION_SUPPORTS_SLOT_IDENTITY;
 }
 
 /** Digest of a stored entity's JSON, used as the compare value for the CAS
@@ -165,12 +174,23 @@ function filterRunData(
  * The by_run zset scores events by slot, so the max score + 1 IS the next
  * position. The event id is minted here (`evnt_` + zero-padded slot) and
  * substituted into the JSON payload via a caller-provided placeholder.
+ *
+ * Identity guard: a non-empty log whose tail is not an `evnt_` slot id is a
+ * pre-slot (`wevt_` ULID) log scored by epoch ms. Slot arithmetic over such
+ * scores would mint an `evnt_` id at a nonsense position, so the append
+ * refuses instead. The guard lives here, at the commit, so it holds even
+ * when a caller mis-routes.
  */
 const LUA_APPEND_EVENT_FN = `
   local function appendEvent(byRunKey, byCorrKey, eventKeyPrefix, eventJson, placeholder)
     local top = redis.call('ZREVRANGE', byRunKey, 0, 0, 'WITHSCORES')
     local slot = 1
     if top[2] then
+      if string.sub(top[1], 1, 5) ~= 'evnt_' then
+        error({err = 'event log identity conflict on ' .. byRunKey
+          .. ': slot-mode append against pre-slot log tail ' .. top[1]
+          .. '; refusing to mint an evnt_ id into a ULID log'})
+      end
       slot = tonumber(top[2]) + 1
     end
     local body = tostring(slot)
@@ -187,8 +207,10 @@ const LUA_APPEND_EVENT_FN = `
 
 /**
  * Append one event. Slot mode allocates the position at the commit; explicit
- * mode (legacy runs only) stores a caller-minted `wevt_` ULID with a
- * time-based score, keeping legacy logs internally consistent.
+ * mode (pre-slot runs only) stores a caller-minted `wevt_` ULID with a
+ * time-based score, keeping pre-slot logs internally consistent. Explicit
+ * mode carries the mirror-image identity guard: a `wevt_` id never lands on
+ * a log whose tail is a slot id.
  *
  * KEYS[1] = events by run index key
  * KEYS[2] = events by correlation index key (or placeholder)
@@ -202,6 +224,12 @@ const LUA_APPEND_EVENT_FN = `
  */
 const LUA_APPEND_EVENT = `${LUA_APPEND_EVENT_FN}
   if ARGV[5] ~= '' then
+    local top = redis.call('ZREVRANGE', KEYS[1], 0, 0)
+    if top[1] and string.sub(top[1], 1, 5) == 'evnt_' then
+      error({err = 'event log identity conflict on ' .. KEYS[1]
+        .. ': legacy-mode append against slot log tail ' .. top[1]
+        .. '; refusing to mint a wevt_ id into a slot log'})
+    end
     redis.call('SET', ARGV[1] .. ARGV[5], ARGV[2])
     redis.call('ZADD', KEYS[1], tonumber(ARGV[6]), ARGV[5])
     if ARGV[4] == '1' then
@@ -817,8 +845,9 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     return stored;
   }
 
-  /** Append a legacy (`wevt_` ULID) event with a time-based score. Only legacy
-   * runs (specVersion <= 1) take this path. */
+  /** Append a legacy (`wevt_` ULID) event with a time-based score. Only
+   * pre-slot runs (specVersion < SPEC_VERSION_SUPPORTS_SLOT_IDENTITY) take
+   * this path. */
   async function appendLegacyEvent(event: StoredEventShape): Promise<void> {
     await scripts.wfAppendEvent(
       eventsIndexKey(event.runId),
@@ -952,7 +981,9 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
   }
 
   /**
-   * Handle events for legacy runs (pre-event-sourcing, specVersion < 2).
+   * Handle events for pre-slot runs: true legacy runs (specVersion <= 1) and
+   * v4 event-sourced runs (specVersion 2..5). Both keep `wevt_` ULID logs, so
+   * appends here mint ULIDs and unsupported event types refuse loudly.
    */
   async function handleLegacyEvent(
     runId: string,
@@ -1019,9 +1050,10 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
 
       default:
         throw new Error(
-          `Event type '${data.eventType}' not supported for legacy runs ` +
-            `(specVersion: ${currentRun.specVersion || 'undefined'}). ` +
-            `Please upgrade @workflow packages.`,
+          `Event type '${data.eventType}' not supported for pre-slot run "${runId}" ` +
+            `(specVersion: ${currentRun.specVersion ?? 'undefined'}). ` +
+            `Its ULID event log cannot be replayed by this runtime; ` +
+            `drain the run on the build that created it.`,
         );
     }
   }
@@ -1174,6 +1206,22 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       }
     }
 
+    // This world only creates slot-identity runs. Seeding an `evnt_` log
+    // under a pre-slot stamp would trip the identity guard one append later,
+    // so refuse at creation instead. Existing pre-slot runs are unaffected:
+    // they route to the legacy path below.
+    if (
+      (data.eventType === 'run_created' || (data.eventType === 'run_started' && !currentRun)) &&
+      isPreSlotSpecVersion(effectiveSpecVersion)
+    ) {
+      throw new WorkflowWorldError(
+        `Cannot create run "${effectiveRunId}" with pre-slot specVersion ` +
+          `${effectiveSpecVersion}: this world only creates slot-identity runs ` +
+          `(specVersion >= ${SPEC_VERSION_SUPPORTS_SLOT_IDENTITY})`,
+        { status: 400 },
+      );
+    }
+
     // ============================================================
     // RESILIENT START: Bootstrap run from run_started eventData
     // ============================================================
@@ -1273,7 +1321,9 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_CURRENT);
       }
 
-      if (isLegacySpecVersion(currentRun.specVersion)) {
+      // Route on the pre-slot boundary, not the legacy one: v4 stamped spec
+      // 2..5 on ULID-logged runs, and slot mode would corrupt those logs.
+      if (isPreSlotSpecVersion(currentRun.specVersion)) {
         return handleLegacyEvent(effectiveRunId, data, currentRun, params);
       }
     }
