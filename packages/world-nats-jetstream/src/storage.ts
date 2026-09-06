@@ -2051,28 +2051,28 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       await removeHookIndex(effectiveRunId, data.correlationId);
     }
 
+    // wait_completed is the one event whose append can be refused after the
+    // fact (the commit fence below only has an answer once the slot exists),
+    // so the log is the commit point and the wait entity is applied from it.
+    // Claiming here keeps completion exactly-once without touching the
+    // entity: a refused completion must leave nothing behind.
+    let waitCompletionClaimKey: string | undefined;
     if (data.eventType === 'wait_completed') {
       const waitKey = `${effectiveRunId}.${data.correlationId}`;
-      const result = await casMutate<Wait>(waitsBucket, waitKey, (existing) => {
-        // Core catches EntityConflictError here as "wait already
-        // completed, skipping" during replay.
-        if (existing.status === 'completed') {
-          throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
-        }
-        return {
-          write: true,
-          value: {
-            ...existing,
-            status: 'completed' as const,
-            completedAt: now,
-            updatedAt: now,
-          },
-        };
-      });
-      if (result.type === 'missing') {
+      const waitEntry = await getLiveEntry(waitsBucket, waitKey);
+      if (!waitEntry) {
         throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, { status: 404 });
       }
-      wait = WaitSchema.parse(compact(result.value));
+      // Core catches EntityConflictError here as "wait already completed,
+      // skipping" during replay.
+      if (parse<Wait>(kvValueToString(waitEntry.value)).status === 'completed') {
+        throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
+      }
+      const claimKey = `${effectiveRunId}.${data.correlationId}.wait_completed`;
+      if (!(await tryCreate(creationClaimsBucket, claimKey, 'claimed'))) {
+        throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
+      }
+      waitCompletionClaimKey = claimKey;
     }
 
     // Store the event: the slot is allocated at this commit, so a terminal
@@ -2109,7 +2109,10 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         },
       );
       if (appended === null) {
-        if (data.eventType === 'wait_completed') {
+        if (waitCompletionClaimKey) {
+          // Nothing was mutated, so release the claim rather than leaving a
+          // completion reserved for an attempt that never reached the log.
+          await creationClaimsBucket.delete(waitCompletionClaimKey);
           throw new EntityConflictError(
             `Cannot complete wait "${data.correlationId}" on run "${effectiveRunId}" that reached a terminal state`,
           );
@@ -2123,6 +2126,29 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       storedEvent = await appendEvent(eventBody);
     }
     const parsed = EventSchema.parse(storedEvent);
+
+    // The completion is committed, so project it onto the wait entity. A
+    // wait that vanished in between was reaped by the run's own terminal
+    // cleanup, which is its correct final state; the log still carries the
+    // completion ahead of the terminal event.
+    if (waitCompletionClaimKey) {
+      const result = await casMutate<Wait>(
+        waitsBucket,
+        `${effectiveRunId}.${data.correlationId}`,
+        (existing) => ({
+          write: true,
+          value: {
+            ...existing,
+            status: 'completed' as const,
+            completedAt: now,
+            updatedAt: now,
+          },
+        }),
+      );
+      if (result.type !== 'missing') {
+        wait = WaitSchema.parse(compact(result.value));
+      }
+    }
 
     // Preload all events for run_started to reduce TTFB
     let eventPage: { events: Event[]; cursor: string | null; hasMore: boolean } | undefined;
