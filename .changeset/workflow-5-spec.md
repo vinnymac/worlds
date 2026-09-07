@@ -60,6 +60,28 @@ Behavior changes worth checking against your callers:
 - world-mysql-redis restores the connection pool sizing option its port
   dropped, so queue workers no longer queue behind the driver default.
 
+Performance and capacity, measured rather than estimated:
+
+- world-redis-bullmq now mirrors every event to a capped per-run Redis Stream
+  at `events:stream:{runId}`, for external event log consumers. world-redis
+  already did this; bullmq did not. Two consequences. Each run gains a stream
+  key holding up to 1000 entries, so size Redis for it. And each append costs
+  one extra round trip, measured at about 33 percent lower serial append
+  throughput than 4.x. This is the price of a capability bullmq gained, not a
+  regression in the code it shares with world-redis: the two worlds now issue
+  an identical 9 commands over 3 round trips per append.
+- world-upstash is substantially faster. v5 batches an append into a single
+  pipelined payload where 4.x made about five separate REST round trips, which
+  over HTTP dominates everything else. Measured about 5x fewer round trips and
+  roughly double the serial throughput, despite v5 issuing more commands.
+- world-redis is flat to slightly faster: same 3 round trips as 4.x, one more
+  command inside them.
+
+Numbers come from an in-process A/B against a single local Redis, alternating
+sides per operation with an A/A noise floor. Treat the direction as reliable
+and the magnitude as environment specific. Anyone upgrading redis-bullmq on a
+write-heavy workload should benchmark their own before and after.
+
 Rollout warning: runs created by 4.x worlds cannot be replayed by 5.x code.
 There is no mixed scheme. Drain in-flight runs on the 4.x build before
 deploying these versions. Every world now enforces log identity in the
