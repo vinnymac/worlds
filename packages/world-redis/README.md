@@ -54,7 +54,7 @@ await world.start();
 - **Storage**: Redis Hashes and Sorted Sets
 - **Queue**: Redis Lists (LPUSH/BRPOP pattern)
 - **Streaming**: Redis Pub/Sub
-- **IDs**: ULID-based for monotonic ordering
+- **IDs**: slot-numbered event ids (`evnt_` + zero-padded position); ULID run ids
 
 ## Configuration Options
 
