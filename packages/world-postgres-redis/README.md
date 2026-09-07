@@ -132,7 +132,7 @@ The migrations create the following tables:
 - `workflow_events` - Event history
 - `workflow_hooks` - Lifecycle hooks
 
-All tables use ULID-based primary keys for monotonic ordering and include timestamps and indexes for efficient querying.
+Primary keys are lexicographically ordered: ULID run ids, and fixed-width slot ids for events (`evnt_` + zero-padded position), so string order equals log position. Tables include timestamps and indexes for efficient querying.
 
 ## Architecture
 
@@ -140,7 +140,7 @@ All tables use ULID-based primary keys for monotonic ordering and include timest
 - **Queue**: Redis Lists (LPUSH/BRPOP pattern)
 - **Streaming**: Redis Pub/Sub
 - **Migrations**: Drizzle Kit for schema management
-- **IDs**: ULID-based for sortable identifiers
+- **IDs**: slot-numbered event ids (`evnt_` + zero-padded position); ULID run ids
 
 ## Configuration Options
 

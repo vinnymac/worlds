@@ -55,7 +55,7 @@ await world.start();
 - **Storage**: Redis Hashes and Sorted Sets (same as world-redis)
 - **Queue**: BullMQ with Redis-backed job processing
 - **Streaming**: Redis Pub/Sub
-- **IDs**: ULID-based for monotonic ordering
+- **IDs**: slot-numbered event ids (`evnt_` + zero-padded position); ULID run ids
 
 ## BullMQ Features
 

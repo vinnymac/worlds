@@ -68,7 +68,7 @@ const run = await world.runs.create({
 - **Queue**: Cloud Tasks (HTTP-based task queue)
 - **Streaming**: Firestore real-time listeners (native push updates)
 - **Indexes**: Composite indexes for efficient querying
-- **IDs**: ULID-based for sortable identifiers
+- **IDs**: slot-numbered event ids (`evnt_` + zero-padded position); ULID run ids
 
 ## Firestore Collections
 
