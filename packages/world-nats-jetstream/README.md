@@ -210,7 +210,7 @@ Replay messages from any point in time:
 
 ```typescript
 // Read workflow stream starting from chunk 10
-const stream = await world.readFromStream('my-stream', 10);
+const stream = await world.streams.get(runId, 'my-stream', 10);
 ```
 
 ### 2. Subject-Based Routing
