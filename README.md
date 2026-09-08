@@ -4,7 +4,12 @@ Various implementations of [Vercel workflow](https://useworkflow.dev/) [Worlds](
 
 ## Worlds
 
-This monorepo contains various World implementations published under the `@fantasticfour` organization:
+This monorepo contains various World implementations published under the `@fantasticfour` organization.
+
+These worlds target **Workflow 5** (spec version 7). Event ids are dense,
+1-based slot positions rather than ULIDs, so runs created by a 4.x world
+cannot be replayed by these: drain in-flight runs before upgrading. Exact
+dependency pins live in the `catalog` block of `pnpm-workspace.yaml`.
 
 - **[@fantasticfour/world-redis](./packages/world-redis)**: Pure Redis-based World implementation using Redis Lists for lightweight and simple workflow execution.
 
@@ -30,7 +35,8 @@ This monorepo contains various World implementations published under the `@fanta
 
 ### Prerequisites
 
-- Node.js >= 22
+- Node.js >= 24 (matches `engines`; the packaging suite uses `node:module`
+  `registerHooks`, which is Node 24+)
 - pnpm >= 11
 - Docker (for running tests with testcontainers)
 
@@ -43,8 +49,15 @@ pnpm install
 # Build all packages
 pnpm build
 
-# Run tests
+# Run tests (per-package suites, needs Docker)
 pnpm test
+
+# Pack every world and import it from outside the monorepo.
+# The only check that inspects the published tarballs.
+pnpm test:packaging
+
+# Drive nine worlds through the real Workflow runtime
+pnpm test:e2e
 
 # Type check
 pnpm typecheck
