@@ -47,11 +47,11 @@ export function createWorld(
   const streamer = createStreamer(db);
 
   return {
-    // The version stamped on new runs: the current spec by default, or slot
-    // identity when WORKFLOW_SEALED_LOG=0, read per world rather than at
-    // module load. Both are inside the range the runtime accepts. Event
-    // slots are allocated at the commit, so no position is ever left empty
-    // and this World never writes a `noop`.
+    // The version stamped on new runs: 8 by default, or the version
+    // WORKFLOW_SPEC_VERSION selects (6 to 8; with no in-band fence this World
+    // never mints 9), read per world rather than at module load. All are inside
+    // the range the runtime accepts. Event slots are allocated at the commit,
+    // so no position is ever left empty and this World never writes a `noop`.
     specVersion: mintedSpecVersion(),
     ...storage,
     ...streamer,

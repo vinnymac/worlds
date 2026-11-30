@@ -54,9 +54,10 @@ export type SerializedContent = any[];
 /**
  * Optional `WorkflowRun` fields this World does not store yet. Each one is
  * optional surface the runtime routes around when absent (dynamic workflows,
- * per-run encryption keys).
+ * per-run encryption keys, and the start Hook of atomic start Hook admission,
+ * which the runtime only requests when `capabilities.atomicStartHook` is set).
  */
-type UnpersistedRunFields = 'dynamicWorkflowCode' | 'encryptionPublicKey';
+type UnpersistedRunFields = 'dynamicWorkflowCode' | 'encryptionPublicKey' | 'startHook';
 
 /** Optional `Hook` fields this World does not store yet (hook token
  * retention, durable resume capabilities, force-claim lineage). */
