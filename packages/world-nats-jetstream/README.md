@@ -329,8 +329,9 @@ nats-server -js -m 8GB --store_dir /fast/ssd/path
 
 ### From 4.x to Workflow SDK v5
 
-This release implements World spec version 8 (`workflow` 5.2, `@workflow/world` 5.0.x) and
-declares it with `mintedSpecVersion()`, so `WORKFLOW_SEALED_LOG=0` stamps new runs at 6 instead.
+This release implements World spec version 8 (`workflow` 5.8, `@workflow/world` 5.4) and
+declares it with `mintedSpecVersion()`, so `WORKFLOW_SPEC_VERSION=6` (or `7`) stamps new runs at
+that version instead. It has no in-band writer fence, so it never creates spec 9 runs.
 Hook token takeover (`capabilities.hookForceClaim`) is not implemented.
 
 A v5 runtime cannot replay a run whose events have ULID IDs. Finish in-flight runs on the 4.x

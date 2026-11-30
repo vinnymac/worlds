@@ -63,10 +63,11 @@ export function createWorld(
 
   const keyPrefix = config.keyPrefix || 'workflow_';
 
-  // The version stamped on new runs: 8 by default, or the slot-identity
-  // version when WORKFLOW_SEALED_LOG=0. Read per world, not at module load.
-  // Events are allocated at the commit, so a run's log never has a hole and
-  // this World never writes a `noop`.
+  // The version stamped on new runs: 8 by default, or the version
+  // WORKFLOW_SPEC_VERSION selects (6 to 8; with no in-band fence this World
+  // never mints 9). Read per world, not at module load. Events are allocated at
+  // the commit, so a run's log never has a hole and this World never writes a
+  // `noop`.
   const specVersion = mintedSpecVersion();
 
   const storage = createStorage(
