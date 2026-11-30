@@ -116,7 +116,7 @@ This package includes comprehensive tests:
 
 ## Workflow SDK v5
 
-This World implements World spec version 8 (`workflow` 5.2, `@workflow/world` 5.0.x) and declares it with `mintedSpecVersion()`, so `WORKFLOW_SEALED_LOG=0` stamps new runs at 6 instead. Event IDs are slot positions in the run's log, allocated inside the run's Durable Object transaction, so a run's log has no holes and this World never writes a `noop`. Hook token takeover (`capabilities.hookForceClaim`) is not implemented.
+This World implements World spec version 8 (`workflow` 5.8, `@workflow/world` 5.4) and declares it with `mintedSpecVersion()`, so `WORKFLOW_SPEC_VERSION=6` (or `7`) stamps new runs at that version instead. It has no in-band writer fence, so it never creates spec 9 runs. Event IDs are slot positions in the run's log, allocated inside the run's Durable Object transaction, so a run's log has no holes and this World never writes a `noop`. Hook token takeover (`capabilities.hookForceClaim`) is not implemented.
 
 Runs created by a 4.x release cannot be replayed by this release. Drain in-flight runs, including any messages still on the retired step queue, before deploying it.
 

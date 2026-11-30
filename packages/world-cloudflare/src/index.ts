@@ -38,12 +38,12 @@ export function createCloudflareWorld(config?: CloudflareWorldConfig): World {
   const deploymentId =
     config?.deploymentId || process.env.CLOUDFLARE_DEPLOYMENT_ID || 'cloudflare-default';
 
-  // The version stamped on new runs: the sealed-log version by default, or
-  // slot identity when WORKFLOW_SEALED_LOG=0. Read per world, not at module
-  // load, and without assuming `process` exists (a Worker without
-  // nodejs_compat has none). Events are allocated at commit inside the run's
-  // Durable Object, so no position is ever left empty and this World never
-  // writes a `noop`.
+  // The version stamped on new runs: 8 by default, or the version
+  // WORKFLOW_SPEC_VERSION selects (6 to 8; with no in-band fence this World
+  // never mints 9). Read per world, not at module load, and without assuming
+  // `process` exists (a Worker without nodejs_compat has none). Events are
+  // allocated at commit inside the run's Durable Object, so no position is ever
+  // left empty and this World never writes a `noop`.
   const specVersion = mintedSpecVersion(
     (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env ?? {},
   );
