@@ -1,3 +1,5 @@
+import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
+import { IN_BAND_SEQ_AT_RUN_CREATION } from '@workflow/world';
 import { capabilities } from '../src/capabilities.js';
 import { ulid } from 'ulid';
 import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
@@ -61,6 +63,7 @@ describe('Storage (MySQL + Redis integration)', () => {
   async function truncateTables() {
     await connection.query('SET FOREIGN_KEY_CHECKS = 0');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_start_hook_admissions`');
+    await connection.query('TRUNCATE TABLE `workflow`.`workflow_in_band_fences`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_events`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_steps`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_hooks`');
@@ -97,6 +100,7 @@ describe('Storage (MySQL + Redis integration)', () => {
   }
 
   beforeAll(async () => {
+    vi.stubEnv('WORKFLOW_SPEC_VERSION', '8');
     mysqlContainer = await new MySqlContainer('mysql:8.0')
       .withDatabase('main')
       .withUsername('testuser')
@@ -131,6 +135,7 @@ describe('Storage (MySQL + Redis integration)', () => {
   beforeEach(truncateTables);
 
   afterAll(async () => {
+    vi.unstubAllEnvs();
     redisClient?.disconnect();
     await pool?.end();
     await connection?.end();
@@ -158,6 +163,15 @@ describe('Storage (MySQL + Redis integration)', () => {
         .set({ tokenRetentionUntil: new Date(actualNow() - 1000) })
         .where(lte(schema.hooks.tokenRetentionUntil, until));
     },
+  });
+
+  inBandFenceConformance({
+    name: 'mysql-redis',
+    events: () => events,
+    capabilities: () => capabilities,
+    newRunId: () => `wrun_${ulid()}`,
+    atRunCreation: IN_BAND_SEQ_AT_RUN_CREATION,
+    secondEvents: () => createEventsStorage(db),
   });
 
   describeStorageContract(() => ({ events, runs, steps }));

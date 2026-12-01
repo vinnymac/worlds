@@ -121,7 +121,9 @@ the workers. Runs already using slot-numbered events can continue on the shared
 queue. Drain active runs with legacy ULID event IDs on their previous release
 before switching shared workers to v5.
 
-The world mints spec 8 by default. Run data can be cleared on finish with
+The world mints spec 9 by default. Keep `WORKFLOW_SPEC_VERSION=8` until all
+workers have upgraded. Once a spec 9 run exists, every worker that handles it
+must support spec 9. Run data can be cleared on finish with
 `experimental_retention: 0`, or after finish through `runs.deleteDataMany()`.
 Run history retains its IDs, statuses, timestamps and attributes. Dynamic
 workflow code is stored inline. Cross-process queue deliveries require the
