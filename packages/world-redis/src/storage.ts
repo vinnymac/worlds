@@ -3,6 +3,7 @@ import {
   HookConflictError,
   HookForceClaimedError,
   HookNotFoundError,
+  InBandSupersededError,
   RunExpiredError,
   RunNotSupportedError,
   TooEarlyError,
@@ -30,6 +31,7 @@ import type {
   ListWorkflowRunsParams,
   PaginatedResponse,
   EventsResolveData,
+  EventLogSnapshot,
   ResolveData,
   RunCreatedEventRequest,
   Step,
@@ -47,6 +49,7 @@ import {
   eventIdToSlot,
   FIRST_EVENT_SLOT,
   HookSchema,
+  IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
   isHookEventRequiringExistence,
   isStartHookId,
@@ -56,8 +59,7 @@ import {
   isTerminalWorkflowRunStatus,
   mintedSpecVersion,
   readRunRetention,
-  requiresNewerWorld,
-  SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   START_HOOK_ADMISSION_REJECTED_CODE,
@@ -107,6 +109,9 @@ function casRetryDelay(attempt: number): number {
  * observability mirror cannot grow unbounded. Trimming is approximate (`~`)
  * for efficiency. */
 const EVENT_STREAM_MAXLEN = 1000;
+
+/** Error reply of a script whose expected in-band count is stale. */
+const IN_BAND_SUPERSEDED_REPLY = 'IN_BAND_SUPERSEDED';
 
 /** Attempts at claiming a hook token before a changing owner is an error. */
 const HOOK_CLAIM_ATTEMPTS = 8;
@@ -307,9 +312,18 @@ const START_HOOK_DECISION_TTL_MS = START_HOOK_CANDIDATE_MAX_AGE_MS + 60 * 60 * 1
  */
 const LUA_APPEND_EVENT_FN = `
   local SLOT_SPEC = ${SPEC_VERSION_SUPPORTS_SLOT_IDENTITY}
+  -- Every script that appends passes its run's in-band fence, mirror and
+  -- expiry marker keys last, and the expected in-band count ('' for an
+  -- out-of-band write) as its last ARGV. A stale count writes nothing.
+  local inBand = nil
+  if ARGV[#ARGV] ~= '' then
+    inBand = tonumber(redis.call('GET', KEYS[#KEYS - 2]) or '${IN_BAND_SEQ_AT_RUN_CREATION}')
+    if inBand ~= tonumber(ARGV[#ARGV]) then
+      return redis.error_reply('${IN_BAND_SUPERSEDED_REPLY}')
+    end
+  end
   -- Mirror into the run's event stream unless the run's data was purged.
-  -- Every script that appends passes the mirror and expiry marker keys last;
-  -- an append to another run's log passes that run's pair explicitly.
+  -- An append to another run's log passes that run's pair explicitly.
   local function mirrorEvent(eventId, json, mirrorKey, expiredKey)
     if redis.call('EXISTS', expiredKey or KEYS[#KEYS]) == 1 then
       return
@@ -350,6 +364,11 @@ const LUA_APPEND_EVENT_FN = `
       redis.call('ZADD', byCorrKey, slot, eventId)
     end
     mirrorEvent(eventId, json, mirrorKey, expiredKey)
+    -- In-band positions count only on the fenced run's own log.
+    if inBand and not mirrorKey then
+      inBand = inBand + 1
+      redis.call('SET', KEYS[#KEYS - 2], inBand)
+    end
     return eventId
   end
 `;
@@ -369,12 +388,16 @@ const LUA_APPEND_EVENT_FN = `
  * Existence guard (ARGV[8]): a hook delivery commits only while KEYS[4], the
  * hook entity, still exists, so a disposal or force claim refuses it.
  *
+ * Disposal (ARGV[9]): a hook_disposed deletes KEYS[4], the hook, its index
+ * entry and its token (while the token still names it) with its event.
+ *
  * KEYS[1] = events by run index key
  * KEYS[2] = events by correlation index key (or placeholder)
  * KEYS[3] = run key
  * KEYS[4] = guarded entity key (or placeholder)
- * KEYS[5] = event mirror stream key
- * KEYS[6] = expiry marker key
+ * KEYS[5] = in-band fence key
+ * KEYS[6] = event mirror stream key
+ * KEYS[7] = expiry marker key
  * ARGV[1] = event key prefix (event:{runId}:)
  * ARGV[2] = event JSON (with placeholder id in slot mode, final in explicit)
  * ARGV[3] = placeholder
@@ -383,6 +406,10 @@ const LUA_APPEND_EVENT_FN = `
  * ARGV[6] = explicit score ('' unless explicit)
  * ARGV[7] = reject when the run is terminal ("1" or "0")
  * ARGV[8] = reject when KEYS[4] is missing ("1" or "0")
+ * ARGV[9] = token key of the hook to dispose ('' = none)
+ * ARGV[10] = hooks index key of the hook to dispose
+ * ARGV[11] = hook ID to dispose
+ * ARGV[12] = expected in-band count ('' = out of band)
  * Returns: the committed event ID
  */
 const LUA_APPEND_EVENT = `${LUA_APPEND_EVENT_FN}
@@ -398,6 +425,13 @@ const LUA_APPEND_EVENT = `${LUA_APPEND_EVENT_FN}
   end
   if ARGV[8] == '1' and redis.call('EXISTS', KEYS[4]) == 0 then
     error({err = 'guarded entity missing: ' .. KEYS[4]})
+  end
+  if ARGV[9] ~= '' then
+    redis.call('DEL', KEYS[4])
+    if redis.call('GET', ARGV[9]) == ARGV[11] then
+      redis.call('DEL', ARGV[9])
+    end
+    redis.call('ZREM', ARGV[10], ARGV[11])
   end
   if ARGV[5] ~= '' then
     local top = redis.call('ZREVRANGE', KEYS[1], 0, 0)
@@ -459,8 +493,9 @@ end
  * KEYS[8] = start hook token key
  * KEYS[9] = the run's hooks index key
  * KEYS[10] = refused-candidate decision key
- * KEYS[11] = event mirror stream key
- * KEYS[12] = expiry marker key
+ * KEYS[11] = in-band fence key
+ * KEYS[12] = event mirror stream key
+ * KEYS[13] = expiry marker key
  * ARGV[1] = run JSON
  * ARGV[2] = run ID
  * ARGV[3] = score (timestamp, also now for the holder's state)
@@ -526,8 +561,9 @@ const LUA_CREATE_RUN_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_HOOK_OWNER_STATE_
  * KEYS[4] = events by correlation index key
  * KEYS[5] = run key
  * KEYS[6..8] = completed, failed, cancelled run status index keys
- * KEYS[9] = event mirror stream key
- * KEYS[10] = expiry marker key
+ * KEYS[9] = in-band fence key
+ * KEYS[10] = event mirror stream key
+ * KEYS[11] = expiry marker key
  * ARGV[1] = step JSON
  * ARGV[2] = step ID (correlationId)
  * ARGV[3] = score (timestamp)
@@ -602,8 +638,9 @@ const LUA_CAS_UPDATE_ENTITY = `
  * KEYS[6] = run key
  * KEYS[7..13] = owner's hook, run, hooks index, events index, correlation
  *   index, mirror stream and expiry marker keys (placeholders when unowned)
- * KEYS[14] = event mirror stream key
- * KEYS[15] = expiry marker key
+ * KEYS[14] = in-band fence key
+ * KEYS[15] = event mirror stream key
+ * KEYS[16] = expiry marker key
  * ARGV[1] = hook JSON
  * ARGV[2] = hook ID (correlationId)
  * ARGV[3] = score (timestamp)
@@ -655,22 +692,6 @@ const LUA_CREATE_HOOK_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_HOOK_OWNER_STATE
 `;
 
 /**
- * Atomically dispose a hook: delete hook key, token lookup, and index entry.
- *
- * KEYS[1] = hook key
- * KEYS[2] = hooks by token key
- * KEYS[3] = hooks index key
- * ARGV[1] = hook ID (correlationId)
- * Returns: 1 if deleted, 0 if not found
- */
-const LUA_DISPOSE_HOOK = `
-  local deleted = redis.call('DEL', KEYS[1])
-  redis.call('DEL', KEYS[2])
-  redis.call('ZREM', KEYS[3], ARGV[1])
-  return deleted
-`;
-
-/**
  * Atomically create a wait entity with its index AND its creation event.
  * SETNX arbitrates duplicates so concurrent replays cannot append a second
  * wait_created event.
@@ -680,8 +701,9 @@ const LUA_DISPOSE_HOOK = `
  * KEYS[3] = events by run index key
  * KEYS[4] = events by correlation index key
  * KEYS[5] = run key
- * KEYS[6] = event mirror stream key
- * KEYS[7] = expiry marker key
+ * KEYS[6] = in-band fence key
+ * KEYS[7] = event mirror stream key
+ * KEYS[8] = expiry marker key
  * ARGV[1] = wait JSON
  * ARGV[2] = wait correlation ID
  * ARGV[3] = score (timestamp)
@@ -710,8 +732,9 @@ const LUA_CREATE_WAIT_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
  * KEYS[2] = events by run index key
  * KEYS[3] = events by correlation index key
  * KEYS[4] = run key
- * KEYS[5] = event mirror stream key
- * KEYS[6] = expiry marker key
+ * KEYS[5] = in-band fence key
+ * KEYS[6] = event mirror stream key
+ * KEYS[7] = expiry marker key
  * ARGV[1] = SHA-1 of the expected current wait JSON
  * ARGV[2] = updated wait JSON
  * ARGV[3] = event JSON (placeholder id)
@@ -754,8 +777,9 @@ const LUA_CAS_COMPLETE_WAIT_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
  * KEYS[2] = attr claim key (or placeholder)
  * KEYS[3] = events by run index key
  * KEYS[4] = events by correlation index key (or placeholder)
- * KEYS[5] = event mirror stream key
- * KEYS[6] = expiry marker key
+ * KEYS[5] = in-band fence key
+ * KEYS[6] = event mirror stream key
+ * KEYS[7] = expiry marker key
  * ARGV[1] = SHA-1 of the expected current run JSON
  * ARGV[2] = updated run JSON
  * ARGV[3] = event JSON (placeholder id)
@@ -866,8 +890,9 @@ const LUA_PURGE_RUN_FN = `
  * KEYS[7] = run expiry marker key
  * KEYS[8] = steps by run index key
  * KEYS[9] = streams by run set key
- * KEYS[10] = event mirror stream key
- * KEYS[11] = expiry marker key
+ * KEYS[10] = in-band fence key
+ * KEYS[11] = event mirror stream key
+ * KEYS[12] = expiry marker key
  * ARGV[1] = SHA-1 of the expected current run JSON
  * ARGV[2] = updated run JSON
  * ARGV[3] = run ID
@@ -953,8 +978,9 @@ const LUA_RUN_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_PURGE_RUN_FN}
  * KEYS[4] = run key
  * KEYS[5] = run expiry marker key
  * KEYS[6..8] = completed, failed, cancelled run status index keys
- * KEYS[9] = event mirror stream key
- * KEYS[10] = expiry marker key
+ * KEYS[9] = in-band fence key
+ * KEYS[10] = event mirror stream key
+ * KEYS[11] = expiry marker key
  * ARGV[1] = SHA-1 of the expected current step JSON
  * ARGV[2] = updated step JSON
  * ARGV[3] = updated step JSON without user data
@@ -1047,17 +1073,16 @@ async function resolveCursorRank(
 /** Registered via `defineCommand` so ioredis dispatches with `EVALSHA` rather
  * than shipping the script body on every call. */
 const SCRIPTS = {
-  wfAppendEvent: { numberOfKeys: 6, lua: LUA_APPEND_EVENT },
-  wfCreateRunWithEvent: { numberOfKeys: 12, lua: LUA_CREATE_RUN_WITH_EVENT },
-  wfCreateStepWithEvent: { numberOfKeys: 10, lua: LUA_CREATE_STEP_WITH_EVENT },
+  wfAppendEvent: { numberOfKeys: 7, lua: LUA_APPEND_EVENT },
+  wfCreateRunWithEvent: { numberOfKeys: 13, lua: LUA_CREATE_RUN_WITH_EVENT },
+  wfCreateStepWithEvent: { numberOfKeys: 11, lua: LUA_CREATE_STEP_WITH_EVENT },
   wfCasUpdateEntity: { numberOfKeys: 1, lua: LUA_CAS_UPDATE_ENTITY },
-  wfCreateHookWithEvent: { numberOfKeys: 15, lua: LUA_CREATE_HOOK_WITH_EVENT },
-  wfDisposeHook: { numberOfKeys: 3, lua: LUA_DISPOSE_HOOK },
-  wfCreateWaitWithEvent: { numberOfKeys: 7, lua: LUA_CREATE_WAIT_WITH_EVENT },
-  wfCasCompleteWaitWithEvent: { numberOfKeys: 6, lua: LUA_CAS_COMPLETE_WAIT_WITH_EVENT },
-  wfAttrSetWithEvent: { numberOfKeys: 6, lua: LUA_ATTR_SET_WITH_EVENT },
-  wfRunTransitionWithEvent: { numberOfKeys: 11, lua: LUA_RUN_TRANSITION_WITH_EVENT },
-  wfStepTransitionWithEvent: { numberOfKeys: 10, lua: LUA_STEP_TRANSITION_WITH_EVENT },
+  wfCreateHookWithEvent: { numberOfKeys: 16, lua: LUA_CREATE_HOOK_WITH_EVENT },
+  wfCreateWaitWithEvent: { numberOfKeys: 8, lua: LUA_CREATE_WAIT_WITH_EVENT },
+  wfCasCompleteWaitWithEvent: { numberOfKeys: 7, lua: LUA_CAS_COMPLETE_WAIT_WITH_EVENT },
+  wfAttrSetWithEvent: { numberOfKeys: 7, lua: LUA_ATTR_SET_WITH_EVENT },
+  wfRunTransitionWithEvent: { numberOfKeys: 12, lua: LUA_RUN_TRANSITION_WITH_EVENT },
+  wfStepTransitionWithEvent: { numberOfKeys: 11, lua: LUA_STEP_TRANSITION_WITH_EVENT },
   wfPurgeRun: { numberOfKeys: 6, lua: LUA_PURGE_RUN },
 } as const;
 
@@ -1231,8 +1256,8 @@ export function createRunsStorage(config: RedisStorageConfig): Storage['runs'] {
       // Same newer-spec refusal as the event path: a run stamped beyond this
       // world's spec must not be mutated by an older build.
       const specVersion = existing.specVersion;
-      if (specVersion !== undefined && requiresNewerWorld(specVersion)) {
-        throw new RunNotSupportedError(specVersion, SPEC_VERSION_CURRENT);
+      if (specVersion !== undefined && specVersion > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+        throw new RunNotSupportedError(specVersion, SPEC_VERSION_SINGLE_ORCHESTRATOR);
       }
       const currentAttributes = existing.attributes ?? {};
       validateAttributeChanges(changes, {
@@ -1433,6 +1458,8 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
   const runExpiredKey = (runId: string) => `${keyPrefix}run_expired:${runId}`;
   const streamsByRunKey = (runId: string) => `${keyPrefix}streams:by_run:${runId}`;
   const eventMirrorKey = (runId: string) => `${keyPrefix}events:stream:${runId}`;
+  /** The run's in-band write count; missing means only run_created. */
+  const inBandFenceKey = (runId: string) => `${keyPrefix}in_band:${runId}`;
 
   // Step key helpers
   const stepKey = (runId: string, stepId: string) => `${keyPrefix}step:${runId}:${stepId}`;
@@ -1510,6 +1537,8 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     opts?: {
       rejectIfRunTerminal?: boolean;
       requireKey?: { key: string; onMissing: () => Promise<never> };
+      dispose?: { hookKey: string; tokenKey: string; indexKey: string; hookId: string };
+      fence?: string;
     },
   ): Promise<StoredEventShape> {
     const placeholder = eventIdPlaceholder();
@@ -1522,7 +1551,8 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           ? eventsByCorrelationKey(event.runId, event.correlationId)
           : '__unused__',
         runKey(event.runId),
-        opts?.requireKey?.key ?? '__unused__',
+        opts?.requireKey?.key ?? opts?.dispose?.hookKey ?? '__unused__',
+        inBandFenceKey(event.runId),
         eventMirrorKey(event.runId),
         runExpiredKey(event.runId),
         eventKeyPrefix(event.runId),
@@ -1533,6 +1563,10 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         '',
         opts?.rejectIfRunTerminal ? '1' : '0',
         opts?.requireKey ? '1' : '0',
+        opts?.dispose?.tokenKey ?? '',
+        opts?.dispose?.indexKey ?? '',
+        opts?.dispose?.hookId ?? '',
+        opts?.fence ?? '',
       )) as string;
     } catch (err) {
       if (
@@ -1621,6 +1655,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       admission ? hooksByTokenKey(admission.token) : '__unused__',
       admission ? hooksIndexKey(runId) : '__unused__',
       admission ? startHookRefusedKey(runId) : '__unused__',
+      inBandFenceKey(runId),
       eventMirrorKey(runId),
       runExpiredKey(runId),
     ];
@@ -1697,6 +1732,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       event.correlationId ? eventsByCorrelationKey(event.runId, event.correlationId) : '__unused__',
       runKey(event.runId),
       '__unused__',
+      inBandFenceKey(event.runId),
       eventMirrorKey(event.runId),
       runExpiredKey(event.runId),
       eventKeyPrefix(event.runId),
@@ -1707,6 +1743,10 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       eventIdTime(event.eventId).toString(),
       '0',
       '0',
+      '',
+      '',
+      '',
+      '',
     );
   }
 
@@ -1754,6 +1794,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     /** Undefined records no event: a pre-slot run's ULID log takes none. */
     event: Omit<StoredEventShape, 'eventId'> | undefined;
     purged?: Record<string, unknown>;
+    fence?: string;
   }): Promise<StoredEventShape | null | undefined> {
     const { runId, now } = args;
     const placeholder = eventIdPlaceholder();
@@ -1768,6 +1809,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       runExpiredKey(runId),
       stepsIndexKey(runId),
       streamsByRunKey(runId),
+      inBandFenceKey(runId),
       eventMirrorKey(runId),
       runExpiredKey(runId),
       casDigest(args.existingJson),
@@ -1784,6 +1826,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       waitKey(runId, ''),
       stepKey(runId, ''),
       `${keyPrefix}stream:`,
+      args.fence ?? '',
     )) as [number, string];
     if (result[0] === -1) {
       throw new WorkflowRunNotFoundError(runId);
@@ -1810,6 +1853,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     newStatus: 'completed' | 'failed' | 'cancelled',
     now: Date,
     event: Omit<StoredEventShape, 'eventId'>,
+    fence: string,
     mutate: () => Record<string, unknown>,
   ): Promise<{ run?: WorkflowRun; event?: StoredEventShape }> {
     for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
@@ -1844,6 +1888,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         newStatus,
         now,
         event,
+        fence,
         purged: purgesOnFinish(runId, existing.attributes) ? purgedRun(updatedRun, now) : undefined,
       });
       if (committed) {
@@ -1868,7 +1913,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     stepId: string,
     now: Date,
     event: Omit<StoredEventShape, 'eventId'>,
-    opts: { refuseIfRunTerminal: boolean },
+    opts: { refuseIfRunTerminal: boolean; fence: string },
     build: (existing: Step) => Record<string, unknown>,
   ): Promise<{ step: Step; event: StoredEventShape }> {
     const { eventData: _eventData, ...scrubbedEvent } = event;
@@ -1893,6 +1938,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         runKey(runId),
         runExpiredKey(runId),
         ...terminalStatusKeys(),
+        inBandFenceKey(runId),
         eventMirrorKey(runId),
         runExpiredKey(runId),
         casDigest(existingData),
@@ -1904,6 +1950,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         eventKeyPrefix(runId),
         runId,
         opts.refuseIfRunTerminal ? '1' : '0',
+        opts.fence,
       )) as [number, string];
       if (status === -2) {
         throw new RunExpiredError(`Cannot start step on run "${runId}" in a terminal state`);
@@ -2002,12 +2049,52 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     }
   }
 
+  /** The run's fence counters, or undefined for a pre-slot or empty log. */
+  async function readSnapshot(runId: string): Promise<EventLogSnapshot | undefined> {
+    const replies = await redis
+      .multi()
+      .zrevrange(eventsIndexKey(runId), 0, 0, 'WITHSCORES')
+      .get(inBandFenceKey(runId))
+      .exec();
+    if (!replies) throw new Error(`Snapshot read for run "${runId}" was aborted`);
+    for (const [err] of replies) if (err) throw err;
+    const top = replies[0]?.[1];
+    const fence = replies[1]?.[1];
+    if (!Array.isArray(top) || typeof top[0] !== 'string' || !top[0].startsWith('evnt_')) {
+      return undefined;
+    }
+    return {
+      seq: Number(top[1]),
+      seqInBand: typeof fence === 'string' ? Number(fence) : IN_BAND_SEQ_AT_RUN_CREATION,
+    };
+  }
+
+  /** Map a script's stale-count reply to the error that names the counters. */
+  async function rethrowSuperseded(runId: string | null, err: unknown): Promise<never> {
+    if (runId && err instanceof Error && err.message.includes(IN_BAND_SUPERSEDED_REPLY)) {
+      throw new InBandSupersededError(
+        `The in-band writer for run "${runId}" was superseded`,
+        await readSnapshot(runId),
+      );
+    }
+    throw err;
+  }
+
+  /** A no-op in-band write still answers to the fence. */
+  async function assertInBandCurrent(runId: string, fence: string): Promise<void> {
+    if (fence === '') return;
+    const current = (await redis.get(inBandFenceKey(runId))) ?? String(IN_BAND_SEQ_AT_RUN_CREATION);
+    if (current !== fence) await rethrowSuperseded(runId, new Error(IN_BAND_SUPERSEDED_REPLY));
+  }
+
   /** Read one page of a run's event log, `events.list` semantics. */
   async function listEvents(params: ListEventsParams): Promise<PaginatedResponse<Event>> {
     const limit = params?.pagination?.limit ?? 100;
     const sortOrder = params.pagination?.sortOrder || 'asc';
     const fromCursor = params?.pagination?.cursor;
 
+    // Read before the page, so the counters never run ahead of it.
+    const snapshot = await readSnapshot(params.runId);
     const indexKey = eventsIndexKey(params.runId);
     const start = fromCursor ? await resolveCursorRank(redis, indexKey, fromCursor, sortOrder) : 0;
     const eventIds = await fetchEventIds(indexKey, start, limit, sortOrder);
@@ -2029,6 +2116,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       data: parsed.map((event) => resolveEventData(event, resolveData)),
       cursor: parsed.at(-1)?.eventId ?? null,
       hasMore,
+      ...(snapshot ? { snapshot } : {}),
     };
   }
 
@@ -2105,8 +2193,12 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     data: CreateEventRequest | RunCreatedEventRequest,
     params?: CreateEventParams,
   ): Promise<EventResult> {
-    const now = new Date();
+    // An in-band write is stamped with the time the workflow observed.
+    const now = params?.occurredAt ?? new Date();
     const resolveData = params?.resolveData ?? 'all';
+    // The expected in-band count every script checks, '' when out of band.
+    const fence =
+      params?.inBand && data.eventType !== 'run_created' ? String(params.expectedSeqInBand) : '';
 
     // For run_created events, generate runId server-side if null or empty
     let effectiveRunId: string;
@@ -2119,6 +2211,10 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     }
 
     const effectiveSpecVersion = data.specVersion ?? declaredSpecVersion;
+    // Spec 10 needs rate limit reservations, which this World does not keep.
+    if (effectiveSpecVersion > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+      throw new RunNotSupportedError(effectiveSpecVersion, SPEC_VERSION_SINGLE_ORCHESTRATOR);
+    }
 
     // Track entity created/updated for EventResult
     let run: WorkflowRun | undefined;
@@ -2257,6 +2353,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           '0',
           eventKeyPrefix(effectiveRunId),
           ...startHookArgs(admission),
+          '',
         )) as [number, string, string];
         if (result[0] === 3 && admission) {
           throw new HookConflictError(admission.token, result[1], { kind: 'start' });
@@ -2288,8 +2385,11 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     // VERSION COMPATIBILITY: Check run spec version
     // ============================================================
     if (currentRun) {
-      if (requiresNewerWorld(currentRun.specVersion)) {
-        throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_CURRENT);
+      if ((currentRun.specVersion ?? 0) > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+        throw new RunNotSupportedError(
+          currentRun.specVersion ?? 0,
+          SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        );
       }
 
       // Route on the pre-slot boundary, not the legacy one: v4 stamped spec
@@ -2312,12 +2412,15 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         const fullRunData = validationRunJson ?? (await redis.get(runKey(effectiveRunId)));
 
         // Create the event (still record it)
-        const stored = await appendEventAtNextSlot({
-          ...data,
-          runId: effectiveRunId,
-          createdAt: new Date(),
-          specVersion: effectiveSpecVersion,
-        });
+        const stored = await appendEventAtNextSlot(
+          {
+            ...data,
+            runId: effectiveRunId,
+            createdAt: now,
+            specVersion: effectiveSpecVersion,
+          },
+          { fence },
+        );
 
         const parsed = EventSchema.parse(stored);
         return {
@@ -2484,6 +2587,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         data.correlationId ? '1' : '0',
         eventKeyPrefix(effectiveRunId),
         ...startHookArgs(admission),
+        '',
       )) as [number, string, string];
 
       debug('run_created lua result', { wasCreated: result[0], runId: effectiveRunId });
@@ -2538,6 +2642,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         eventsByCorrelationKey(effectiveRunId, data.correlationId),
         runKey(effectiveRunId),
         ...terminalStatusKeys(),
+        inBandFenceKey(effectiveRunId),
         eventMirrorKey(effectiveRunId),
         runExpiredKey(effectiveRunId),
         stringifyWithUint8Array(newStep),
@@ -2549,6 +2654,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         '',
         '',
         effectiveRunId,
+        fence,
       )) as [number, string, string, string];
 
       debug('step_created lua result', { wasCreated: result[0], stepId: data.correlationId });
@@ -2675,6 +2781,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           eventsByCorrelationKey(effectiveRunId, data.correlationId),
           runKey(effectiveRunId),
           ...ownerKeys,
+          inBandFenceKey(effectiveRunId),
           eventMirrorKey(effectiveRunId),
           runExpiredKey(effectiveRunId),
           stringifyWithUint8Array(storedHook(claimedFrom ? { ...newHook, claimedFrom } : newHook)),
@@ -2689,6 +2796,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           disposal ? stringifyWithUint8Array(disposal) : '',
           eventKeyPrefix(ownerRunId),
           nowMs.toString(),
+          fence,
         )) as [number, string, string];
 
         debug('hook_created lua result', { result: result[0], hookId: data.correlationId });
@@ -2742,6 +2850,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         eventsIndexKey(effectiveRunId),
         eventsByCorrelationKey(effectiveRunId, data.correlationId),
         runKey(effectiveRunId),
+        inBandFenceKey(effectiveRunId),
         eventMirrorKey(effectiveRunId),
         runExpiredKey(effectiveRunId),
         stringifyWithUint8Array(newWait),
@@ -2750,6 +2859,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         stringifyWithUint8Array(event),
         placeholder,
         eventKeyPrefix(effectiveRunId),
+        fence,
       )) as [number, string, string];
 
       debug('wait_created lua result', { wasCreated: result[0], waitId: data.correlationId });
@@ -2762,6 +2872,17 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       wait = WaitSchema.parse(compact(newWait));
       const parsed = EventSchema.parse(storedEvent);
       return { event: resolveEventData(parsed, resolveData), wait };
+    }
+
+    if (
+      data.eventType === 'wait_completed' &&
+      (currentRun?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR &&
+      params?.inBand !== true
+    ) {
+      throw new WorkflowWorldError('Only the run orchestrator can complete this wait', {
+        status: 409,
+        code: 'wait-completion-in-band-only',
+      });
     }
 
     // Handle wait_completed event: transition wait + event atomically,
@@ -2806,6 +2927,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
             eventsIndexKey(effectiveRunId),
             eventsByCorrelationKey(effectiveRunId, data.correlationId),
             runKey(effectiveRunId),
+            inBandFenceKey(effectiveRunId),
             eventMirrorKey(effectiveRunId),
             runExpiredKey(effectiveRunId),
             casDigest(existingData),
@@ -2813,6 +2935,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
             stringifyWithUint8Array(event),
             placeholder,
             eventKeyPrefix(effectiveRunId),
+            fence,
           )) as [number, string];
         } catch (err) {
           if (err instanceof Error && err.message.includes('post-terminal append rejected')) {
@@ -2901,6 +3024,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         }
         const existing = parseWithUint8Array<WorkflowRun>(existingData);
         if (existing.status === 'running') {
+          await assertInBandCurrent(effectiveRunId, fence);
           const parsed = WorkflowRunSchema.parse(compact(existing));
           if (params?.skipPreload) {
             return {
@@ -2941,6 +3065,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
             newStatus: 'running',
             now,
             event: eventBody,
+            fence,
           })) ?? undefined;
         if (committedEvent) {
           run = WorkflowRunSchema.parse(compact(updatedRun));
@@ -2962,6 +3087,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         'completed',
         now,
         eventBody,
+        fence,
         () => ({
           output: eventData?.output,
           error: undefined,
@@ -2979,6 +3105,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         'failed',
         now,
         eventBody,
+        fence,
         () => ({
           output: undefined,
           error: eventData.error,
@@ -2995,6 +3122,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         'cancelled',
         now,
         eventBody,
+        fence,
         () => ({
           output: undefined,
           error: undefined,
@@ -3051,6 +3179,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           data.correlationId
             ? eventsByCorrelationKey(effectiveRunId, data.correlationId)
             : '__unused__',
+          inBandFenceKey(effectiveRunId),
           eventMirrorKey(effectiveRunId),
           runExpiredKey(effectiveRunId),
           casDigest(existingData),
@@ -3060,6 +3189,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           eventKeyPrefix(effectiveRunId),
           claimId ? '1' : '0',
           data.correlationId ? '1' : '0',
+          fence,
         )) as [number, string];
         if (result[0] === -2) {
           throw new EntityConflictError(`Attribute event "${data.correlationId}" already exists`);
@@ -3112,9 +3242,11 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           correlationId: stepId,
           eventData: { stepName: lazyData.stepName, input: lazyData.input },
         };
-        // The input lives on step_created alone; replay reads it there.
+        // Before spec 9 the input lives on a synthetic step_created; a spec 9
+        // run logs the step_started alone, input included.
+        const creationOnStart = (currentRun?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR;
         const { input: _lazyInput, ...startedData } = data.eventData ?? {};
-        const startedEvent = { ...eventBody, eventData: startedData };
+        const startedEvent = creationOnStart ? eventBody : { ...eventBody, eventData: startedData };
         const startedPlaceholder = eventIdPlaceholder();
         const result = (await scripts.wfCreateStepWithEvent(
           stepKey(effectiveRunId, stepId),
@@ -3123,17 +3255,23 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           eventsByCorrelationKey(effectiveRunId, stepId),
           runKey(effectiveRunId),
           ...terminalStatusKeys(),
+          inBandFenceKey(effectiveRunId),
           eventMirrorKey(effectiveRunId),
           runExpiredKey(effectiveRunId),
           stringifyWithUint8Array(newStep),
           stepId,
           now.getTime().toString(),
-          stringifyWithUint8Array(stepCreatedEvent),
+          stringifyWithUint8Array(
+            creationOnStart ? { ...startedEvent, eventId: placeholder } : stepCreatedEvent,
+          ),
           placeholder,
           eventKeyPrefix(effectiveRunId),
-          stringifyWithUint8Array({ ...startedEvent, eventId: startedPlaceholder }),
+          creationOnStart
+            ? ''
+            : stringifyWithUint8Array({ ...startedEvent, eventId: startedPlaceholder }),
           startedPlaceholder,
           effectiveRunId,
+          fence,
         )) as [number, string, string, string];
         if (result[0] === 2) {
           throw new EntityConflictError(
@@ -3145,7 +3283,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           // to `skipped`, so the loser never runs the step body.
           throw new EntityConflictError(`Step "${stepId}" already created`);
         }
-        committedEvent = { ...startedEvent, eventId: result[3] };
+        committedEvent = { ...startedEvent, eventId: creationOnStart ? result[2] : result[3] };
         step = StepSchema.parse(compact(newStep));
         stepCreatedLazily = true;
       } else {
@@ -3154,7 +3292,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           stepId,
           now,
           eventBody,
-          { refuseIfRunTerminal: true },
+          { refuseIfRunTerminal: true, fence },
           (existing) => {
             // Retry backoff gate: reject early starts so the queue redelivers
             // after the remaining backoff instead of burning retry attempts.
@@ -3187,7 +3325,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         data.correlationId,
         now,
         eventBody,
-        { refuseIfRunTerminal: false },
+        { refuseIfRunTerminal: false, fence },
         () => ({
           status: 'completed' as const,
           output: eventData?.result,
@@ -3205,7 +3343,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         data.correlationId,
         now,
         eventBody,
-        { refuseIfRunTerminal: false },
+        { refuseIfRunTerminal: false, fence },
         () => ({
           status: 'failed' as const,
           error: eventData.error,
@@ -3222,7 +3360,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         data.correlationId,
         now,
         eventBody,
-        { refuseIfRunTerminal: false },
+        { refuseIfRunTerminal: false, fence },
         () => ({
           status: 'pending' as const,
           error: eventData.error,
@@ -3231,17 +3369,19 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       ));
     }
 
-    // Handle hook_disposed event: delete hook entity atomically via Lua
+    // hook_disposed deletes the hook in the script that logs it.
+    let dispose:
+      | { hookKey: string; tokenKey: string; indexKey: string; hookId: string }
+      | undefined;
     if (data.eventType === 'hook_disposed' && data.correlationId) {
       const hookData = await redis.get(hookKey(data.correlationId));
       if (hookData) {
-        const existingHook = parseWithUint8Array<Hook>(hookData);
-        await scripts.wfDisposeHook(
-          hookKey(data.correlationId),
-          hooksByTokenKey(existingHook.token),
-          hooksIndexKey(effectiveRunId),
-          data.correlationId,
-        );
+        dispose = {
+          hookKey: hookKey(data.correlationId),
+          tokenKey: hooksByTokenKey(parseWithUint8Array<Hook>(hookData).token),
+          indexKey: hooksIndexKey(effectiveRunId),
+          hookId: data.correlationId,
+        };
       }
     }
 
@@ -3250,13 +3390,14 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     // everything already in the log.
     // Hook deliveries originate outside the run and can race a terminal
     // transition past the validation reads above; the commit re-checks.
-    // hook_disposed is deliberately NOT fenced: the disposal above already
-    // destroyed the hook entity, so refusing here would strand the teardown
-    // with no journal entry. Both references append it on terminal runs, and
-    // core issues it after terminal transitions by design.
+    // hook_disposed is deliberately not refused on a terminal run: both
+    // references append it there, and core issues it after terminal
+    // transitions by design.
     const storedEvent =
       committedEvent ??
       (await appendEventAtNextSlot(eventBody, {
+        fence,
+        dispose,
         rejectIfRunTerminal: data.eventType === 'hook_received',
         ...(data.eventType === 'hook_received' && data.correlationId
           ? {
@@ -3302,7 +3443,19 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     data: CreateEventRequest | RunCreatedEventRequest,
     params?: CreateEventParams,
   ): Promise<EventResult> => {
-    const result = await createImpl(runId, data, params);
+    if (
+      params?.inBand &&
+      data.eventType !== 'run_created' &&
+      !(Number.isSafeInteger(params.expectedSeqInBand) && (params.expectedSeqInBand ?? -1) >= 0)
+    ) {
+      throw new WorkflowWorldError(
+        'In-band writes require a run and a nonnegative expected sequence',
+        { status: 400 },
+      );
+    }
+    const result = await createImpl(runId, data, params).catch((err: unknown) =>
+      rethrowSuperseded(runId, err),
+    );
     const resolveData = params?.resolveData ?? 'all';
 
     // Inline-delta optimization: the delta of events strictly after
