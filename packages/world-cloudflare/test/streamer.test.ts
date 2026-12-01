@@ -207,6 +207,7 @@ describe('Streamer (StreamDO RPC integration)', () => {
       };
       const failingStub: StreamDOStub = {
         writeChunk: vi.fn(fail),
+        writeGroup: vi.fn(fail),
         closeStream: vi.fn(fail),
         getChunks: vi.fn(fail),
         getInfo: vi.fn(fail),

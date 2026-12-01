@@ -776,6 +776,20 @@ describe('Real Cloudflare Durable Objects', () => {
       streamRunId = `wrun_${crypto.randomUUID()}`;
     });
 
+    it('commits each writer sequence once across overlapping groups', async () => {
+      const session = streamer.streams.createWriteSession!('group-run', 'output', {
+        writerId: 'wrtr_group',
+      });
+      await session.write(0, ['a', 'b']);
+      await session.write(1, ['b', 'c']);
+      await expect(session.write(4, ['gap'])).rejects.toThrow('Invalid stream writer sequence');
+      const writing = session.write(3, ['d']);
+      await Promise.all([writing, session.close()]);
+      const page = await streamer.streams.getChunks('group-run', 'output');
+      expect(page.data.map((c) => new TextDecoder().decode(c.data))).toEqual(['a', 'b', 'c', 'd']);
+      expect(page.done).toBe(true);
+    });
+
     it('should write and read a stream end-to-end', async () => {
       await streamer.streams.write(streamRunId, streamName, 'Hello, ');
       await streamer.streams.write(
