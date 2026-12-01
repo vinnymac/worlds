@@ -52,6 +52,7 @@ import {
   entityResolveData,
   EventSchema,
   eventIdToSlot,
+  slotToEventId,
   decodeSnapshotEnvelope,
   encodeSnapshotEnvelope,
   FIRST_EVENT_SLOT,
@@ -70,6 +71,7 @@ import {
   START_HOOK_CANDIDATE_MAX_AGE_MS,
   StartHookSchema,
   startHookId,
+  SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
@@ -79,8 +81,18 @@ import {
   WaitSchema,
   WorkflowRunSchema,
 } from '@workflow/world';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { Redis } from '@upstash/redis';
 import { decodeTime, monotonicFactory } from 'ulid';
+import {
+  assertRateKeyAllowed,
+  decideReservation,
+  decideWake,
+  parseCreatedSlot,
+  type RateDecision,
+  type RateRequest,
+  rateKeyDigest,
+} from './rate-limits.js';
 import { parseStoredEvents, resolveEventData } from './stored-event.js';
 import { compact, stringify, parse } from './util.js';
 
@@ -98,6 +110,10 @@ interface UpstashStorageConfig {
  * only move forward (pending -> running -> terminal), so contention resolves
  * in at most a couple of iterations; hitting this limit indicates a bug. */
 const MAX_CAS_ATTEMPTS = 5;
+
+/** Rate commits retry while other reservations move the key; each failed
+ * attempt means another commit landed, so the key always makes progress. */
+const MAX_RATE_ATTEMPTS = 64;
 
 /** Re-read interval of `runs.waitForTerminalStatus`; REST has no push. */
 const TERMINAL_WAIT_POLL_MS = 1000;
@@ -341,6 +357,42 @@ const LUA_APPEND_EVENT = `${LUA_APPEND_EVENT_FN}
     redis.call('ZREM', ARGV[10], ARGV[11])
   end
   return appendEvent(KEYS[1], ARGV[4] == '1' and KEYS[2] or '', ARGV[1], ARGV[2], ARGV[3])
+`;
+
+/**
+ * Commit a decided rate event if neither the call nor its key moved since
+ * the decision, storing the key's new arrival time with it.
+ *
+ * KEYS[1] = events by run index key
+ * KEYS[2] = events by correlation index key
+ * KEYS[3] = run key
+ * KEYS[4] = rate key arrival time (or placeholder)
+ * KEYS[5] = in-band fence key
+ * ARGV[1] = event key prefix
+ * ARGV[2] = event JSON (placeholder id)
+ * ARGV[3] = placeholder
+ * ARGV[4] = the call's latest event ID read ('' = none)
+ * ARGV[5] = the rate key's arrival time read ('' = none)
+ * ARGV[6] = new arrival time in microseconds ('' = keep)
+ * ARGV[7] = unix ms at which the new arrival time lapses
+ * ARGV[8] = expected in-band count
+ * Returns: [0, ''] when the key or the call moved, [1, eventId] when committed
+ */
+const LUA_RATE_EVENT = `${LUA_APPEND_EVENT_FN}
+  local runJson = redis.call('GET', KEYS[3])
+  local status = runJson and cjson.decode(runJson)['status']
+  if not runJson or status == 'completed' or status == 'failed' or status == 'cancelled' then
+    error({err = 'post-terminal append rejected on ' .. KEYS[1]})
+  end
+  local latest = redis.call('ZREVRANGE', KEYS[2], 0, 0)[1] or ''
+  if latest ~= ARGV[4] or (redis.call('GET', KEYS[4]) or '') ~= ARGV[5] then
+    return {0, ''}
+  end
+  if ARGV[6] ~= '' then
+    redis.call('SET', KEYS[4], ARGV[6])
+    redis.call('PEXPIREAT', KEYS[4], ARGV[7])
+  end
+  return {1, appendEvent(KEYS[1], KEYS[2], ARGV[1], ARGV[2], ARGV[3])}
 `;
 
 /**
@@ -1238,8 +1290,8 @@ export function createRunsStorage(config: UpstashStorageConfig): Storage['runs']
       // Same version choke point as events.create: never mutate a run whose
       // spec this World cannot read.
       const existingSpec = existing.value.specVersion ?? 0;
-      if (existingSpec > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
-        throw new RunNotSupportedError(existingSpec, SPEC_VERSION_SINGLE_ORCHESTRATOR);
+      if (existingSpec > SPEC_VERSION_RATE_LIMITS) {
+        throw new RunNotSupportedError(existingSpec, SPEC_VERSION_RATE_LIMITS);
       }
       const currentAttributes = existing.value.attributes ?? {};
       validateAttributeChanges(changes, {
@@ -2179,6 +2231,118 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     return { seq, seqInBand };
   }
 
+  /**
+   * Decide a rate call against the key and commit the outcome with the key's
+   * new arrival time in one script, deciding again whenever another commit
+   * moved the key or the call first.
+   */
+  async function commitRateEvent(
+    runId: string,
+    request: RateRequest,
+    fence: string,
+    createdAt: Date,
+    specVersion: number,
+  ): Promise<StoredEventShape> {
+    const corrKey = eventsByCorrelationKey(runId, request.correlationId);
+    const stamp = { fence, createdAt, specVersion };
+    for (let attempt = 0; attempt < MAX_RATE_ATTEMPTS; attempt++) {
+      if (attempt > 1) await sleep(Math.random() * Math.min(50, 5 * 2 ** (attempt - 2)));
+      const [latest] = await redis.zrange<string[]>(corrKey, 0, 0, { rev: true });
+      const nowMs = Date.now();
+      let decide: (tatUs: number | undefined) => RateDecision;
+      let rateKey: string;
+      if (request.eventType === 'rate_created') {
+        if (latest) throw new EntityConflictError('The rate limit call was already recorded');
+        assertRateKeyAllowed(request.eventData);
+        rateKey = request.eventData.key;
+        decide = (tatUs) => decideReservation(request.eventData, tatUs, 0, createdAt, nowMs);
+      } else {
+        const createdSlot = parseCreatedSlot(request);
+        const createdId = slotToEventId(createdSlot);
+        const raw = await redis.get<unknown>(eventKey(runId, createdId));
+        const created =
+          raw == null ? undefined : EventSchema.parse(compact(parse<Record<string, unknown>>(raw)));
+        const wake = decideWake(request, createdSlot, created, latest !== createdId, nowMs);
+        if (wake.kind === 'settled') {
+          const event = await commitRate(
+            runId,
+            request,
+            wake.decision,
+            latest,
+            undefined,
+            '',
+            stamp,
+          );
+          if (event) return event;
+          continue;
+        }
+        rateKey = wake.reservation.key;
+        decide = (tatUs) =>
+          decideReservation(wake.reservation, tatUs, wake.lateWakes, createdAt, nowMs);
+      }
+      const tatKey = `${keyPrefix}rate:${rateKeyDigest(rateKey)}`;
+      const stored = await redis.get<string | number>(tatKey);
+      const tat = stored == null ? '' : String(stored);
+      const decision = decide(tat === '' ? undefined : Number(tat));
+      const event = await commitRate(runId, request, decision, latest, tatKey, tat, stamp);
+      if (event) return event;
+    }
+    throw new Error(
+      `Rate limit call "${request.correlationId}" kept losing its key to other calls`,
+    );
+  }
+
+  async function commitRate(
+    runId: string,
+    request: RateRequest,
+    decision: RateDecision,
+    latest: string | undefined,
+    tatKey: string | undefined,
+    tat: string,
+    stamp: { fence: string; createdAt: Date; specVersion: number },
+  ): Promise<StoredEventShape | null> {
+    const placeholder = eventIdPlaceholder();
+    const event = {
+      ...decision.event,
+      correlationId: request.correlationId,
+      runId,
+      createdAt: stamp.createdAt,
+      specVersion: stamp.specVersion,
+    };
+    let result: [number, string];
+    try {
+      result = await redis.eval<string[], [number, string]>(
+        LUA_RATE_EVENT,
+        [
+          eventsIndexKey(runId),
+          eventsByCorrelationKey(runId, request.correlationId),
+          runKey(runId),
+          tatKey ?? '__unused__',
+          inBandFenceKey(runId),
+        ],
+        [
+          eventKeyPrefix(runId),
+          stringify({ ...event, eventId: placeholder }),
+          placeholder,
+          latest ?? '',
+          tat,
+          decision.tatUs === undefined ? '' : String(decision.tatUs),
+          // A lapsed arrival time decides like none, so the key expires then.
+          decision.tatUs === undefined ? '' : String(Math.ceil(decision.tatUs / 1000) + 1),
+          stamp.fence,
+        ],
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('post-terminal append rejected')) {
+        throw new EntityConflictError(
+          `Cannot append ${event.eventType} to run "${runId}" in a terminal state`,
+        );
+      }
+      throw err;
+    }
+    return result[0] === 1 ? { ...event, eventId: String(result[1]) } : null;
+  }
+
   /** Map a script's stale-count reply to the error that names the counters. */
   async function rethrowSuperseded(runId: string | null, err: unknown): Promise<never> {
     if (runId && err instanceof Error && err.message.includes(IN_BAND_SUPERSEDED_REPLY)) {
@@ -2304,9 +2468,8 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     }
 
     const effectiveSpecVersion = data.specVersion ?? declaredSpecVersion;
-    // Spec 10 needs rate limit reservations, which this World does not keep.
-    if (effectiveSpecVersion > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
-      throw new RunNotSupportedError(effectiveSpecVersion, SPEC_VERSION_SINGLE_ORCHESTRATOR);
+    if (effectiveSpecVersion > SPEC_VERSION_RATE_LIMITS) {
+      throw new RunNotSupportedError(effectiveSpecVersion, SPEC_VERSION_RATE_LIMITS);
     }
 
     // Track entity created/updated for EventResult
@@ -2478,11 +2641,8 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     // VERSION COMPATIBILITY: Check run spec version
     // ============================================================
     if (currentRun) {
-      if ((currentRun.specVersion ?? 0) > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
-        throw new RunNotSupportedError(
-          currentRun.specVersion ?? 0,
-          SPEC_VERSION_SINGLE_ORCHESTRATOR,
-        );
+      if ((currentRun.specVersion ?? 0) > SPEC_VERSION_RATE_LIMITS) {
+        throw new RunNotSupportedError(currentRun.specVersion ?? 0, SPEC_VERSION_RATE_LIMITS);
       }
 
       // Route on the pre-slot boundary, not the legacy one: v4 stamped spec
@@ -2490,6 +2650,21 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       if (isPreSlotSpecVersion(currentRun.specVersion)) {
         return handleLegacyEvent(effectiveRunId, data, currentRun, params);
       }
+    }
+
+    // Requests are untyped on the wire; the World alone decides failures.
+    const requestedType: string = data.eventType;
+    if (requestedType === 'rate_failed') {
+      throw new WorkflowWorldError('Only the World can write rate_failed', { status: 400 });
+    }
+    if (data.eventType === 'rate_created' || data.eventType === 'rate_acquired') {
+      if (fence === '' || (currentRun?.specVersion ?? 0) < SPEC_VERSION_RATE_LIMITS) {
+        throw new WorkflowWorldError('Rate events require an in-band write on a spec 10 run', {
+          status: 400,
+        });
+      }
+      const event = await commitRateEvent(effectiveRunId, data, fence, now, effectiveSpecVersion);
+      return { event: resolveEventData(EventSchema.parse(event), resolveData) };
     }
 
     // Lazy step start: a step_started carrying step-creation data (stepName +
