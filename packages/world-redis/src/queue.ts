@@ -7,6 +7,8 @@ import {
   type QueueOptions,
   type QueuePayload,
   QueuePayloadSchema,
+  isSingleOrchestratorMessage,
+  singleOrchestratorRunIdOf,
   type ValidQueueName,
 } from '@workflow/world';
 import {
@@ -47,6 +49,8 @@ interface MessageEnvelope {
   deliveries?: number;
   /** consecutive queue auth refusals with no new key to retry with */
   authRefusals?: number;
+  /** `{ timeoutSeconds > 0 }` redeliveries of a spec 9+ message, each an attempt */
+  countedDeferrals?: number;
   /** ISO time the message was first enqueued */
   createdAt?: string;
   /** caller headers forwarded on every delivery */
@@ -210,6 +214,72 @@ const LUA_RECLAIM = `
     redis.call('PUBLISH', ARGV[1], 'new')
   end
   return moved
+`;
+
+/** How long a run's orchestrator lease outlives its holder's last renewal. */
+const RUN_LEASE_MS = 30_000;
+/** How often a delivery renews its run's lease. */
+const RUN_LEASE_RENEW_MS = 10_000;
+/** When a message parked behind its run's lease retries if no release wakes it. */
+const RUN_LEASE_BACKSTOP_MS = 5_000;
+
+/**
+ * Take the run's orchestrator lease, or park the message behind it: out of
+ * the processing list into the delayed zset, registered for the holder's
+ * release to wake.
+ *
+ * KEYS[1] = run lease key
+ * KEYS[2] = parked set
+ * KEYS[3] = processing list
+ * KEYS[4] = delayed zset
+ * ARGV[1] = message id
+ * ARGV[2] = lease ms
+ * ARGV[3] = envelope JSON as popped
+ * ARGV[4] = backstop deliver-at ms
+ * Returns: 1 if taken, 0 if parked
+ */
+const LUA_TAKE_OR_PARK = `
+  local holder = redis.call('GET', KEYS[1])
+  if not holder or holder == ARGV[1] then
+    redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
+    return 1
+  end
+  redis.call('LREM', KEYS[3], 1, ARGV[3])
+  redis.call('ZADD', KEYS[4], tonumber(ARGV[4]), ARGV[3])
+  redis.call('SADD', KEYS[2], ARGV[3])
+  redis.call('PEXPIRE', KEYS[2], tonumber(ARGV[2]) * 2)
+  return 0
+`;
+
+const LUA_RENEW_RUN_LEASE = `
+  if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+  return redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]))
+`;
+
+/**
+ * Free the run's lease and move the messages parked behind it to the ready
+ * list. One already promoted by its backstop is left alone.
+ *
+ * KEYS[1] = run lease key
+ * KEYS[2] = parked set
+ * KEYS[3] = delayed zset
+ * KEYS[4] = ready list
+ * ARGV[1] = message id
+ * ARGV[2] = notify channel
+ */
+const LUA_RELEASE_RUN_LEASE = `
+  if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+  redis.call('DEL', KEYS[1])
+  local woken = 0
+  for _, item in ipairs(redis.call('SMEMBERS', KEYS[2])) do
+    if redis.call('ZREM', KEYS[3], item) == 1 then
+      redis.call('LPUSH', KEYS[4], item)
+      woken = woken + 1
+    end
+  end
+  redis.call('DEL', KEYS[2])
+  if woken > 0 then redis.call('PUBLISH', ARGV[2], 'new') end
+  return woken
 `;
 
 /** Caller headers minus the ones the worker owns. */
@@ -489,6 +559,66 @@ export function createQueue(
     );
   }
 
+  const runLeaseKey = (runId: string) => `${listKey}:orchestrator:${runId}`;
+  const parkedKey = (runId: string) => `${listKey}:orchestrator:${runId}:parked`;
+
+  /**
+   * Holds a single-orchestrator run's lease for one delivery
+   * (`maxConcurrency`), or parks the message behind it and returns undefined.
+   * The returned release frees it and wakes what parked meanwhile.
+   */
+  async function takeRunLease(
+    client: Redis,
+    runId: string,
+    processingKey: string,
+    item: string,
+    envelope: MessageEnvelope,
+  ): Promise<(() => Promise<void>) | undefined> {
+    const leaseKey = runLeaseKey(runId);
+    const taken = await untilStopped(
+      client.eval(
+        LUA_TAKE_OR_PARK,
+        4,
+        leaseKey,
+        parkedKey(runId),
+        processingKey,
+        delayedKey(listKey),
+        envelope.messageId,
+        RUN_LEASE_MS.toString(),
+        item,
+        (Date.now() + RUN_LEASE_BACKSTOP_MS).toString(),
+      ),
+    );
+    if (taken !== 1) return undefined;
+    const renew = setInterval(() => {
+      client
+        .eval(LUA_RENEW_RUN_LEASE, 1, leaseKey, envelope.messageId, RUN_LEASE_MS.toString())
+        .catch((error: unknown) =>
+          console.error(`[world-redis worker] could not renew ${leaseKey}`, error),
+        );
+    }, RUN_LEASE_RENEW_MS);
+    renew.unref();
+    // The delivery's outcome stands either way: an unreleased lease lapses and
+    // parked messages retry at their backstop.
+    return async () => {
+      clearInterval(renew);
+      await untilStopped(
+        client.eval(
+          LUA_RELEASE_RUN_LEASE,
+          4,
+          leaseKey,
+          parkedKey(runId),
+          delayedKey(listKey),
+          listKey,
+          envelope.messageId,
+          channelFor(listKey),
+        ),
+      ).catch((error: unknown) => {
+        if (!stopped) console.error(`[world-redis worker] could not release ${leaseKey}`, error);
+      });
+    };
+  }
+
   async function worker() {
     const consumerId = `${hostname()}-${process.pid}-${generateMessageId()}`;
     const processingKey = `${listKey}:processing:${consumerId}`;
@@ -533,6 +663,21 @@ export function createQueue(
           continue;
         }
 
+        const runId = singleOrchestratorRunIdOf(envelope.message);
+        let release: (() => Promise<void>) | undefined;
+        if (runId !== undefined) {
+          try {
+            release = await takeRunLease(workerRedis, runId, processingKey, item, envelope);
+          } catch (error) {
+            if (stopped) break;
+            // Left in the processing list for the reclaimer.
+            console.error(`[world-redis worker] run lease error on ${listKey}:`, error);
+            await sleep(1000);
+            continue;
+          }
+          if (!release) continue;
+        }
+
         let deliveries = envelope.deliveries ?? 0;
         try {
           const baseUrl = resolveBaseUrl(config);
@@ -548,7 +693,9 @@ export function createQueue(
                 [QUEUE_AUTH_HEADER]: sentKey,
                 'x-vqs-queue-name': envelope.queueName,
                 'x-vqs-message-id': envelope.messageId,
-                'x-vqs-message-attempt': String(envelope.attempt),
+                'x-vqs-message-attempt': String(
+                  envelope.attempt + (envelope.countedDeferrals ?? 0),
+                ),
                 'x-vqs-message-delivery-count': String(deliveries),
                 ...(envelope.createdAt && { 'x-vqs-message-created-at': envelope.createdAt }),
               },
@@ -621,13 +768,21 @@ export function createQueue(
               'timeoutSeconds' in parsed &&
               typeof parsed.timeoutSeconds === 'number'
             ) {
-              const next: MessageEnvelope = { ...envelope, deliveries };
+              const delayMs = Math.max(0, parsed.timeoutSeconds) * 1000;
+              // On a spec 9+ run a delayed redelivery is an attempt, and
+              // `{ timeoutSeconds: 0 }` (a handoff) is not.
+              const counted = delayMs > 0 && isSingleOrchestratorMessage(envelope.message);
+              const next: MessageEnvelope = {
+                ...envelope,
+                deliveries,
+                ...(counted && { countedDeferrals: (envelope.countedDeferrals ?? 0) + 1 }),
+              };
               await defer(
                 workerRedis,
                 processingKey,
                 item,
                 stringifyWithUint8Array(next),
-                Date.now() + parsed.timeoutSeconds * 1000,
+                Date.now() + delayMs,
               );
               continue;
             }
@@ -677,6 +832,8 @@ export function createQueue(
             // reclaimed once this worker's heartbeat expires.
             console.error(`[world-redis worker] failed to defer/ack on ${listKey}:`, redisError);
           }
+        } finally {
+          await release?.();
         }
       }
     } finally {

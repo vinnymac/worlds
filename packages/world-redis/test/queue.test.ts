@@ -11,6 +11,10 @@ import { stringifyWithUint8Array } from '../src/util.js';
 interface ReceivedMessage {
   body: QueuePayload;
   attempt: number;
+  deliveryCount: number;
+  messageId: string;
+  start: number;
+  end: number;
 }
 
 describe('Queue (Redis integration)', () => {
@@ -27,6 +31,8 @@ describe('Queue (Redis integration)', () => {
   const received: ReceivedMessage[] = [];
   /** Per-test response override: return a status to short-circuit. */
   let respond: (attempt: number) => { status: number; body?: string } | undefined = () => undefined;
+  /** How long the handler takes per delivery. */
+  let holdMs = 0;
 
   const queues: ReturnType<typeof createQueue>[] = [];
   let prefixCounter = 0;
@@ -95,7 +101,16 @@ describe('Queue (Redis integration)', () => {
             return;
           }
           const handler = handlerQueue.createQueueHandler('__wkf_workflow_', async (body, meta) => {
-            received.push({ body: body as QueuePayload, attempt: meta.attempt });
+            const start = Date.now();
+            if (holdMs > 0) await sleep(holdMs);
+            received.push({
+              body: body as QueuePayload,
+              attempt: meta.attempt,
+              deliveryCount: meta.deliveryCount,
+              messageId: meta.messageId,
+              start,
+              end: Date.now(),
+            });
           });
           const response = await handler(
             new Request(`http://127.0.0.1${req.url}`, { method: 'POST', headers, body: data }),
@@ -117,6 +132,7 @@ describe('Queue (Redis integration)', () => {
     queues.length = 0;
     received.length = 0;
     respond = () => undefined;
+    holdMs = 0;
   });
 
   afterAll(async () => {
@@ -195,6 +211,57 @@ describe('Queue (Redis integration)', () => {
     await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
     // Soft retry must not increment the attempt counter
     expect(received[0].attempt).toBe(1);
+  }, 30_000);
+
+  it('counts a spec 9 message delayed redelivery as an attempt, not a handoff', async () => {
+    let calls = 0;
+    respond = () => {
+      calls += 1;
+      if (calls <= 2) {
+        return { status: 503, body: JSON.stringify({ timeoutSeconds: calls === 1 ? 0 : 0.2 }) };
+      }
+      return undefined;
+    };
+    const q = makeQueue();
+    await q.start();
+    await q.queue(queueName, {
+      runId: 'wrun_counted',
+      runSpecVersion: 9,
+    } as unknown as QueuePayload);
+    await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
+    expect(received[0]).toMatchObject({ attempt: 2, deliveryCount: 3 });
+  }, 30_000);
+
+  it('maxConcurrency: one spec 9 run gets one orchestrator delivery at a time, steps never wait', async () => {
+    holdMs = 300;
+    const run = { runId: 'wrun_serial', runSpecVersion: 9 } as unknown as QueuePayload;
+    const step = {
+      runId: 'wrun_serial',
+      stepId: 'step_1',
+      runSpecVersion: 9,
+    } as unknown as QueuePayload;
+    const q = makeQueue({ queueConcurrency: 4 });
+    await q.start();
+    const orchestrator = await Promise.all([
+      q.queue(queueName, run),
+      q.queue(queueName, run),
+      q.queue(queueName, run),
+    ]);
+    const stepMessage = await q.queue(queueName, step);
+    await vi.waitFor(() => expect(received).toHaveLength(4), { timeout: 20_000 });
+    // Time parked behind the lease is not a delivery.
+    for (const delivery of received) expect(delivery.deliveryCount).toBe(1);
+    const runSpans = received
+      .filter((d) => orchestrator.some((o) => o.messageId === d.messageId))
+      .sort((a, b) => a.start - b.start);
+    expect(runSpans).toHaveLength(3);
+    for (let i = 1; i < runSpans.length; i++) {
+      expect(runSpans[i].start).toBeGreaterThanOrEqual(runSpans[i - 1].end);
+    }
+    // Woken by the release, not by the 5s backstop.
+    expect(runSpans[2].start - runSpans[0].end).toBeLessThan(2_000);
+    const stepSpan = received.find((d) => d.messageId === stepMessage.messageId);
+    expect(stepSpan?.start).toBeLessThan(runSpans[0].end);
   }, 30_000);
 
   it('retries hard failures with backoff and increments attempts', async () => {
