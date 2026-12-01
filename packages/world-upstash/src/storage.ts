@@ -52,6 +52,8 @@ import {
   entityResolveData,
   EventSchema,
   eventIdToSlot,
+  decodeSnapshotEnvelope,
+  encodeSnapshotEnvelope,
   FIRST_EVENT_SLOT,
   HookSchema,
   IN_BAND_SEQ_AT_RUN_CREATION,
@@ -773,6 +775,8 @@ const LUA_PURGE_RUN_FN = `
  * KEYS[7] = run expiry marker key
  * KEYS[8] = steps by run index key
  * KEYS[9] = streams by run set key
+ * KEYS[10] = snapshot key
+ * KEYS[11] = in-band fence key
  * ARGV[1] = 'sha1:' + SHA-1 of the expected current run JSON
  * ARGV[2] = updated run JSON
  * ARGV[3] = run ID
@@ -780,7 +784,7 @@ const LUA_PURGE_RUN_FN = `
  * ARGV[5] = event JSON (placeholder id; '' = record no event)
  * ARGV[6] = placeholder
  * ARGV[7] = event key prefix
- * ARGV[8] = release hooks and waits ("1" or "0")
+ * ARGV[8] = release hooks, waits and the snapshot ("1" or "0")
  * ARGV[9] = purged run JSON ('' = keep the data)
  * ARGV[10] = hook key prefix
  * ARGV[11] = hook token key prefix
@@ -842,6 +846,7 @@ const LUA_RUN_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_PURGE_RUN_FN}
       redis.call('DEL', ARGV[12] .. correlationId)
     end
     redis.call('DEL', KEYS[6])
+    redis.call('DEL', KEYS[10])
   end
   if ARGV[9] ~= '' then
     redis.call('SET', KEYS[1], ARGV[9])
@@ -911,6 +916,30 @@ const LUA_STEP_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
  * ARGV[5] = stream key prefix (run-scoped)
  * Returns: -1 if the run doesn't exist, 0 on CAS mismatch, 1 on success
  */
+/**
+ * Store a run's snapshot envelope unless the run has ended; the terminal
+ * transition deletes the snapshot in its own script, so none outlives it.
+ *
+ * KEYS[1] = run key
+ * KEYS[2..4] = completed, failed, cancelled run status index keys
+ * KEYS[5] = snapshot key
+ * ARGV[1] = run ID
+ * ARGV[2] = base64 envelope
+ * Returns: -1 if the run doesn't exist, 0 if it has ended, 1 when stored
+ */
+const LUA_SAVE_SNAPSHOT = `
+  if redis.call('EXISTS', KEYS[1]) == 0 then
+    return -1
+  end
+  for i = 2, 4 do
+    if redis.call('ZSCORE', KEYS[i], ARGV[1]) then
+      return 0
+    end
+  end
+  redis.call('SET', KEYS[5], ARGV[2])
+  return 1
+`;
+
 const LUA_PURGE_RUN = `${LUA_PURGE_RUN_FN}
   local existing = redis.call('GET', KEYS[1])
   if not existing then
@@ -1049,6 +1078,44 @@ function tokenClaimHookId(raw: unknown): string | null {
 /**
  * Create storage for workflow runs using Upstash Redis
  */
+/** VM snapshots: one base64 envelope per run, gone once the run ends. */
+export function createSnapshotsStorage(
+  config: UpstashStorageConfig,
+): NonNullable<Storage['experimental_snapshots']> {
+  const { redis, keyPrefix } = config;
+  const snapshotKey = (runId: string) => `${keyPrefix}snapshot:${runId}`;
+  const statusKey = (status: string) => `${keyPrefix}runs:by_status:${status}`;
+  return {
+    async save(runId, data, metadata) {
+      const result = await redis.eval<string[], number>(
+        LUA_SAVE_SNAPSHOT,
+        [
+          `${keyPrefix}run:${runId}`,
+          statusKey('completed'),
+          statusKey('failed'),
+          statusKey('cancelled'),
+          snapshotKey(runId),
+        ],
+        [runId, Buffer.from(encodeSnapshotEnvelope(metadata, data)).toString('base64')],
+      );
+      if (result === -1) throw new WorkflowRunNotFoundError(runId);
+    },
+    async load(runId) {
+      // String() undoes the client's JSON auto-parse of an all-digit value.
+      const stored = await redis.get(snapshotKey(runId));
+      if (stored == null) return null;
+      const envelope = decodeSnapshotEnvelope(
+        new Uint8Array(Buffer.from(String(stored), 'base64')),
+      );
+      if (!envelope) throw new Error(`Snapshot of run "${runId}" is not a snapshot envelope`);
+      return envelope;
+    },
+    async delete(runId) {
+      await redis.del(snapshotKey(runId));
+    },
+  };
+}
+
 export function createRunsStorage(config: UpstashStorageConfig): Storage['runs'] {
   const { redis, keyPrefix } = config;
 
@@ -1849,6 +1916,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         runExpiredKey(runId),
         stepsIndexKey(runId),
         streamsByRunKey(runId),
+        `${keyPrefix}snapshot:${runId}`,
         inBandFenceKey(runId),
       ],
       [

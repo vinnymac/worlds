@@ -122,6 +122,10 @@ publishes up to 100 messages per QStash batch request (loopback mode hands each
 to the delivery pump) and reports a malformed entry without failing the batch.
 A failed batch request rejects, since QStash may have accepted part of it.
 
+`experimental_snapshots` keeps one snapshot envelope per run, stored base64
+encoded. A save on an ended run stores nothing, and the terminal run transition
+deletes the snapshot in the same script that ends the run.
+
 To follow a run from your own code, poll:
 
 ```typescript
