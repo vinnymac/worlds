@@ -19,6 +19,7 @@ import type {
   EventListResponse,
   EventLogSnapshot,
   EventsResolveData,
+  BulkCancelWorkflowRunResult,
   DeleteRunDataResult,
   GetWorkflowRunParams,
   Hook,
@@ -37,6 +38,7 @@ import type {
 } from '@workflow/world';
 import {
   ATTRIBUTE_MAX_PER_RUN,
+  BulkCancelWorkflowRunsRequestSchema,
   envNumber,
   AttributeValidationError,
   EVENT_ID_BODY_LENGTH,
@@ -347,7 +349,11 @@ async function purgeRunData(drizzle: Drizzle, runId: string): Promise<DeleteRunD
         metadataJson: nullPayload,
       })
       .where(eq(Schema.hooks.runId, runId));
-    await tx.delete(Schema.streams).where(eq(Schema.streams.runId, runId));
+    await tx
+      .update(Schema.streams)
+      .set({ chunkData: Buffer.alloc(0) })
+      .where(eq(Schema.streams.runId, runId));
+    await tx.delete(Schema.streamWriteLocks).where(eq(Schema.streamWriteLocks.runId, runId));
     await tx.delete(Schema.pendingPurges).where(eq(Schema.pendingPurges.runId, runId));
     return { runId, outcome: run.expiredAt ? 'already_deleted' : 'deleted' };
   }, SLOT_INSERT_TRANSACTION);
@@ -594,6 +600,76 @@ export function createRunsStorage(
         cursor: values.at(-1)?.runId ?? null,
       };
     }) as Storage['runs']['list'],
+    async cancelMany(request) {
+      const { runIds, cancelReason } = BulkCancelWorkflowRunsRequestSchema.parse(request);
+      const events = createEventsStorage(drizzle);
+      const summary = {
+        requested: runIds.length,
+        cancelled: 0,
+        alreadyCancelled: 0,
+        notCancellable: 0,
+        notFound: 0,
+        failed: 0,
+      };
+
+      async function cancel(runId: string): Promise<BulkCancelWorkflowRunResult> {
+        try {
+          try {
+            const result = await events.create(
+              runId,
+              {
+                eventType: 'run_cancelled',
+                ...(cancelReason === undefined ? {} : { eventData: { cancelReason } }),
+              },
+              { resolveData: 'none' },
+            );
+            if (result.event) return { runId, outcome: 'cancelled' };
+          } catch (error) {
+            if (!EntityConflictError.is(error) && !RunExpiredError.is(error)) throw error;
+          }
+          const { status } = await getRun(runId, { resolveData: 'none' });
+          if (status === 'cancelled') return { runId, outcome: 'already_cancelled' };
+          if (isTerminalWorkflowRunStatus(status))
+            return { runId, outcome: 'not_cancellable', status };
+          return { runId, outcome: 'failed', code: 'run_not_cancelled', retryable: true };
+        } catch (error: unknown) {
+          if (WorkflowRunNotFoundError.is(error)) return { runId, outcome: 'not_found' };
+          if (WorkflowWorldError.is(error) && error.status !== undefined) {
+            return {
+              runId,
+              outcome: 'failed',
+              code: error.code ?? 'cancel_failed',
+              retryable: error.status >= 500 || error.status === 429,
+            };
+          }
+          return { runId, outcome: 'failed', code: 'cancel_failed', retryable: true };
+        }
+      }
+
+      const results: BulkCancelWorkflowRunResult[] = [];
+      for (const runId of runIds) {
+        const result = await cancel(runId);
+        results.push(result);
+        switch (result.outcome) {
+          case 'cancelled':
+            summary.cancelled++;
+            break;
+          case 'already_cancelled':
+            summary.alreadyCancelled++;
+            break;
+          case 'not_cancellable':
+            summary.notCancellable++;
+            break;
+          case 'not_found':
+            summary.notFound++;
+            break;
+          case 'failed':
+            summary.failed++;
+            break;
+        }
+      }
+      return { summary, results };
+    },
     async deleteDataMany(request) {
       const { runIds } = DeleteRunsDataRequestSchema.parse(request);
       const results: DeleteRunDataResult[] = [];
