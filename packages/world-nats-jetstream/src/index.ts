@@ -1,5 +1,10 @@
 import { bulkCancel } from './bulk-cancel.js';
-import { mintedSpecVersion, SPEC_VERSION_CURRENT, type Storage, type World } from '@workflow/world';
+import {
+  mintedSpecVersion,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  type Storage,
+  type World,
+} from '@workflow/world';
 import { connect, type NatsConnection } from '@nats-io/transport-node';
 import { jetstream, type JetStreamClient } from '@nats-io/jetstream';
 import type { NatsJetStreamWorldConfig } from './config.js';
@@ -49,8 +54,10 @@ export function createWorld(
   getHealth(): WorkerHealth;
   compactTerminalRuns(): Promise<number>;
 } {
-  if (Number(process.env.WORKFLOW_SPEC_VERSION) > SPEC_VERSION_CURRENT) {
-    throw new Error(`This world supports Workflow spec versions through ${SPEC_VERSION_CURRENT}`);
+  if (Number(process.env.WORKFLOW_SPEC_VERSION) > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+    throw new Error(
+      `This world supports Workflow spec versions through ${SPEC_VERSION_SINGLE_ORCHESTRATOR}`,
+    );
   }
   let nc: NatsConnection | undefined;
   let js: JetStreamClient | undefined;
@@ -87,7 +94,8 @@ export function createWorld(
     // Event ids are slot-numbered and allocated by the KV create() that
     // commits each event, so this World is current-spec compliant by
     // construction (no pre-assigned positions, no noop sealing needed).
-    specVersion: mintedSpecVersion(),
+    capabilities: { inBandFence: true },
+    specVersion: mintedSpecVersion(process.env, { inBandFence: true }),
     ...storage,
     streams: streamer.streams,
     ...queue,

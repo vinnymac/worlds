@@ -2,6 +2,7 @@ import { projectRun, projectStep } from './projections.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   EntityConflictError,
+  InBandSupersededError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -61,6 +62,7 @@ import {
   slotToEventId,
   mintedSpecVersion,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   StepSchema,
   stripEventDataRefs,
   validateAttributeChanges,
@@ -317,6 +319,8 @@ type Projection =
 export interface StoredEventShape {
   projection?: Projection;
   hookClaim?: string;
+  seqInBand?: number;
+  following?: StoredEventShape;
   eventType: string;
   runId: string;
   eventId: string;
@@ -342,9 +346,11 @@ function eventKey(runId: string, eventId: string): string {
  * Uses a secondary index bucket (`<prefix>runs_by_status`) so that
  * `runs.list({ status })` no longer requires a full bucket scan.
  */
-function parseStoredEvent(event: Event): Event {
+function parseStoredEvent(event: Event & { payloadsPurged?: boolean }): Event {
   if ('payloadsPurged' in event) {
     const { payloadsPurged: _, ...header } = event;
+    for (const key of ['seqInBand', 'following', 'hookClaim', 'projection'])
+      Reflect.deleteProperty(header, key);
     return header;
   }
   return EventSchema.parse(compact(event));
@@ -429,7 +435,15 @@ async function purgeData(config: NatsStorageConfig, runId: string): Promise<Dele
           if (hook && hook.operation !== 'PUT')
             await hooks.purge(row.correlationId, { previousSeq: hook.revision });
         }
-        for (const field of ['input', 'output', 'error', 'eventData', 'projection', 'hookClaim'])
+        for (const field of [
+          'input',
+          'output',
+          'error',
+          'eventData',
+          'projection',
+          'hookClaim',
+          'following',
+        ])
           delete row[field];
         try {
           await replace(entry, { ...row, payloadsPurged: true });
@@ -523,8 +537,11 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
     const result = await casMutate<WorkflowRun>(runsBucket, runId, (existing) => {
       // Same newer-spec refusal as the event path: this world must not
       // mutate a run it cannot fully read.
-      if (existing.specVersion !== undefined && existing.specVersion > SPEC_VERSION_CURRENT) {
-        throw new RunNotSupportedError(existing.specVersion, SPEC_VERSION_CURRENT);
+      if (
+        existing.specVersion !== undefined &&
+        existing.specVersion > SPEC_VERSION_SINGLE_ORCHESTRATOR
+      ) {
+        throw new RunNotSupportedError(existing.specVersion, SPEC_VERSION_SINGLE_ORCHESTRATOR);
       }
       const currentAttributes = existing.attributes ?? {};
       validateAttributeChanges(changes, {
@@ -1166,11 +1183,6 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
   const logBuckets = (): EventLogBuckets => ({ events: eventsBucket, counts: eventCountsBucket });
 
-  /** Append a non-creation event at the next free slot of this run's log. */
-  function appendEvent(event: Omit<StoredEventShape, 'eventId'>): Promise<StoredEventShape> {
-    return appendEventAtNextSlot(logBuckets(), event);
-  }
-
   /** Arbitrate one creation event through the claims bucket. */
   function ensureCreation(
     runId: string,
@@ -1441,15 +1453,19 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         if (current) await indexRunStatus(runId, parse<WorkflowRun>(current.string()).status);
         break;
       }
+      case 'step_started':
       case 'step_created': {
+        if (!event.eventData?.stepName) throw new Error('Missing step name');
         const { stepName, input } = event.eventData;
+        const started = event.eventType === 'step_started';
         await insert(stepsBucket, runId + '.' + event.correlationId, {
           ...common,
           stepName,
           input,
           stepId: event.correlationId,
-          attempt: 0,
-          status: 'pending',
+          startedAt: started ? createdAt : undefined,
+          attempt: started ? 1 : 0,
+          status: started ? 'running' : 'pending',
         });
         await indexStep(runId, event.correlationId);
         break;
@@ -1510,7 +1526,11 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     const suffix = event.eventType === 'run_created' ? '__run__' : event.correlationId;
     await tryCreate(
       creationClaimsBucket,
-      runId + '.' + suffix + '.' + event.eventType,
+      runId +
+        '.' +
+        suffix +
+        '.' +
+        (event.eventType === 'step_started' ? 'step_created' : event.eventType),
       event.eventId,
     );
   }
@@ -1611,6 +1631,21 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       const entry = await getLiveEntry(eventsBucket, eventKey(runId, slotToEventId(next)));
       if (!entry) return next;
       const stored = parse<StoredEventShape & { payloadsPurged?: boolean }>(entry.string());
+      if (stored.following && !stored.payloadsPurged) {
+        const following = stored.following;
+        if (following.runId !== runId || following.eventId !== slotToEventId(next + 1))
+          throw new Error('Invalid continuation slot');
+        const key = eventKey(runId, following.eventId);
+        if (!(await tryCreate(eventsBucket, key, stringify(following)))) {
+          const existing = await getLiveEntry(eventsBucket, key);
+          if (
+            !existing ||
+            parse<StoredEventShape>(existing.string()).eventType !== following.eventType
+          )
+            throw new Error('A different event occupies the continuation slot');
+        }
+        await advanceEventCount(logBuckets(), runId, next + 1);
+      }
       if (!stored.payloadsPurged) await applyProjection(stored, next);
       try {
         if (checkpoint) await projectionsBucket.update(runId, String(next), checkpoint.revision);
@@ -1621,6 +1656,13 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     }
   }
 
+  async function inBandCount(runId: string, seq: number) {
+    if (!seq) return 0;
+    const last = await getLiveEntry(eventsBucket, eventKey(runId, slotToEventId(seq)));
+    if (!last) throw new WorkflowWorldError('Run log changed during snapshot', { status: 503 });
+    return parse<StoredEventShape>(last.string()).seqInBand ?? 1;
+  }
+
   async function createCreation(body: Omit<StoredEventShape, 'eventId'>, slot: number) {
     const claim =
       (body.eventType === 'run_created' ? '__run__' : body.correlationId) + '.' + body.eventType;
@@ -1628,6 +1670,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     if (recorded) {
       if (recorded.string() !== CLAIM_PENDING && recorded.string() !== CLAIM_HEALING)
         throw new EntityConflictError('Entity already created');
+      if (body.specVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR)
+        throw new EntityConflictError('Legacy creation claim on a fenced run');
       // Complete claims retained from versions that wrote the entity first.
       const outcome = await ensureCreation(body.runId, claim, {
         ...body,
@@ -1691,12 +1735,11 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     runId: string | null,
     data: CreateEventRequest | RunCreatedEventRequest,
     params?: CreateEventParams & { cancelIfActive?: boolean },
-    ownedLazyStep = false,
   ): Promise<EventResult> {
     if (isRateEventType(data.eventType))
       throw new WorkflowWorldError('This world does not reserve rate limit slots', { status: 400 });
     await initBuckets();
-    const now = new Date();
+    const now = params?.inBand && params.occurredAt ? params.occurredAt : new Date();
     const resolveData = params?.resolveData ?? 'all';
 
     // For run_created events, generate runId server-side if null or empty
@@ -1709,7 +1752,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       effectiveRunId = runId;
     }
 
-    let nextSlot = await recover(effectiveRunId);
+    const nextSlot = await recover(effectiveRunId);
     let projection: Projection | undefined;
 
     if (
@@ -1720,15 +1763,12 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         status: 422,
       });
     }
-    const effectiveSpecVersion = data.specVersion ?? mintedSpecVersion();
+    let effectiveSpecVersion =
+      data.specVersion ?? mintedSpecVersion(process.env, { inBandFence: true });
 
     let run: WorkflowRun | undefined;
     let step: Step | undefined;
     let wait: Wait | undefined;
-    // Set when a lazy step_started atomically created its step: the runtime's
-    // exactly-once inline-execution ownership signal.
-    let stepCreatedLazily = ownedLazyStep;
-
     // Validation
     let currentRun: {
       status: string;
@@ -1760,6 +1800,30 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     // ============================================================
     if (params?.cancelIfActive && !currentRun) throw new WorkflowRunNotFoundError(effectiveRunId);
 
+    effectiveSpecVersion = currentRun?.specVersion ?? effectiveSpecVersion;
+    const priorCount = await inBandCount(effectiveRunId, nextSlot - 1);
+    const bootstrap =
+      nextSlot === 1 && data.eventType === 'run_started' && data.eventData?.input !== undefined;
+    if (params?.inBand && data.eventType !== 'run_created') {
+      if (!Number.isSafeInteger(params.expectedSeqInBand) || (params.expectedSeqInBand ?? -1) < 0)
+        throw new WorkflowWorldError('Missing or invalid expectedSeqInBand', { status: 400 });
+      if (params.expectedSeqInBand !== (bootstrap ? 1 : priorCount))
+        throw new InBandSupersededError('Another orchestrator has written to this run', {
+          seq: nextSlot - 1,
+          seqInBand: priorCount,
+        });
+    }
+    const seqInBand = priorCount + (params?.inBand || data.eventType === 'run_created' ? 1 : 0);
+    if (
+      currentRun?.specVersion === SPEC_VERSION_SINGLE_ORCHESTRATOR &&
+      data.eventType === 'wait_completed' &&
+      !params?.inBand
+    )
+      throw new WorkflowWorldError('Only the orchestrator can complete a wait', {
+        status: 409,
+        code: 'wait-completion-in-band-only',
+      });
+
     // RESILIENT START: Bootstrap run from run_started eventData
     // ============================================================
     if (data.eventType === 'run_started' && !currentRun && 'eventData' in data && data.eventData) {
@@ -1790,12 +1854,26 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           createdAt: now,
           specVersion: effectiveSpecVersion,
         };
-        await createCreation(runCreatedBody, nextSlot);
-        nextSlot = await recover(effectiveRunId);
+        const following: StoredEventShape = {
+          eventType: 'run_started',
+          runId: effectiveRunId,
+          createdAt: now,
+          specVersion: effectiveSpecVersion,
+          eventId: slotToEventId(nextSlot + 1),
+          seqInBand: 1 + (params?.inBand ? 1 : 0),
+          projection: { target: 'run', previousStatus: 'pending' },
+        };
+        await createCreation({ ...runCreatedBody, seqInBand: 1, following }, nextSlot);
         const existing = await getLiveEntry(runsBucket, effectiveRunId);
         if (!existing) throw new WorkflowRunNotFoundError(effectiveRunId);
-        const parsed = parse<WorkflowRun>(existing.string());
-        currentRun = { status: parsed.status, specVersion: parsed.specVersion };
+        const page = params?.skipPreload ? {} : await preloadAllEvents(effectiveRunId, resolveData);
+        return {
+          ...page,
+          event: resolveEvent(EventSchema.parse(following), resolveData),
+          run: WorkflowRunSchema.parse(compact(parse<object>(existing.string()))),
+          maxEvents: maxEventsPerRun,
+          allocated: 1,
+        };
       }
     }
 
@@ -1812,8 +1890,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
     // Version compatibility
     if (currentRun) {
-      if ((currentRun.specVersion ?? 0) > SPEC_VERSION_CURRENT) {
-        throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_CURRENT);
+      if ((currentRun.specVersion ?? 0) > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+        throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_SINGLE_ORCHESTRATOR);
       }
 
       if (isLegacySpecVersion(currentRun.specVersion)) {
@@ -1851,12 +1929,23 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       // Idempotent operation
       if (data.eventType === 'run_cancelled' && currentRun.status === 'cancelled') {
         const fullRunEntry = await getLiveEntry(runsBucket, effectiveRunId);
-        const stored = await appendEvent({
+        const stored = {
           ...data,
           runId: effectiveRunId,
-          createdAt: new Date(),
+          createdAt: now,
           specVersion: effectiveSpecVersion,
-        });
+          seqInBand,
+          eventId: slotToEventId(nextSlot),
+        };
+        if (
+          !(await tryCreate(
+            eventsBucket,
+            eventKey(effectiveRunId, stored.eventId),
+            stringify(stored),
+          ))
+        )
+          throw new LostProjectionSlot();
+        await advanceEventCount(logBuckets(), effectiveRunId, nextSlot);
 
         const parsed = EventSchema.parse(stored);
         return {
@@ -1941,7 +2030,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       // Lazy start exactly-once gate: a lazy step_started always CREATES the
       // step. An existing step means a concurrent handler won the create;
       // EntityConflictError maps to `skipped` in the runtime's executeStep.
-      if (lazyStepStart && validatedStep && !ownedLazyStep) {
+      if (lazyStepStart && validatedStep) {
         throw new EntityConflictError(`Step "${data.correlationId}" already created`);
       }
 
@@ -1990,7 +2079,13 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           throw new EntityConflictError('Workflow run already exists');
       }
       const event = await createCreation(
-        { ...data, runId: effectiveRunId, specVersion: effectiveSpecVersion, createdAt: now },
+        {
+          ...data,
+          runId: effectiveRunId,
+          specVersion: effectiveSpecVersion,
+          createdAt: now,
+          seqInBand,
+        },
         nextSlot,
       );
       const result = { event: resolveEvent(event, resolveData) };
@@ -2028,6 +2123,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         throw new LostProjectionSlot();
       }
       const body = {
+        seqInBand,
         ...data,
         runId: effectiveRunId,
         specVersion: effectiveSpecVersion,
@@ -2038,6 +2134,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         if (holder) {
           const existing = HookSchema.parse(compact(parse<object>(holder.string())));
           if (existing.runId === effectiveRunId && existing.hookId === hookId) {
+            if (effectiveSpecVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR)
+              throw new EntityConflictError('Hook already created');
             // Adopt an incomplete creation claim from an older writer.
             const prior = await ensureCreation(effectiveRunId, hookId + '.hook_created', body);
             if (prior.type === 'exists') throw new EntityConflictError('Hook already created');
@@ -2177,26 +2275,38 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           throw new WorkflowWorldError('Lazy step start requires stepName and input', {
             status: 400,
           });
-        const created = await createCreation(
-          {
-            eventType: 'step_created',
-            runId: effectiveRunId,
-            createdAt: now,
-            specVersion: effectiveSpecVersion,
-            correlationId: stepId,
-            eventData: {
-              stepName: lazyData.stepName,
-              input: lazyData.input,
-              workflowName: lazyData.workflowName,
-              inline: lazyData.inline,
-            },
-          },
-          nextSlot,
-        );
-        stepCreatedLazily = true;
-        const slot = eventIdToSlot(created.eventId);
-        if (slot === null) throw new Error('Invalid lazy step creation slot');
-        nextSlot = slot + 1;
+        const inline = effectiveSpecVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR && lazyData.inline;
+        const started: StoredEventShape = {
+          ...data,
+          runId: effectiveRunId,
+          specVersion: effectiveSpecVersion,
+          createdAt: now,
+          eventData: inline ? lazyData : { ...lazyData, input: undefined },
+          seqInBand: seqInBand + (!inline && params?.inBand ? 1 : 0),
+          eventId: slotToEventId(inline ? nextSlot : nextSlot + 1),
+          projection: { target: inline ? 'creation' : 'step' },
+        };
+        const body = inline
+          ? started
+          : {
+              eventType: 'step_created',
+              runId: effectiveRunId,
+              specVersion: effectiveSpecVersion,
+              createdAt: now,
+              eventData: lazyData,
+              correlationId: stepId,
+              seqInBand,
+              following: started,
+            };
+        await createCreation(body, nextSlot);
+        const entry = await getLiveEntry(stepsBucket, effectiveRunId + '.' + stepId);
+        if (!entry) throw new Error('Missing lazily created step');
+        return {
+          event: resolveEvent(EventSchema.parse(started), resolveData),
+          step: StepSchema.parse(compact(parse<object>(entry.string()))),
+          stepCreated: true,
+          allocated: inline ? 1 : 2,
+        };
       }
       if (validatedStep?.retryAfter && validatedStep.retryAfter.getTime() > Date.now())
         throw new TooEarlyError('Step retry delay has not elapsed', {
@@ -2239,6 +2349,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     // event appended here dominates everything already in the log.
     const eventBody: Omit<StoredEventShape, 'eventId'> = {
       ...data,
+      seqInBand,
       runId: effectiveRunId,
       createdAt: now,
       specVersion: effectiveSpecVersion,
@@ -2273,13 +2384,23 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           stringify(storedEvent),
         ))
       ) {
-        if (stepCreatedLazily) return createImpl(effectiveRunId, data, params, true);
         throw new LostProjectionSlot();
       }
       await advanceEventCount(logBuckets(), effectiveRunId, nextSlot);
       await recover(effectiveRunId);
     } else {
-      storedEvent = await appendEvent(eventBody);
+      storedEvent = { ...eventBody, eventId: slotToEventId(nextSlot) };
+      EventSchema.parse(storedEvent);
+      await readEventCount(logBuckets(), effectiveRunId);
+      if (
+        !(await tryCreate(
+          eventsBucket,
+          eventKey(effectiveRunId, storedEvent.eventId),
+          stringify(storedEvent),
+        ))
+      )
+        throw new LostProjectionSlot();
+      await advanceEventCount(logBuckets(), effectiveRunId, nextSlot);
     }
     const parsed = EventSchema.parse(storedEvent);
 
@@ -2301,7 +2422,6 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       run,
       step,
       wait,
-      ...(stepCreatedLazily ? { stepCreated: true as const } : {}),
       // Server-owned per-run event ceiling; the runtime enforces it. Only
       // meaningful when a run entity is attached (run-lifecycle responses).
       ...(run ? { maxEvents: maxEventsPerRun } : {}),
@@ -2324,7 +2444,11 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     const sortOrder = params.pagination?.sortOrder || 'asc';
     const resolveData = params?.resolveData ?? 'all';
 
-    const events = await loadEventsForRun(params.runId);
+    const seq = (await recover(params.runId)) - 1;
+    const snapshot = { seq, seqInBand: await inBandCount(params.runId, seq) };
+    const events = (await loadEventsForRun(params.runId)).filter(
+      (e) => (eventIdToSlot(e.eventId) ?? 0) <= seq,
+    );
 
     // Sort by eventId (fixed-width slot ids, so string order is log order)
     if (sortOrder === 'asc') {
@@ -2346,6 +2470,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     const hasMore = startIdx + limit < events.length;
 
     return {
+      snapshot: events.some((e) => eventIdToSlot(e.eventId) === null) ? undefined : snapshot,
       data: values.map((v) => {
         const parsed = parseStoredEvent(v);
         return resolveEvent(parsed, resolveData);
@@ -2362,7 +2487,9 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     params?: CreateEventParams,
   ): Promise<EventResult> => {
     let result: EventResult;
-    for (;;) {
+    for (let attempt = 0; ; attempt++) {
+      if (attempt >= MAX_SLOT_PROBES)
+        throw new WorkflowWorldError('Event slot contention', { status: 503 });
       try {
         result = await createImpl(runId, data, params);
         break;
@@ -2430,8 +2557,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     const owner = await getLiveEntry(runsBucket, runId);
     if (owner && shouldPurge(await readRetainedRun(config, runsBucket, owner))) {
       Reflect.deleteProperty(event, 'eventData');
-      Reflect.deleteProperty(event, 'payloadsPurged');
-      return event;
+      return parseStoredEvent({ ...event, payloadsPurged: true });
     }
     const parsed = parseStoredEvent(event);
     return resolveEvent(parsed, params?.resolveData ?? 'all');
