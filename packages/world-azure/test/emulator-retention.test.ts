@@ -102,7 +102,7 @@ describe.skipIf(IS_WINDOWS)('Retention and resume dedup (real Cosmos DB emulator
       .query<number>(
         {
           query:
-            'SELECT VALUE COUNT(1) FROM c WHERE c.runId = @runId AND c.type != "run" AND ' +
+            'SELECT VALUE COUNT(1) FROM c WHERE c.runId = @runId AND c.type != "run" AND c.type != "fence" AND ' +
             (purged ? 'IS_DEFINED(c.purged)' : 'NOT IS_DEFINED(c.purged)'),
           parameters: [{ name: '@runId', value: runId }],
         },

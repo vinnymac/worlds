@@ -7,8 +7,9 @@
 import { CosmosClient } from '@azure/cosmos';
 import type { Container } from '@azure/cosmos';
 import { EntityConflictError, HookForceClaimedError } from '@workflow/errors';
-import { START_HOOK_CANDIDATE_MAX_AGE_MS } from '@workflow/world';
+import { IN_BAND_SEQ_AT_RUN_CREATION, START_HOOK_CANDIDATE_MAX_AGE_MS } from '@workflow/world';
 import type { Event, WorldCapabilities } from '@workflow/world';
+import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
 import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
 import { ulid } from 'ulid';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -391,7 +392,16 @@ describe.skipIf(IS_WINDOWS)('hookForceClaim (real Cosmos DB emulator)', () => {
     hookForceClaim: true,
     hookRetention: { active: true },
     atomicStartHook: { active: true },
+    inBandFence: true,
   };
+  inBandFenceConformance({
+    name: 'azure',
+    events: () => storage().events,
+    capabilities: () => declared,
+    newRunId: () => `wrun_${ulid(Date.now())}`,
+    atRunCreation: IN_BAND_SEQ_AT_RUN_CREATION,
+    secondEvents: () => newStorage().events,
+  });
   const actualNow = Date.now;
   atomicStartHookConformance({
     name: 'azure',

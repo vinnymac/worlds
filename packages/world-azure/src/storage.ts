@@ -5,6 +5,7 @@ import {
   HookConflictError,
   HookForceClaimedError,
   HookNotFoundError,
+  InBandSupersededError,
   RunExpiredError,
   RunNotSupportedError,
   TooEarlyError,
@@ -50,6 +51,7 @@ import {
   FIRST_EVENT_SLOT,
   getEventDataRefFields,
   HookSchema,
+  IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
   isHookEventRequiringExistence,
   isStartHookId,
@@ -65,6 +67,7 @@ import {
   StartHookSchema,
   startHookId,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   slotToEventId,
   stripEventDataRefs,
@@ -73,6 +76,7 @@ import {
   validateAttributeEventDataSize,
   WaitSchema,
 } from '@workflow/world';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { monotonicFactory } from 'ulid';
 import { encodeCbor, decodeCbor } from './cbor.js';
 import {
@@ -99,7 +103,8 @@ type DocType =
   | 'wait'
   | 'attrclaim'
   | 'resume'
-  | 'startdecision';
+  | 'startdecision'
+  | 'fence';
 
 type CosmosDoc = Record<string, unknown>;
 
@@ -113,6 +118,9 @@ const MAX_TRANSITION_ATTEMPTS = 5;
  * bound covers a fan-out of that size and only trips under sustained same-run
  * write pressure. */
 const MAX_SLOT_ATTEMPTS = 64;
+
+/** The in-band write in flight: its run and the count its writer expects. */
+const inBandWrite = new AsyncLocalStorage<{ runId: string; expected: number }>();
 
 /** Jitter ceiling in ms per lost slot attempt, so a large fan-out spreads out. */
 const SLOT_RETRY_JITTER_MS = 4;
@@ -526,6 +534,42 @@ export function createStorage(
   }
 
   /**
+   * The run's in-band count when the current write is fenced: refuses a stale
+   * writer, and returns undefined for out-of-band writes and runs without a
+   * count.
+   */
+  async function readFenceForWrite(
+    runId: string,
+  ): Promise<{ doc: CosmosDoc; etag: string; seqInBand: number } | undefined> {
+    const write = inBandWrite.getStore();
+    if (write?.runId !== runId) return undefined;
+    const doc = await readRunPartitionDoc(runId, `fence:${runId}`);
+    if (!doc) return undefined;
+    const seqInBand = doc.seqInBand;
+    if (typeof seqInBand !== 'number' || typeof doc._etag !== 'string') {
+      throw new WorkflowWorldError(`Run "${runId}" holds a malformed in-band count`, {
+        status: 500,
+      });
+    }
+    if (seqInBand !== write.expected) {
+      throw new InBandSupersededError(
+        `In-band write on run ${runId} expected seqInBand ${write.expected}, but the run is at ${seqInBand}. Another orchestrator wrote in-band events this one has not seen; stop writing and redeliver.`,
+        { seqInBand },
+      );
+    }
+    return { doc, etag: doc._etag, seqInBand };
+  }
+
+  /** The fence snapshot of a run with a count, or undefined for any other. */
+  async function readFenceSnapshot(
+    runId: string,
+  ): Promise<{ seq: number; seqInBand: number } | undefined> {
+    const doc = await readRunPartitionDoc(runId, `fence:${runId}`);
+    if (typeof doc?.seqInBand !== 'number') return undefined;
+    return { seq: (await nextEventSlot(runId)) - 1, seqInBand: doc.seqInBand };
+  }
+
+  /**
    * Commit an event (plus same-partition entity operations) at the next free
    * slot. The slot is proposed from the store's current maximum and taken by
    * the batch Create of the slot-keyed document: Cosmos rejects a duplicate id
@@ -548,19 +592,33 @@ export function createStorage(
       }
       const first = await nextEventSlot(runId);
       const eventDocs = bodies.map((body, i) => eventDocAt(body, slotToEventId(first + i)));
+      // The count is read per attempt and advanced by the batch itself, so
+      // of writers holding one count only the first to commit moves it.
+      const fence = await readFenceForWrite(runId);
+      const operations: OperationInput[] = [
+        ...eventDocs.map((eventDoc) => ({
+          operationType: BulkOperationType.Create,
+          resourceBody: toResourceBody(eventDoc),
+        })),
+        ...extraOps(eventDocs),
+      ];
+      const fenceIndex = fence ? operations.length : -1;
+      if (fence) {
+        operations.push({
+          operationType: BulkOperationType.Replace,
+          id: fence.doc.id as string,
+          ifMatch: fence.etag,
+          resourceBody: toResourceBody({ ...fence.doc, seqInBand: fence.seqInBand + 1 }),
+        });
+      }
       try {
-        await commitBatch(
-          [
-            ...eventDocs.map((eventDoc) => ({
-              operationType: BulkOperationType.Create,
-              resourceBody: toResourceBody(eventDoc),
-            })),
-            ...extraOps(eventDocs),
-          ],
-          runId,
-        );
+        await commitBatch(operations, runId);
         return eventDocs;
       } catch (error: unknown) {
+        // A lost count race re-reads next attempt and is refused there.
+        if (error instanceof BatchOperationError && error.index === fenceIndex) {
+          continue;
+        }
         if (
           error instanceof BatchOperationError &&
           error.index < eventDocs.length &&
@@ -973,6 +1031,15 @@ export function createStorage(
           operationType: BulkOperationType.Create,
           resourceBody: toResourceBody(doc),
         })),
+        {
+          operationType: BulkOperationType.Create,
+          resourceBody: toResourceBody({
+            id: `fence:${runId}`,
+            type: 'fence' as DocType,
+            runId,
+            seqInBand: IN_BAND_SEQ_AT_RUN_CREATION,
+          }),
+        },
       ]);
     } catch (error: unknown) {
       // Classify by re-reading the entity: if the run exists, this was a
@@ -1203,11 +1270,18 @@ export function createStorage(
   ): Promise<{ step: Step; eventDoc: CosmosDoc }> {
     const { input, ...startedData } = eventData;
     const stepName = eventData.stepName as string;
+    // A single-orchestrator run records an inline step's creation on its
+    // step_started alone, which keeps the input.
+    const creationOnStart =
+      Number(initialRunDoc?.specVersion ?? specVersion) >= SPEC_VERSION_SINGLE_ORCHESTRATOR;
     const createdBody: EventBody = {
       ...startedBody,
       eventType: 'step_created',
       eventData: encodeCbor({ stepName, input }),
     };
+    const bodies = creationOnStart
+      ? [startedBody]
+      : [createdBody, { ...startedBody, eventData: encodeCbor(startedData) }];
     const startedAt = new Date(startedBody.createdAt).toISOString();
     const step: CosmosDoc = {
       id: `step:${runId}:${stepId}`,
@@ -1231,21 +1305,22 @@ export function createStorage(
         throw new RunExpiredError(`Cannot start step on run in terminal state "${runDoc.status}"`);
       }
       try {
-        const [, eventDoc] = await commitEventsAtNextSlots(
-          [createdBody, { ...startedBody, eventData: encodeCbor(startedData) }],
-          () => [
-            { operationType: BulkOperationType.Create, resourceBody: toResourceBody(step) },
-            {
-              operationType: BulkOperationType.Replace,
-              id: runDoc.id as string,
-              ...(typeof runDoc._etag === 'string' && { ifMatch: runDoc._etag }),
-              resourceBody: toResourceBody(runDoc),
-            },
-          ],
-        );
-        return { step: deserializeStep(step), eventDoc };
+        const eventDocs = await commitEventsAtNextSlots(bodies, () => [
+          { operationType: BulkOperationType.Create, resourceBody: toResourceBody(step) },
+          {
+            operationType: BulkOperationType.Replace,
+            id: runDoc.id as string,
+            ...(typeof runDoc._etag === 'string' && { ifMatch: runDoc._etag }),
+            resourceBody: toResourceBody(runDoc),
+          },
+        ]);
+        return { step: deserializeStep(step), eventDoc: eventDocs[eventDocs.length - 1] };
       } catch (error: unknown) {
-        if (error instanceof BatchOperationError && error.index === 2 && error.code === 409) {
+        if (
+          error instanceof BatchOperationError &&
+          error.index === bodies.length &&
+          error.code === 409
+        ) {
           throw new EntityConflictError(`Step "${stepId}" already created`);
         }
         if (isWrappedBatchError(error) || isPreconditionFailedError(error)) {
@@ -2298,6 +2373,9 @@ export function createStorage(
       parameters: [...parameters, { name: '@limit', value: limit + 1 }],
     };
 
+    // Count first, then the page: every in-band write the count includes
+    // committed with it, so the page that follows holds it.
+    const fenceSnapshot = await readFenceSnapshot(runId);
     const { resources } = await withCosmosRetry(() =>
       container.items
         .query(querySpec, {
@@ -2311,6 +2389,7 @@ export function createStorage(
     const hasMore = resources.length > limit;
 
     return {
+      ...(fenceSnapshot && { snapshot: fenceSnapshot }),
       data: values.map((doc: Record<string, unknown>) =>
         resolvePageEvent(deserializeEvent(doc), resolveData),
       ),
@@ -2450,6 +2529,24 @@ export function createStorage(
     }
   }
 
+  /** The in-band fence a create carries, or undefined for an out-of-band write. */
+  function parseFence(
+    runId: string | null,
+    eventType: string,
+    params: CreateEventParams | undefined,
+  ): { runId: string; expected: number } | undefined {
+    // run_created opens the count and is never fenced itself.
+    if (params?.inBand !== true || eventType === 'run_created' || !runId) return undefined;
+    const expected = params.expectedSeqInBand;
+    if (expected === undefined || !Number.isSafeInteger(expected) || expected < 0) {
+      throw new WorkflowWorldError(
+        `An in-band write to run ${runId} must carry a nonnegative integer expectedSeqInBand`,
+        { status: 400 },
+      );
+    }
+    return { runId, expected };
+  }
+
   async function createImpl(
     runId: string | null,
     data: RunCreatedEventRequest | CreateEventRequest,
@@ -2477,7 +2574,11 @@ export function createStorage(
       runId: effectiveRunId,
       eventType: data.eventType,
       specVersion: effectiveSpecVersion,
-      createdAt: now.toISOString(),
+      // An in-band write is stored with the time its orchestrator saw.
+      createdAt: (params?.inBand === true && params.occurredAt
+        ? params.occurredAt
+        : now
+      ).toISOString(),
       ...(correlationId !== undefined && { correlationId }),
       ...(data.eventType === 'hook_received' &&
         params?.resumeId !== undefined && { resumeId: params.resumeId }),
@@ -2790,6 +2891,16 @@ export function createStorage(
         return { event: toEvent(eventDoc, resolveData), wait };
       }
       case 'wait_completed': {
+        // A single-orchestrator run's waits are completed only in-band.
+        if (
+          params?.inBand !== true &&
+          Number(runDoc?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR
+        ) {
+          throw new WorkflowWorldError(
+            "On a single-orchestrator run, wait_completed is written only by the run's orchestrator. Wake the run instead; its orchestrator completes the wait.",
+            { status: 409, code: 'wait-completion-in-band-only' },
+          );
+        }
         const { wait, eventDoc } = await completeWaitFromEvent(
           effectiveRunId,
           correlationId as string,
@@ -3054,7 +3165,10 @@ export function createStorage(
     data: RunCreatedEventRequest | CreateEventRequest,
     params?: CreateEventParams,
   ): Promise<EventResult> => {
-    const result = await createImpl(runId, data, params);
+    const fence = parseFence(runId, data.eventType, params);
+    const result = fence
+      ? await inBandWrite.run(fence, () => createImpl(runId, data, params))
+      : await createImpl(runId, data, params);
     const resolveData = params?.resolveData ?? 'all';
 
     // Inline-delta optimization: the delta of events strictly after
