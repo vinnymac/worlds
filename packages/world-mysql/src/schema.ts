@@ -65,7 +65,7 @@ export const runs = schema.table(
     executionContext: Cbor<Record<string, any>>()('execution_context_cbor'),
     /** @deprecated */
     inputJson: json('input').$type<SerializedContent>(),
-    input: Cbor<SerializedContent>()('input_cbor'),
+    input: Cbor<unknown>()('input_cbor'),
     /** @deprecated legacy JSON-stringified StructuredError */
     errorJson: text('error'),
     /** run_failed thrown value, serialized (dehydrateRunError), CBOR-wrapped. */
@@ -184,6 +184,20 @@ export const hookTokenLocks = schema.table('workflow_hook_token_locks', {
   token: varchar('token', { length: 255 }).primaryKey(),
 });
 
+export const startHookAdmissions = schema.table(
+  'workflow_start_hook_admissions',
+  {
+    runId: varchar('run_id', { length: 255 }).primaryKey(),
+    token: varchar('token', { length: 255 }).notNull(),
+    decision: varchar('decision', { length: 255 })
+      .$type<'pending' | 'accepted' | 'rejected'>()
+      .notNull(),
+    conflictingRunId: varchar('conflicting_run_id', { length: 255 }),
+    createdAt: timestamp('created_at', { fsp: 3 }).defaultNow().notNull(),
+  },
+  (table) => [index('idx_workflow_start_hook_admissions_created_at').on(table.createdAt)],
+);
+
 export const hooks = schema.table(
   'workflow_hooks',
   {
@@ -197,7 +211,7 @@ export const hooks = schema.table(
     tokenRetentionUntil: timestamp('token_retention_until', { fsp: 3 }),
     /** @deprecated */
     metadataJson: json('metadata').$type<SerializedContent>(),
-    metadata: Cbor<SerializedContent>()('metadata_cbor'),
+    metadata: Cbor<unknown>()('metadata_cbor'),
     specVersion: int('spec_version'),
     isWebhook: boolean('is_webhook'),
     isSystem: boolean('is_system').default(false),

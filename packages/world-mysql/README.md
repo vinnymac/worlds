@@ -197,7 +197,7 @@ Apache-2.0
 
 ### Workflow SDK v5 stable
 
-Run `world-mysql-setup` to apply the stable schema migration before upgrading
+Run `world-mysql-setup` to apply the stable schema migrations before upgrading
 the workers. Runs already using slot-numbered events can continue on the shared
 queue. Drain active runs with legacy ULID event IDs on their previous release
 before switching shared workers to v5.
@@ -208,3 +208,7 @@ Run history retains its IDs, statuses, timestamps and attributes. Dynamic
 workflow code is stored inline. Cross-process queue deliveries require the
 same `WORKFLOW_QUEUE_AUTH_KEY` (a base64url-encoded 32-byte key) on the sender
 and application. In a single process, the world generates that key in memory.
+
+Atomic start Hooks are admitted in the same transaction as the run. Both
+the direct start and the queue delivery reuse the same decision for a
+candidate. Deploy the schema migrations before enabling the new workers.
