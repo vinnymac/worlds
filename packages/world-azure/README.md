@@ -181,6 +181,13 @@ Declared capabilities:
   `runs.cancelMany`: the runtime's fast path skips the orchestrator wake that
   its per-run cancel sends, and a loop of single cancels has the same store cost.
 
+- Bulk and read APIs: `runs.getMany` (input order, `null` for a missing id),
+  `runs.waitForTerminalStatus` (re-reads every 250 ms, returns the latest
+  snapshot at the deadline) and `queue.queueBatch` (bounded fan-out of single
+  sends, one result per message). `runs.cancelMany` is deliberately absent: the
+  runtime's bulk path skips the wake-up that a single cancel sends to a spec 9
+  run, so the per-run loop is the correct one here.
+
 Not declared:
 
 | Capability   | Why                         |
