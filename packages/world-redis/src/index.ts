@@ -50,7 +50,10 @@ function specVersionFor(env: Record<string, string | undefined>) {
 }
 
 /** Only what this World enforces; every absent capability fails closed. */
-const capabilities: WorldCapabilities = {};
+const capabilities: WorldCapabilities = {
+  // run_created and the resilient run_started store the code on the run.
+  dynamicWorkflowCode: true,
+};
 
 export interface RedisWorld extends World {
   /** Start background queue workers */
