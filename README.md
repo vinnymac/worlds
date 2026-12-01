@@ -6,7 +6,8 @@ Various implementations of [Vercel workflow](https://useworkflow.dev/) [Worlds](
 
 This monorepo contains various World implementations published under the `@fantasticfour` organization.
 
-These worlds target **Workflow 5** (spec version 7). Event ids are dense,
+These worlds target the stable **Workflow 5** line and stamp new runs at
+spec 10 (set `WORKFLOW_SPEC_VERSION=8` during a rolling upgrade). Event ids are dense,
 1-based slot positions rather than ULIDs, so runs created by a 4.x world
 cannot be replayed by these: drain in-flight runs before upgrading. Exact
 dependency pins live in the `catalog` block of `pnpm-workspace.yaml`.
