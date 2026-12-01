@@ -3,9 +3,12 @@ import { describeStorageContract } from '@fantasticfour/testing';
 import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
 import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
 import {
+  EntityConflictError,
   InBandSupersededError,
   RunNotSupportedError,
+  TooEarlyError,
   WorkflowRunNotFoundError,
+  WorkflowWorldError,
 } from '@workflow/errors';
 import { slotToEventId, type Event, type WorkflowRun } from '@workflow/world';
 import { Redis } from 'ioredis';
@@ -202,14 +205,128 @@ describe('stable v5 contract (Redis integration)', () => {
       expect(stale).toMatchObject({ seq: 3, seqInBand: 3 });
     });
 
-    it('refuses runs stamped beyond spec 9', async () => {
+    it('refuses runs stamped beyond spec 10', async () => {
       await expect(
         events.create(null, {
           eventType: 'run_created',
-          specVersion: 10,
+          specVersion: 11,
           eventData: { deploymentId: 'd', workflowName: 'wf', input: bytes(1) },
         }),
       ).rejects.toBeInstanceOf(RunNotSupportedError);
+    });
+  });
+
+  describe('rate limits (spec 10)', () => {
+    async function rateRun(specVersion = 10): Promise<string> {
+      const created = await events.create(null, {
+        eventType: 'run_created',
+        specVersion,
+        eventData: { deploymentId: 'd', workflowName: 'wf', input: bytes(1) },
+      });
+      const runId = created.run?.runId;
+      if (!runId) throw new Error('run_created returned no run');
+      await events.create(
+        runId,
+        { eventType: 'run_started' },
+        { inBand: true, expectedSeqInBand: 1 },
+      );
+      return runId;
+    }
+
+    const reserve = (key: string, expiresAt = new Date(Date.now() + 60_000)) =>
+      ({
+        eventType: 'rate_created',
+        correlationId: 'rl_1',
+        eventData: { key, limit: 1, periodMs: 20_000, expiresAt },
+      }) as const;
+    const inBand = (expectedSeqInBand: number) => ({ inBand: true, expectedSeqInBand });
+
+    it('reserves a shared key once, refuses stale and early writes, and wakes on time', async () => {
+      const [a, b] = await Promise.all([rateRun(), rateRun()]);
+      const key = `shared-${ulid()}`;
+      const stale = await events.create(a, reserve(key), inBand(1)).catch((err: unknown) => err);
+      expect(stale).toBeInstanceOf(InBandSupersededError);
+
+      const decided = await Promise.all(
+        [a, b].map((runId) => events.create(runId, reserve(key), inBand(2))),
+      );
+      expect(decided.map((r) => r.event?.eventType).sort()).toEqual([
+        'rate_acquired',
+        'rate_created',
+      ]);
+      const waiting = decided.find((r) => r.event?.eventType === 'rate_created')?.event;
+      const acquireAt = waiting?.eventType === 'rate_created' && waiting.eventData.acquireAt;
+      if (!waiting || !acquireAt) throw new Error('expected one reservation to wait');
+      const { runId } = waiting;
+      expect(acquireAt.getTime()).toBeGreaterThan(Date.now() + 15_000);
+
+      const wake = {
+        eventType: 'rate_acquired',
+        correlationId: 'rl_1',
+        eventData: { createdSlot: 3, acquireAt: new Date(0) },
+      } as const;
+      const early = await events.create(runId, wake, inBand(3)).catch((err: unknown) => err);
+      expect(early).toBeInstanceOf(TooEarlyError);
+      expect((early as TooEarlyError).retryAfter).toBeGreaterThan(0);
+      expect((await events.list({ runId })).snapshot).toEqual({ seq: 3, seqInBand: 3 });
+
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(acquireAt);
+        const acquired = await events.create(runId, wake, inBand(3));
+        expect(acquired.event).toMatchObject({
+          eventType: 'rate_acquired',
+          eventData: { acquireAt, createdSlot: 3 },
+        });
+        await expect(events.create(runId, wake, inBand(4))).rejects.toBeInstanceOf(
+          EntityConflictError,
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('fails a call whose deadline comes before its slot', async () => {
+      const [a, b] = await Promise.all([rateRun(), rateRun()]);
+      const key = `deadline-${ulid()}`;
+      await events.create(a, reserve(key), inBand(2));
+      const failed = await events.create(b, reserve(key, new Date(Date.now() + 1_000)), inBand(2));
+      expect(failed.event).toMatchObject({
+        eventType: 'rate_failed',
+        eventData: { reason: 'max_wait' },
+      });
+      // The failure reserved nothing, so a third caller waits one period.
+      const next = await events.create(await rateRun(), reserve(key), inBand(2));
+      const nextAt = next.event?.eventType === 'rate_created' && next.event.eventData.acquireAt;
+      expect(nextAt && nextAt.getTime()).toBeLessThan(Date.now() + 21_000);
+    });
+
+    it('refuses rate writes the World does not own or cannot honour', async () => {
+      const runId = await rateRun();
+      const key = `refused-${ulid()}`;
+      const status = (err: unknown) => (err instanceof WorkflowWorldError ? err.status : err);
+      expect(await events.create(runId, reserve(key)).catch(status)).toBe(400);
+      expect(await events.create(await rateRun(9), reserve(key), inBand(2)).catch(status)).toBe(
+        400,
+      );
+      expect(await events.create(runId, reserve('$reserved'), inBand(2)).catch(status)).toBe(400);
+      // A wire request the types forbid: only the World decides a failure.
+      const forged = {
+        eventType: 'rate_failed',
+        correlationId: 'rl_1',
+        eventData: { key, limit: 1, periodMs: 1, expiresAt: new Date(), reason: 'max_wait' },
+      } as unknown as Parameters<typeof events.create>[1];
+      expect(await events.create(runId, forged, inBand(2)).catch(status)).toBe(400);
+
+      await events.create(runId, reserve(key), inBand(2));
+      await expect(events.create(runId, reserve(key), inBand(3))).rejects.toBeInstanceOf(
+        EntityConflictError,
+      );
+      expect((await allEvents(runId)).map((e) => e.eventType)).toEqual([
+        'run_created',
+        'run_started',
+        'rate_acquired',
+      ]);
     });
   });
 
