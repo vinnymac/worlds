@@ -250,6 +250,7 @@ function throwOutcomeError(
     case 'VICTIM_GONE':
     case 'HOOK_REDIRECT':
       throw new WorkflowWorldError(outcome.message, { status: 409 });
+    case 'RATE_UNSUPPORTED':
     case 'FENCE_INVALID':
       throw new WorkflowWorldError(outcome.message, { status: 400 });
     case 'SUPERSEDED':

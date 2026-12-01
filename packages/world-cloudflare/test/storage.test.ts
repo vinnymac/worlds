@@ -25,6 +25,22 @@ describe('Storage (Cloudflare Durable Objects integration)', () => {
 
   describeStorageContract(() => storage);
 
+  it('refuses rate events without consuming a slot', async () => {
+    const created = await storage.events.create(null, {
+      eventType: 'run_created',
+      eventData: { deploymentId: 'deployment', workflowName: 'rate', input: [] },
+    });
+    const runId = created.run!.runId;
+    await expect(
+      storage.events.create(runId, {
+        eventType: 'rate_acquired',
+        correlationId: 'call',
+        eventData: { createdSlot: 1 },
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect((await storage.events.list({ runId })).data).toHaveLength(1);
+  });
+
   beforeAll(() => {
     mockEnv = createMockEnv();
 
