@@ -90,6 +90,7 @@ export function createWorld(
       await queue.start();
     },
     async close() {
+      queue.close();
       if (nc) {
         await nc.drain();
         await nc.close();
