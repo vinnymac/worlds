@@ -39,6 +39,22 @@ describe('Storage (NATS JetStream integration)', () => {
 
   describeStorageContract(() => world);
 
+  it('refuses rate events without consuming a slot', async () => {
+    const created = await world.events.create(null, {
+      eventType: 'run_created',
+      eventData: { deploymentId: 'deployment', workflowName: 'rate', input: [] },
+    });
+    const runId = created.run!.runId;
+    await expect(
+      world.events.create(runId, {
+        eventType: 'rate_acquired',
+        correlationId: 'call',
+        eventData: { createdSlot: 1 },
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect((await world.events.list({ runId })).data).toHaveLength(1);
+  });
+
   async function createRun(workflowName = 'test-workflow'): Promise<WorkflowRun> {
     const result = await world.events.create(null, {
       eventType: 'run_created',
