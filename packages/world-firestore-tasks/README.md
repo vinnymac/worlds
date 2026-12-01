@@ -118,7 +118,11 @@ Declared capabilities:
   then the top slot) before the page. An in-band write without
   `expectedSeqInBand` is a 400, `occurredAt` becomes `createdAt`, an
   out-of-band `wait_completed` on a spec 9 run is a 409, and a lazy
-  `step_started` on one records creation on itself.
+  `step_started` on one records creation on itself. A valid in-band
+  `wait_completed` stays accepted after the run ended: it appends at the next
+  slot, and a `wait_done` marker written with every completion decides
+  duplicates because terminal cleanup deletes the wait. A stale fence is still a
+  412.
 
 - `rateLimits` (spec 10): a `rate_created` or `rate_acquired` is decided inside
   the run's event transaction, so the key's next free time, the call's record
@@ -158,6 +162,11 @@ Declared capabilities:
   type here is its own read-then-commit handler (a Firestore transaction cannot read after its first write), so a batch would need
   every handler rewritten as a pure planner. The runtime writes the events one
   by one instead, and `rateEventsInBatch` needs `createBatch`.
+
+- Also not declared: `maxConcurrency` (Cloud Tasks limits dispatches per queue,
+  never per run, so the in-band fence alone keeps overlap safe), `invoke`,
+  `experimental_queueHold`, `resolvedHookResume` and `deploymentAffinity` (the
+  queue is asynchronous only and routes by neither deployment nor sender claim).
 
 - `experimental_snapshots`: a VM snapshot is stored as chunk documents of up to
   900 KB under the run, written first, then published by one transaction that

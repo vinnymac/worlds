@@ -2527,8 +2527,11 @@ export function createStorage(
       // ============================================================
       // wait_completed: transition wait to 'completed'; duplicate
       // completions (wakeUpRun racing natural wake) are rejected with
-      // EntityConflictError, which core swallows. Arrivals after the
-      // run's terminal event are refused the same way.
+      // EntityConflictError, which core swallows. A `wait_done` marker
+      // written with every completion decides duplicates, because terminal
+      // cleanup deletes the wait. Arrivals after the run's terminal event are
+      // refused the same way, except a valid in-band completion on a spec 9+
+      // run, which the contract keeps accepted after the run ended.
       // ============================================================
       case 'wait_completed': {
         if (!correlationId) {
@@ -2537,17 +2540,17 @@ export function createStorage(
           });
         }
         const waitRef = runRef.collection('waits').doc(correlationId);
+        const doneRef = runRef.collection('wait_done').doc(correlationId);
 
         result = await runEventTransaction(async (tx, allocator) => {
-          const [runSnap, waitSnap] = await tx.getAll(runRef, waitRef);
+          const [runSnap, waitSnap, doneSnap] = await tx.getAll(runRef, waitRef, doneRef);
           const runStatus = runSnap.exists
             ? String((runSnap.data() as FirebaseFirestore.DocumentData).status)
             : undefined;
+          const singleOrchestrator =
+            Number(runSnap.data()?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR;
           // A single-orchestrator run's waits are completed only in-band.
-          if (
-            params?.inBand !== true &&
-            Number(runSnap.data()?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR
-          ) {
+          if (params?.inBand !== true && singleOrchestrator) {
             throw new WorkflowWorldError(
               "On a single-orchestrator run, wait_completed is written only by the run's orchestrator. Wake the run instead; its orchestrator completes the wait.",
               { status: 409, code: 'wait-completion-in-band-only' },
@@ -2556,11 +2559,9 @@ export function createStorage(
           const waitDoc = waitSnap.exists
             ? (waitSnap.data() as FirebaseFirestore.DocumentData)
             : undefined;
-          if (waitDoc) {
-            assertSpecSupported(waitDoc.specVersion);
-            if (waitDoc.status === 'completed') {
-              throw new EntityConflictError(`Wait "${correlationId}" already completed`);
-            }
+          if (waitDoc) assertSpecSupported(waitDoc.specVersion);
+          if (doneSnap.exists || waitDoc?.status === 'completed') {
+            throw new EntityConflictError(`Wait "${correlationId}" already completed`);
           }
           // Terminal fence: the run doc is read in the same transaction, so
           // a completion racing the terminal transition either commits ahead
@@ -2569,9 +2570,18 @@ export function createStorage(
           // EntityConflictError as a benign refusal and turns anything else
           // into an AggregateError for the caller.
           if (runStatus && isTerminalWorkflowRunStatus(runStatus)) {
-            throw new EntityConflictError(
-              `Cannot complete wait on run in terminal state "${runStatus}"`,
+            if (params?.inBand !== true || !singleOrchestrator) {
+              throw new EntityConflictError(
+                `Cannot complete wait on run in terminal state "${runStatus}"`,
+              );
+            }
+            const purged = runDataPurged(
+              runFromDoc(runSnap.data() as FirebaseFirestore.DocumentData),
             );
+            const { eventRef, record } = allocator.allocate(purged ? { purged: true } : {});
+            tx.create(eventRef, record);
+            tx.create(doneRef, { completedAt: new Date() });
+            return { event: stripEventDataRefs(parseEventRecord(record), resolveData) };
           }
           if (!waitDoc) {
             throw new WorkflowWorldError(`Wait "${correlationId}" not found`, {
@@ -2583,6 +2593,7 @@ export function createStorage(
           const { eventRef, record } = allocator.allocate();
           tx.create(eventRef, record);
           tx.update(waitRef, { status: 'completed', completedAt: now, updatedAt: now });
+          tx.create(doneRef, { completedAt: now });
 
           return {
             event: stripEventDataRefs(parseEventRecord(record), resolveData),
