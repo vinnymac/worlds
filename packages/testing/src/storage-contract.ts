@@ -139,7 +139,8 @@ export function describeStorageContract(getStorage: StorageUnderTest): void {
 
       expect(slotOf(committed(bumped))).toBe(staleCount + 3);
       expect(bumped.events?.map((e) => e.eventId)).toEqual([first.eventId, second.eventId]);
-      expect(bumped.cursor).toBe(second.eventId);
+      // A lower bound on what was skipped, not a page read to the end: no cursor.
+      expect(bumped.cursor ?? null).toBeNull();
       expect(bumped.hasMore).toBe(false);
     });
 
