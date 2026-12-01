@@ -2,6 +2,7 @@ import type { Firestore, Query, Transaction } from '@google-cloud/firestore';
 import { FieldPath, FieldValue } from '@google-cloud/firestore';
 import {
   EntityConflictError,
+  HookConflictError,
   HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
@@ -48,6 +49,7 @@ import {
   getEventDataRefFields,
   HookSchema,
   isChildEntityCreationEvent,
+  isStartHookId,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
   purgesUserDataOnFinish,
@@ -55,6 +57,11 @@ import {
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   slotToEventId,
+  START_HOOK_ADMISSION_REJECTED_CODE,
+  START_HOOK_CANDIDATE_MAX_AGE_MS,
+  StartHookSchema,
+  startHookId,
+  ulidToDate,
   entityResolveData,
   stripEventDataRefs,
   validateAttributeChanges,
@@ -396,6 +403,7 @@ function hookFromDoc(data: FirebaseFirestore.DocumentData): Hook {
       createdAt: fromFirestoreTimestamp(data.createdAt) || new Date(),
       metadata: deserializeNestedArrays(data.metadata),
       isSystem: data.isSystem,
+      isWebhook: data.isWebhook,
       tokenRetentionUntil: fromFirestoreTimestamp(data.tokenRetentionUntil),
       claimedFrom: data.claimedFrom,
     }),
@@ -551,6 +559,134 @@ export function createStorage(
     return !isTerminalWorkflowRunStatus(String((owner.data() as { status: unknown }).status));
   }
 
+  /** A start Hook request this world will never admit, the same for every copy. */
+  function rejectStartHook(
+    message: string,
+    reason: 'invalid' | 'expired' | 'token_mismatch' | 'ordinary_run',
+  ): WorkflowWorldError {
+    return new WorkflowWorldError(message, {
+      status: 400,
+      code: START_HOOK_ADMISSION_REJECTED_CODE,
+      reason,
+    });
+  }
+
+  /** A candidate older than the bound can never be created, so it is never admitted. */
+  function assertCandidateFresh(runId: string): void {
+    const minted = ulidToDate(runId.replace(/^wrun_/, ''));
+    if (!minted || Date.now() - minted.getTime() > START_HOOK_CANDIDATE_MAX_AGE_MS) {
+      throw rejectStartHook(`Start hook candidate "${runId}" is too old to be admitted`, 'expired');
+    }
+  }
+
+  interface StartHookRequest {
+    token: string;
+    tokenRetentionUntil?: Date;
+    metadata?: unknown;
+  }
+
+  function parseStartHook(raw: unknown): StartHookRequest {
+    const parsed = StartHookSchema.safeParse(raw);
+    if (!parsed.success || parsed.data.token.length === 0) {
+      throw rejectStartHook('startHook needs a non-empty token', 'invalid');
+    }
+    let tokenRetentionUntil: Date | undefined;
+    try {
+      tokenRetentionUntil = parseTokenRetention(parsed.data.tokenRetentionUntil);
+    } catch (err) {
+      throw rejectStartHook(err instanceof Error ? err.message : String(err), 'invalid');
+    }
+    return {
+      token: parsed.data.token,
+      ...(tokenRetentionUntil !== undefined && { tokenRetentionUntil }),
+      ...(parsed.data.metadata !== undefined && { metadata: parsed.data.metadata }),
+    };
+  }
+
+  type StartHookAdmission =
+    | { kind: 'accepted' }
+    | { kind: 'replay' }
+    | { kind: 'refused'; conflictingRunId: string };
+
+  /**
+   * One immutable decision per candidate run, taken in the transaction that
+   * also claims the token and writes the start hook, so a crash leaves
+   * nothing to repair. All reads happen before the first write.
+   */
+  async function admitStartHook(
+    tx: Transaction,
+    runId: string,
+    request: StartHookRequest,
+    runExists: boolean,
+    specVersion: number,
+  ): Promise<StartHookAdmission> {
+    const decisionRef = firestore.collection('start_hook_decisions').doc(runId);
+    const tokenRef = firestore.collection('hooks_by_token').doc(request.token);
+    const [decisionSnap, tokenSnap] = await tx.getAll(decisionRef, tokenRef);
+    if (decisionSnap.exists) {
+      const decided = decisionSnap.data() as FirebaseFirestore.DocumentData;
+      if (decided.token !== request.token) {
+        throw rejectStartHook(
+          `Start hook candidate "${runId}" was already decided under another token`,
+          'token_mismatch',
+        );
+      }
+      return decided.accepted === true
+        ? { kind: 'replay' }
+        : { kind: 'refused', conflictingRunId: String(decided.conflictingRunId) };
+    }
+    if (runExists) {
+      throw rejectStartHook(`Run "${runId}" was created without a start hook`, 'ordinary_run');
+    }
+
+    let staleOwnerHook: FirebaseFirestore.DocumentReference | undefined;
+    if (tokenSnap.exists) {
+      const held = tokenSnap.data() as FirebaseFirestore.DocumentData;
+      const ownerRef = firestore.collection('workflow_runs').doc(String(held.runId));
+      const ownerSnap = await tx.get(ownerRef);
+      const ownerStatus = ownerSnap.exists
+        ? String((ownerSnap.data() as FirebaseFirestore.DocumentData).status)
+        : undefined;
+      const ownerEnded = ownerStatus === undefined || isTerminalWorkflowRunStatus(ownerStatus);
+      if (!ownerEnded || retentionActive(held.tokenRetentionUntil, Date.now())) {
+        tx.create(decisionRef, {
+          token: request.token,
+          accepted: false,
+          conflictingRunId: String(held.runId),
+          createdAt: new Date(),
+        });
+        return { kind: 'refused', conflictingRunId: String(held.runId) };
+      }
+      staleOwnerHook = ownerRef.collection('hooks').doc(String(held.hookId));
+    }
+
+    const now = new Date();
+    const hookId = startHookId(runId);
+    const hookDoc = {
+      runId,
+      hookId,
+      token: request.token,
+      ownerId: '',
+      projectId: '',
+      environment: '',
+      specVersion,
+      createdAt: now,
+      isWebhook: false,
+      metadata: serializeNestedArrays(request.metadata),
+      ...(request.tokenRetentionUntil !== undefined && {
+        tokenRetentionUntil: request.tokenRetentionUntil,
+      }),
+    };
+    if (staleOwnerHook) tx.delete(staleOwnerHook);
+    tx.set(
+      firestore.collection('workflow_runs').doc(runId).collection('hooks').doc(hookId),
+      hookDoc,
+    );
+    tx.set(tokenRef, hookDoc);
+    tx.create(decisionRef, { token: request.token, accepted: true, createdAt: now });
+    return { kind: 'accepted' };
+  }
+
   /**
    * Internal helper to get a run from Firestore.
    */
@@ -601,13 +737,14 @@ export function createStorage(
     ]);
 
     const refs: FirebaseFirestore.DocumentReference[] = [];
+    const tokenClaims: { token: string; hookId: string }[] = [];
     const now = Date.now();
     for (const doc of hooksSnapshot.docs) {
       if (keepRetained && retentionActive(doc.data().tokenRetentionUntil, now)) continue;
       refs.push(doc.ref);
       const token = doc.data().token;
       if (typeof token === 'string' && token.length > 0) {
-        refs.push(firestore.collection('hooks_by_token').doc(token));
+        tokenClaims.push({ token, hookId: String(doc.data().hookId) });
       }
     }
     for (const doc of waitsSnapshot.docs) {
@@ -621,6 +758,20 @@ export function createStorage(
         batch.delete(ref);
       }
       await batch.commit();
+    }
+
+    // A token another run already reclaimed must survive this cleanup, so
+    // each index entry goes only if it still names this run's hook.
+    for (let i = 0; i < tokenClaims.length; i += MAX_BATCH_OPS) {
+      const chunk = tokenClaims.slice(i, i + MAX_BATCH_OPS);
+      await firestore.runTransaction(async (tx) => {
+        const refs = chunk.map(({ token }) => firestore.collection('hooks_by_token').doc(token));
+        const snaps = await tx.getAll(...refs);
+        snaps.forEach((snap, index) => {
+          const held = snap.data();
+          if (held?.runId === runId && held.hookId === chunk[index].hookId) tx.delete(snap.ref);
+        });
+      });
     }
   }
 
@@ -816,6 +967,15 @@ export function createStorage(
       });
     }
 
+    // A start hook candidate past the orphan bound gets the coded refusal.
+    if (
+      data.eventType === 'run_created' &&
+      runId &&
+      (data.eventData as { startHook?: unknown } | undefined)?.startHook !== undefined
+    ) {
+      assertCandidateFresh(effectiveRunId);
+    }
+
     // Validate client-provided runId timestamp is within acceptable threshold
     if (data.eventType === 'run_created' && runId) {
       const validationError = validateUlidTimestamp(effectiveRunId, 'wrun_');
@@ -985,14 +1145,43 @@ export function createStorage(
         // same doc. The transaction holds no reads at all; `tx.create` on
         // both docs arbitrates at the commit, ALREADY_EXISTS re-enters here,
         // and this check turns a lost run race into EntityConflictError.
-        result = await runEventTransaction(async (tx, allocator) => {
+        const startRequest =
+          runData.startHook !== undefined ? parseStartHook(runData.startHook) : undefined;
+        const startHookEcho =
+          runData.startHook !== undefined
+            ? { ...runData.startHook, hookId: startHookId(effectiveRunId) }
+            : undefined;
+        const created = await runEventTransaction(async (tx, allocator) => {
           const preExisting = await runRef.get();
-          if (preExisting.exists) {
+          if (startRequest) {
+            const admission = await admitStartHook(
+              tx,
+              effectiveRunId,
+              startRequest,
+              preExisting.exists,
+              effectiveSpecVersion,
+            );
+            if (admission.kind === 'refused') return { refusedBy: admission.conflictingRunId };
+            if (admission.kind === 'replay') {
+              const first = await eventsCol.where('eventType', '==', 'run_created').limit(1).get();
+              if (!preExisting.exists || first.empty) {
+                throw new WorkflowRunNotFoundError(effectiveRunId);
+              }
+              return {
+                event: stripEventDataRefs(eventFromDoc(first.docs[0].data()), resolveData),
+                run: runFromDoc(preExisting.data() as FirebaseFirestore.DocumentData),
+                maxEvents: maxEventsPerRun,
+              };
+            }
+          } else if (preExisting.exists) {
             throw new EntityConflictError(`Workflow run "${effectiveRunId}" already exists`);
           }
           const now = new Date();
           const { eventRef, record } = allocator.allocate({
-            eventData: withoutDynamicCode(eventData ?? {}),
+            eventData: withoutDynamicCode({
+              ...eventData,
+              ...(startHookEcho !== undefined && { startHook: startHookEcho }),
+            }),
           });
           const runDoc: Record<string, unknown> = {
             runId: effectiveRunId,
@@ -1009,8 +1198,8 @@ export function createStorage(
             ...(runData.dynamicWorkflowCode !== undefined
               ? { dynamicWorkflowCode: serializeNestedArrays(runData.dynamicWorkflowCode) }
               : {}),
-            ...(runData.startHook !== undefined
-              ? { startHook: serializeNestedArrays(runData.startHook) }
+            ...(startHookEcho !== undefined
+              ? { startHook: serializeNestedArrays(startHookEcho) }
               : {}),
             createdAt: now,
             updatedAt: now,
@@ -1029,7 +1218,7 @@ export function createStorage(
             attributes,
             encryptionPublicKey: runData.encryptionPublicKey,
             dynamicWorkflowCode: runData.dynamicWorkflowCode,
-            startHook: runData.startHook,
+            startHook: startHookEcho,
             createdAt: now,
             updatedAt: now,
           };
@@ -1039,6 +1228,12 @@ export function createStorage(
             maxEvents: maxEventsPerRun,
           };
         });
+        if ('refusedBy' in created) {
+          throw new HookConflictError(startRequest?.token ?? '', created.refusedBy, {
+            kind: 'start',
+          });
+        }
+        result = created;
         break;
       }
 
@@ -1052,6 +1247,7 @@ export function createStorage(
       case 'run_failed':
       case 'run_cancelled': {
         const eventType = data.eventType;
+        let startRefusedBy: { token: string; conflictingRunId: string } | undefined;
         const txResult = await runEventTransaction(
           async (
             tx,
@@ -1095,6 +1291,31 @@ export function createStorage(
                     { status: 400 },
                   );
                 }
+                startRefusedBy = undefined;
+                let startEcho: Record<string, unknown> | undefined;
+                if (runInput.startHook !== undefined) {
+                  assertCandidateFresh(effectiveRunId);
+                  const request = parseStartHook(runInput.startHook);
+                  const admission = await admitStartHook(
+                    tx,
+                    effectiveRunId,
+                    request,
+                    false,
+                    effectiveSpecVersion,
+                  );
+                  if (admission.kind === 'refused') {
+                    startRefusedBy = {
+                      token: request.token,
+                      conflictingRunId: admission.conflictingRunId,
+                    };
+                    return { record: null };
+                  }
+                  // An accepted decision without its run is a creation the
+                  // other copy has yet to commit; retry until it appears.
+                  if (admission.kind === 'replay')
+                    throw new WorkflowRunNotFoundError(effectiveRunId);
+                  startEcho = { ...runInput.startHook, hookId: startHookId(effectiveRunId) };
+                }
                 const now = new Date();
                 // Synthetic run_created is allocated BEFORE run_started so
                 // the journal replays in causal order.
@@ -1105,7 +1326,7 @@ export function createStorage(
                     workflowName: runInput.workflowName,
                     input: runInput.input,
                     executionContext: runInput.executionContext,
-                    ...(runInput.startHook !== undefined && { startHook: runInput.startHook }),
+                    ...(startEcho !== undefined && { startHook: startEcho }),
                   },
                 });
                 const started = allocator.allocate();
@@ -1125,8 +1346,8 @@ export function createStorage(
                   ...(runInput.dynamicWorkflowCode !== undefined
                     ? { dynamicWorkflowCode: serializeNestedArrays(runInput.dynamicWorkflowCode) }
                     : {}),
-                  ...(runInput.startHook !== undefined
-                    ? { startHook: serializeNestedArrays(runInput.startHook) }
+                  ...(startEcho !== undefined
+                    ? { startHook: serializeNestedArrays(startEcho) }
                     : {}),
                   startedAt: now,
                   createdAt: now,
@@ -1146,7 +1367,7 @@ export function createStorage(
                   attributes,
                   encryptionPublicKey: runInput.encryptionPublicKey,
                   dynamicWorkflowCode: runInput.dynamicWorkflowCode,
-                  startHook: runInput.startHook,
+                  startHook: startEcho as WorkflowRun['startHook'],
                   startedAt: now,
                   createdAt: now,
                   updatedAt: now,
@@ -1261,6 +1482,12 @@ export function createStorage(
             return { record, purged: purge };
           },
         );
+
+        if (startRefusedBy) {
+          throw new HookConflictError(startRefusedBy.token, startRefusedBy.conflictingRunId, {
+            kind: 'start',
+          });
+        }
 
         // Cleanup hooks and waits when run reaches terminal state
         if (isRunTerminalEvent && !txResult.unchangedRun) {
@@ -1623,6 +1850,12 @@ export function createStorage(
           throw new WorkflowWorldError('correlationId is required for hook_created', {
             status: 400,
           });
+        }
+        if (isStartHookId(effectiveRunId, correlationId)) {
+          throw new WorkflowWorldError(
+            `Hook id "${correlationId}" belongs to the start hook of run "${effectiveRunId}"`,
+            { status: 400 },
+          );
         }
         const hookData = eventData as {
           token: string;

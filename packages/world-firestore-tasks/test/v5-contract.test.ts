@@ -7,7 +7,9 @@ import { Firestore } from '@google-cloud/firestore';
 import type { StartedFirestoreEmulatorContainer } from '@testcontainers/gcloud';
 import { FirestoreEmulatorContainer } from '@testcontainers/gcloud';
 import { EntityConflictError, HookForceClaimedError, RunExpiredError } from '@workflow/errors';
-import type { Event, WorkflowRun } from '@workflow/world';
+import type { Event, WorldCapabilities, WorkflowRun } from '@workflow/world';
+import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
+import { ulid } from 'ulid';
 import {
   ATTRIBUTE_EVENT_DATA_MAX_BYTES,
   RETENTION_ATTRIBUTE,
@@ -79,6 +81,28 @@ describe('stable v5 contract (Firestore integration)', () => {
   });
 
   describeStorageContract(() => storage);
+
+  const declared: WorldCapabilities = {
+    hookForceClaim: true,
+    hookRetention: { active: true },
+    atomicStartHook: { active: true },
+  };
+  const actualNow = Date.now;
+  atomicStartHookConformance({
+    name: 'firestore',
+    storage: () => storage,
+    capabilities: () => declared,
+    newRunId: () => `wrun_${ulid(Date.now())}`,
+    secondEvents: () => createStorage({ firestore, deploymentId: 'v5-deployment' }).events,
+    retentionReadsAdvanceClock: true,
+    advanceClock(ms) {
+      if (ms === 0) vi.useRealTimers();
+      else {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(actualNow() + ms);
+      }
+    },
+  });
 
   async function createRun(retention?: string, workflowName = `wf-${seq}`): Promise<WorkflowRun> {
     const result = await storage.events.create(null, {
