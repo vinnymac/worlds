@@ -43,6 +43,7 @@ import type {
 } from '@workflow/world';
 import {
   applyAttributeChanges,
+  validateAttributeEventDataSize,
   EventSchema,
   eventIdToSlot,
   FIRST_EVENT_SLOT,
@@ -420,6 +421,8 @@ async function applyEventCore(
           output: undefined,
           error: undefined,
           attributes: attributes ?? {},
+          dynamicWorkflowCode: data.eventData.dynamicWorkflowCode,
+          startHook: data.eventData.startHook,
           encryptionPublicKey,
           startedAt: undefined,
           completedAt: undefined,
@@ -438,6 +441,8 @@ async function applyEventCore(
           executionContext,
           attributes,
           allowReservedAttributes,
+          dynamicWorkflowCode: data.eventData.dynamicWorkflowCode,
+          startHook: data.eventData.startHook,
           encryptionPublicKey,
         },
       });
@@ -604,6 +609,8 @@ async function applyEventCore(
           output: undefined,
           error: undefined,
           attributes: data.eventData.attributes ?? {},
+          dynamicWorkflowCode: data.eventData.dynamicWorkflowCode,
+          startHook: data.eventData.startHook,
           encryptionPublicKey: data.eventData.encryptionPublicKey,
           startedAt: undefined,
           completedAt: undefined,
@@ -731,6 +738,7 @@ async function applyEventCore(
     }
 
     case 'attr_set': {
+      validateAttributeEventDataSize(data.eventData);
       if (!currentRun) {
         return failure('RUN_NOT_FOUND', `Workflow run "${runId}" not found`);
       }

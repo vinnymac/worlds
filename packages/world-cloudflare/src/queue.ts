@@ -358,7 +358,12 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
               queueName: reqQueueName,
               messageId: reqMessageId,
             });
-            if (result && typeof result.timeoutSeconds === 'number') {
+            if (
+              typeof result === 'object' &&
+              result !== null &&
+              'timeoutSeconds' in result &&
+              typeof result.timeoutSeconds === 'number'
+            ) {
               return Response.json({ timeoutSeconds: result.timeoutSeconds }, { status: 503 });
             }
             return Response.json({ ok: true });
@@ -444,6 +449,9 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
 
           const result = await handler(message, {
             attempt,
+            deliveryCount: attempt + (envelope.suspensionCount ?? 0),
+            createdAt: envelope.timestamp === undefined ? undefined : new Date(envelope.timestamp),
+            invocationStartedAt: Date.now(),
             queueName: queueName as ValidQueueName,
             messageId: MessageId.parse(messageIdStr),
           });
@@ -454,7 +462,12 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
           // failure total, then ack. The claim stays held (the copy re-enters
           // it via claimIdentity) so duplicates are still fenced during the
           // wait, and Cloudflare's retry budget is left untouched.
-          if (result && typeof result.timeoutSeconds === 'number') {
+          if (
+            typeof result === 'object' &&
+            result !== null &&
+            'timeoutSeconds' in result &&
+            typeof result.timeoutSeconds === 'number'
+          ) {
             const suspensions = (envelope.suspensionCount ?? 0) + 1;
             if (suspensions > MAX_SOFT_RESENDS) {
               // Refuse to keep the soft loop going. Returning 500 makes the
