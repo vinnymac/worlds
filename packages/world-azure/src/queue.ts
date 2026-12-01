@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ServiceBusClient, ServiceBusSender } from '@azure/service-bus';
 import { ServiceBusAdministrationClient } from '@azure/service-bus';
-import { createWorkflowUrl } from '@workflow/utils';
+import { createWorkflowUrl, getQueueAuthKey, QUEUE_AUTH_HEADER } from '@workflow/utils';
 import type { Queue, QueueOptions } from '@workflow/world';
 import { MessageId, type QueuePayload, type ValidQueueName } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
@@ -38,6 +38,8 @@ interface PumpEnvelope {
   queueName: ValidQueueName;
   attempt: number;
   message: QueuePayload;
+  /** First enqueue time, preserved across redeliveries. */
+  createdAt: Date;
 }
 
 /** Dedup window for Service Bus duplicate detection (ISO 8601 duration). */
@@ -48,6 +50,13 @@ function resolveBaseUrl(config: ServiceBusConfig): string {
   if (process.env.WORKFLOW_BASE_URL) return process.env.WORKFLOW_BASE_URL;
   const port = process.env.PORT ?? '3000';
   return `http://localhost:${port}`;
+}
+
+/** `{ timeoutSeconds }` from a handler result, or undefined for any other result. */
+function timeoutSecondsOf(result: unknown): number | undefined {
+  if (typeof result !== 'object' || result === null) return undefined;
+  const { timeoutSeconds } = result as { timeoutSeconds?: unknown };
+  return typeof timeoutSeconds === 'number' ? timeoutSeconds : undefined;
 }
 
 /**
@@ -116,6 +125,8 @@ function createTestPump(config: ServiceBusConfig) {
         'x-vqs-queue-name': envelope.queueName,
         'x-vqs-message-id': envelope.messageId,
         'x-vqs-message-attempt': String(envelope.attempt),
+        'x-vqs-message-created-at': envelope.createdAt.toISOString(),
+        [QUEUE_AUTH_HEADER]: getQueueAuthKey(),
       },
       body: stringify(envelope.message),
       signal: AbortSignal.timeout(httpTimeoutMs),
@@ -261,6 +272,7 @@ export function createQueue(config: ServiceBusConfig): Queue & {
         const reqQueueName = req.headers.get('x-vqs-queue-name') as ValidQueueName | null;
         const reqMessageId = req.headers.get('x-vqs-message-id') as MessageId | null;
         const attemptStr = req.headers.get('x-vqs-message-attempt');
+        const createdAtStr = req.headers.get('x-vqs-message-created-at');
 
         if (!reqQueueName || !reqMessageId || !attemptStr || !req.body) {
           return Response.json({ error: 'Missing required headers or body' }, { status: 400 });
@@ -269,15 +281,21 @@ export function createQueue(config: ServiceBusConfig): Queue & {
           return Response.json({ error: 'Unhandled queue' }, { status: 400 });
         }
         const attempt = Number.parseInt(attemptStr, 10);
+        const createdAt = createdAtStr ? new Date(createdAtStr) : undefined;
         try {
+          const invocationStartedAt = Date.now();
           const body = parse<unknown>(await req.text());
           const result = await handler(body, {
             attempt,
+            deliveryCount: attempt,
+            ...(createdAt && !Number.isNaN(createdAt.getTime()) ? { createdAt } : {}),
             queueName: reqQueueName,
             messageId: reqMessageId,
+            invocationStartedAt,
           });
-          if (result && typeof result.timeoutSeconds === 'number') {
-            return Response.json({ timeoutSeconds: result.timeoutSeconds }, { status: 503 });
+          const timeoutSeconds = timeoutSecondsOf(result);
+          if (timeoutSeconds !== undefined) {
+            return Response.json({ timeoutSeconds }, { status: 503 });
           }
           return Response.json({ ok: true });
         } catch (error) {
@@ -296,16 +314,22 @@ export function createQueue(config: ServiceBusConfig): Queue & {
           return new Response('Invalid queue', { status: 400 });
         }
 
+        const invocationStartedAt = Date.now();
         const message = parse<QueuePayload>(await req.text());
 
         const deliveryCount = req.headers.get('X-ServiceBus-DeliveryCount') || '0';
         const attempt = Number.parseInt(deliveryCount, 10) + 1;
         const messageId = req.headers.get('X-ServiceBus-MessageId') || generateMessageId();
 
+        const enqueuedAt = req.headers.get('X-ServiceBus-EnqueuedTimeUtc');
+        const createdAt = enqueuedAt ? new Date(enqueuedAt) : undefined;
         const result = await handler(message, {
           attempt,
+          deliveryCount: attempt,
+          ...(createdAt && !Number.isNaN(createdAt.getTime()) ? { createdAt } : {}),
           queueName: receivedQueueName,
           messageId: MessageId.parse(`msg_${messageId}`),
+          invocationStartedAt,
         });
 
         // { timeoutSeconds } is the runtime's suspension/deferral signal
@@ -313,10 +337,9 @@ export function createQueue(config: ServiceBusConfig): Queue & {
         // delivery time before acking, otherwise the run would never resume.
         // The re-enqueue uses a fresh messageId so duplicate detection does
         // not swallow the deliberate redelivery.
-        if (result && typeof result.timeoutSeconds === 'number') {
-          await sendToServiceBus(receivedQueueName, message, {
-            delaySeconds: result.timeoutSeconds,
-          });
+        const timeoutSeconds = timeoutSecondsOf(result);
+        if (timeoutSeconds !== undefined) {
+          await sendToServiceBus(receivedQueueName, message, { delaySeconds: timeoutSeconds });
         }
 
         return new Response('OK', { status: 200 });
@@ -327,6 +350,11 @@ export function createQueue(config: ServiceBusConfig): Queue & {
   };
 
   return {
+    // The test pump delivers over loopback with the app's queue key. In
+    // production Service Bus pushes through the host's own trigger glue, which
+    // cannot carry the key, so route protection belongs to that platform.
+    queueAuthMode: isTest ? 'loopback' : 'skip',
+
     async queue(name, message, opts) {
       if (isTest) {
         const messageId = MessageId.parse(`msg_${generateMessageId()}`);
@@ -337,6 +365,7 @@ export function createQueue(config: ServiceBusConfig): Queue & {
             queueName: name,
             attempt: 1,
             message,
+            createdAt: new Date(),
           },
           opts?.delaySeconds,
         );
