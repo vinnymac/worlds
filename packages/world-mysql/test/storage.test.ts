@@ -890,7 +890,7 @@ describe('Storage (MySQL integration)', () => {
       expect(eventIdToSlot(bumped.event!.eventId)).toBe(4);
       expect(bumped.events?.map((e) => e.eventId)).toEqual([slotToEventId(3)]);
       expect(bumped.hasMore).toBe(false);
-      expect(bumped.cursor).toBe(slotToEventId(3));
+      expect(bumped.cursor).toBeNull();
 
       // An up-to-date count reports nothing.
       const clean = await events.create(
