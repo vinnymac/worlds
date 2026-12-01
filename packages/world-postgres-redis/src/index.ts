@@ -17,6 +17,7 @@ import {
   createHooksStorage,
   createRunsStorage,
   createStepsStorage,
+  startPurgeBackstop,
 } from './storage.js';
 import { createStreamer } from './streamer.js';
 
@@ -81,6 +82,8 @@ export function createWorld(
   // Health check (Enhancement 3)
   const getHealth = createHealthCheck(drizzle, redis, queue.outboxRelay);
 
+  let stopPurgeBackstop: (() => Promise<void>) | undefined;
+
   return {
     // Event ids are slot-numbered and allocated at the commit inside the
     // INSERT, so this World is current-spec compliant by construction (no
@@ -98,10 +101,13 @@ export function createWorld(
     subscribeToRunUpdates: (listener: RunUpdateListener) => runUpdateSubscriber.subscribe(listener),
     async start() {
       await queue.start();
+      stopPurgeBackstop ??= startPurgeBackstop(drizzle);
       await reenqueueActiveRuns(storage.runs, queue.queue, 'world-postgres-redis');
     },
     async close() {
       await queue.close();
+      await stopPurgeBackstop?.();
+      stopPurgeBackstop = undefined;
       await postgres.end({ timeout: 5 });
       await redis.quit().catch(() => {
         redis.disconnect();

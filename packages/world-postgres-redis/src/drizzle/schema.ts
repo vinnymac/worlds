@@ -103,6 +103,10 @@ export const runs = schema.table(
   (tb) => [index().on(tb.workflowName), index().on(tb.status)],
 );
 
+export const pendingPurges = schema.table('workflow_pending_purges', {
+  runId: varchar('run_id').primaryKey(),
+});
+
 export const events = schema.table(
   'workflow_events',
   {
