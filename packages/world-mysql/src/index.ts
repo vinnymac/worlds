@@ -1,6 +1,6 @@
 import mysql from 'mysql2/promise';
 import type { World } from '@workflow/world';
-import { mintedSpecVersion, reenqueueActiveRuns } from '@workflow/world';
+import { mintedSpecVersion, reenqueueActiveRuns, SPEC_VERSION_CURRENT } from '@workflow/world';
 import { drizzle } from 'drizzle-orm/mysql2';
 import { createQueue, type MysqlQueueConfig } from './queue.js';
 import * as schema from './schema.js';
@@ -44,6 +44,11 @@ export function createMysqlWorld(
 ): World & { start(): Promise<void>; stop(): void; close(): Promise<void> } {
   const { databaseUrl, queue: queueConfig = {}, connectionLimit = 25, maxEventsPerRun } = config;
 
+  const requestedSpec = Number(process.env.WORKFLOW_SPEC_VERSION);
+  if (Number.isInteger(requestedSpec) && requestedSpec > SPEC_VERSION_CURRENT) {
+    throw new Error(`MySQL World cannot mint Workflow spec ${requestedSpec}`);
+  }
+
   // Create MySQL connection pool
   const pool = mysql.createPool({
     uri: databaseUrl,
@@ -63,6 +68,8 @@ export function createMysqlWorld(
       // tokenRetentionUntil is enforced end to end (hook create guard,
       // terminal-run cleanup, read availability), so retained hooks work.
       hookRetention: { active: true },
+      hookForceClaim: true,
+      dynamicWorkflowCode: true,
     },
     ...storage,
     ...queue,
