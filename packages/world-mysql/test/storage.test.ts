@@ -1,3 +1,4 @@
+import { SPEC_VERSION_RATE_LIMITS } from '@workflow/world';
 import type { Event } from '@workflow/world';
 import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
 import { IN_BAND_SEQ_AT_RUN_CREATION } from '@workflow/world';
@@ -60,6 +61,7 @@ describe('Storage (MySQL integration)', () => {
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_in_band_fences`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_stream_write_locks`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_snapshots`');
+    await connection.query('TRUNCATE TABLE `workflow`.`workflow_rate_limits`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_events`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_steps`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_hooks`');
@@ -281,6 +283,134 @@ describe('Storage (MySQL integration)', () => {
     await snapshots.save(run.runId, data, latest);
     expect(await snapshots.load(run.runId)).toBeNull();
     await snapshots.delete(run.runId);
+  });
+
+  async function createRateLimitedRun() {
+    const result = await events.create(null, {
+      eventType: 'run_created',
+      specVersion: SPEC_VERSION_RATE_LIMITS,
+      eventData: { deploymentId: 'rate', workflowName: 'rate', input: new Uint8Array([1]) },
+    });
+    if (!result.run) throw new Error('Expected a spec 10 run');
+    return result.run.runId;
+  }
+
+  function rateRequest(
+    correlationId: string,
+    key: string,
+    expiresAt = new Date(Date.now() + 60_000),
+  ) {
+    return {
+      eventType: 'rate_created' as const,
+      correlationId,
+      eventData: { key, limit: 1, periodMs: 20_000, expiresAt },
+    };
+  }
+
+  it('reserves a shared key once, refuses stale and early writes, and uses its recorded wake time', async () => {
+    const a = await createRateLimitedRun();
+    const b = await createRateLimitedRun();
+    const other = createEventsStorage(db);
+    const fresh = { inBand: true, expectedSeqInBand: 1 };
+    const stale = { ...fresh, expectedSeqInBand: 0 };
+    const key = 'shared-rate-key';
+
+    await expect(events.create(a, rateRequest('first', key), stale)).rejects.toMatchObject({
+      name: 'InBandSupersededError',
+    });
+    const takes = await Promise.all([
+      events.create(a, rateRequest('first', key), fresh),
+      other.create(b, rateRequest('second', key), fresh),
+    ]);
+    const acquired = takes.filter((result) => result.event?.eventType === 'rate_acquired');
+    expect(acquired).toHaveLength(1);
+    const deferred = takes.find((result) => result.event?.eventType === 'rate_created')?.event;
+    if (deferred?.eventType !== 'rate_created' || !deferred.eventData.acquireAt) {
+      throw new Error('Expected one deferred rate reservation');
+    }
+
+    const wake = {
+      eventType: 'rate_acquired' as const,
+      correlationId: deferred.correlationId,
+      eventData: { createdSlot: 2, acquireAt: new Date(0) },
+    };
+    const next = { inBand: true, expectedSeqInBand: 2 };
+    await expect(events.create(deferred.runId, wake, next)).rejects.toMatchObject({
+      name: 'TooEarlyError',
+      retryAfter: expect.any(Number),
+    });
+    if (!events.createBatch) throw new Error('Event batches are unavailable');
+    const early = await events.createBatch(deferred.runId, [{ event: wake }], {
+      ...next,
+      eventCount: 2,
+    });
+    expect(early).toMatchObject({ allocated: 0, results: [{ status: 425 }] });
+    expect((await events.list({ runId: deferred.runId })).snapshot).toEqual({
+      seq: 2,
+      seqInBand: 2,
+    });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(deferred.eventData.acquireAt);
+      const settled = await events.create(deferred.runId, wake, next);
+      expect(settled.event).toMatchObject({
+        eventType: 'rate_acquired',
+        eventData: { acquireAt: deferred.eventData.acquireAt, createdSlot: 2 },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await expect(
+      events.create(deferred.runId, wake, { ...next, expectedSeqInBand: 3 }),
+    ).rejects.toMatchObject({ name: 'EntityConflictError' });
+  });
+
+  it('admits rate events at the end of an atomic batch and reports allocation and skipped slots', async () => {
+    const runId = await createRateLimitedRun();
+    if (!events.createBatch) throw new Error('Event batches are unavailable');
+    await events.create(runId, {
+      eventType: 'attr_set',
+      eventData: {
+        writer: { type: 'step', stepId: 'external', attempt: 1 },
+        changes: [{ key: 'oob', value: 'x' }],
+      },
+    });
+    const requests = [
+      {
+        event: {
+          eventType: 'step_created' as const,
+          correlationId: 'paired',
+          eventData: { stepName: 'paired', input: new Uint8Array([1]) },
+        },
+      },
+      { event: { eventType: 'step_started' as const, correlationId: 'paired' } },
+      { event: rateRequest('rate-a', 'batch-key') },
+      { event: rateRequest('rate-invalid', '$reserved') },
+      { event: rateRequest('rate-b', 'batch-key') },
+      { event: rateRequest('rate-c', 'batch-key', new Date(Date.now() + 1000)) },
+    ];
+    const params = { inBand: true, expectedSeqInBand: 1, eventCount: 1 };
+    const batch = await events.createBatch(runId, requests, params);
+    expect(batch.allocated).toBe(5);
+    expect(batch.results.map((entry) => entry.event?.eventType ?? entry.status)).toEqual([
+      'step_created',
+      'step_started',
+      'rate_acquired',
+      400,
+      'rate_created',
+      'rate_failed',
+    ]);
+    expect(batch.events?.map((event) => event.eventId)).toEqual([slotToEventId(2)]);
+    expect(batch.results[1]?.step?.status).toBe('running');
+    const list = await events.list({ runId });
+    expect(list.snapshot).toEqual({ seq: 7, seqInBand: 6 });
+    expect(list.data.map((event) => event.eventId)).toEqual(
+      Array.from({ length: 7 }, (_, index) => slotToEventId(index + 1)),
+    );
+    await expect(events.createBatch(runId, requests, params)).rejects.toMatchObject({
+      name: 'InBandSupersededError',
+    });
+    expect((await events.list({ runId })).snapshot).toEqual(list.snapshot);
   });
 
   describeStorageContract(() => ({ events, runs, steps }));

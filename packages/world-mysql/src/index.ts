@@ -1,11 +1,7 @@
 import { capabilities } from './capabilities.js';
 import mysql from 'mysql2/promise';
 import type { World } from '@workflow/world';
-import {
-  mintedSpecVersion,
-  reenqueueActiveRuns,
-  SPEC_VERSION_SINGLE_ORCHESTRATOR,
-} from '@workflow/world';
+import { mintedSpecVersion, reenqueueActiveRuns, SPEC_VERSION_RATE_LIMITS } from '@workflow/world';
 import { drizzle } from 'drizzle-orm/mysql2';
 import { createQueue, type MysqlQueueConfig } from './queue.js';
 import * as schema from './schema.js';
@@ -50,7 +46,7 @@ export function createMysqlWorld(
   const { databaseUrl, queue: queueConfig = {}, connectionLimit = 25, maxEventsPerRun } = config;
 
   const requestedSpec = Number(process.env.WORKFLOW_SPEC_VERSION);
-  if (Number.isInteger(requestedSpec) && requestedSpec > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+  if (Number.isInteger(requestedSpec) && requestedSpec > SPEC_VERSION_RATE_LIMITS) {
     throw new Error(`MySQL World cannot mint Workflow spec ${requestedSpec}`);
   }
 
