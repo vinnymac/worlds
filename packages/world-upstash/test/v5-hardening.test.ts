@@ -187,7 +187,7 @@ describe('v5 hardening regressions', () => {
       );
       expect(result.events).toBeDefined();
       expect(result.events!.map((e) => e.eventType)).toEqual(['run_created']);
-      expect(result.cursor).toBe(result.events![0]!.eventId);
+      expect(result.cursor).toBeNull();
       expect(result.hasMore).toBe(false);
     });
   });
