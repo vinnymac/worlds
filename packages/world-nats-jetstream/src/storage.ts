@@ -1403,7 +1403,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
   async function createImpl(
     runId: string | null,
     data: CreateEventRequest | RunCreatedEventRequest,
-    params?: CreateEventParams,
+    params?: CreateEventParams & { cancelIfActive?: boolean },
   ): Promise<EventResult> {
     await initBuckets();
     const now = new Date();
@@ -1448,6 +1448,12 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       if (runEntry) {
         const runData = kvValueToString(runEntry.value);
         const parsed = parse<WorkflowRun>(runData);
+        if (
+          params?.cancelIfActive &&
+          data.eventType === 'run_cancelled' &&
+          isTerminalWorkflowRunStatus(parsed.status)
+        )
+          return { run: WorkflowRunSchema.parse(compact(parsed)) };
         if (shouldPurge(parsed)) {
           await purgeData(config, effectiveRunId);
           throw new RunExpiredError('Run data has been purged');
@@ -1460,6 +1466,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     }
 
     // ============================================================
+    if (params?.cancelIfActive && !currentRun) throw new WorkflowRunNotFoundError(effectiveRunId);
+
     // RESILIENT START: Bootstrap run from run_started eventData
     // ============================================================
     if (data.eventType === 'run_started' && !currentRun && 'eventData' in data && data.eventData) {
@@ -1557,6 +1565,25 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       }
 
       if (isLegacySpecVersion(currentRun.specVersion)) {
+        if (params?.cancelIfActive && data.eventType === 'run_cancelled') {
+          const priorStatus = currentRun.status;
+          const changed = await casMutate<WorkflowRun>(runsBucket, effectiveRunId, (existing) => ({
+            write: !isTerminalWorkflowRunStatus(existing.status),
+            value: isTerminalWorkflowRunStatus(existing.status)
+              ? existing
+              : { ...existing, status: 'cancelled', updatedAt: now, completedAt: now },
+          }));
+          if (changed.type === 'missing') throw new WorkflowRunNotFoundError(effectiveRunId);
+          if (changed.type === 'updated') {
+            await reindexRunStatus(effectiveRunId, priorStatus, 'cancelled');
+            await cleanupHooks(effectiveRunId);
+          }
+          const result = {
+            run: WorkflowRunSchema.parse(compact(changed.value)),
+            bulkCancelled: changed.type === 'updated',
+          };
+          return result;
+        }
         return handleLegacyEvent(effectiveRunId, data, currentRun, params);
       }
     }
@@ -2139,6 +2166,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         // Idempotent: cancelling an already-cancelled run just records the
         // event (the common case is handled in pre-validation; this guards
         // the race where a concurrent cancel wins between read and write).
+        if (params?.cancelIfActive && isTerminalWorkflowRunStatus(existing.status))
+          return { write: false, value: existing };
         if (existing.status === 'cancelled') {
           return { write: false, value: existing };
         }
@@ -2163,7 +2192,10 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         await cleanupHooks(effectiveRunId);
         await cleanupWaits(effectiveRunId);
         run = WorkflowRunSchema.parse(compact(result.value));
-      } else if (result.type === 'unchanged') {
+      } else if (result.type === 'missing' && params?.cancelIfActive)
+        throw new WorkflowRunNotFoundError(effectiveRunId);
+      else if (result.type === 'unchanged') {
+        if (params?.cancelIfActive) return { run: WorkflowRunSchema.parse(compact(result.value)) };
         run = WorkflowRunSchema.parse(compact(result.value));
       }
     }

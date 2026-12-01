@@ -1,3 +1,4 @@
+import { bulkCancel } from './bulk-cancel.js';
 import { mintedSpecVersion, SPEC_VERSION_CURRENT, type Storage, type World } from '@workflow/world';
 import { connect, type NatsConnection } from '@nats-io/transport-node';
 import { jetstream, type JetStreamClient } from '@nats-io/jetstream';
@@ -21,13 +22,15 @@ function createStorage(
   purgeStreams?: (id: string) => Promise<void>,
 ): Storage {
   const config = { getJetStream, keyPrefix, terminalRunTTLMs, maxEventsPerRun, purgeStreams };
-  return {
+  const storage: Storage = {
     runs: createRunsStorage(config),
     events: createEventsStorage(config),
     hooks: createHooksStorage(config),
     steps: createStepsStorage(config),
     experimental_snapshots: createSnapshotsStorage(config),
   };
+  storage.runs.cancelMany = bulkCancel(storage);
+  return storage;
 }
 
 export function createWorld(
