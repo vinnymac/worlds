@@ -1,12 +1,21 @@
-import type { Container, SqlQuerySpec } from '@azure/cosmos';
+import type { Container, OperationInput, SqlQuerySpec } from '@azure/cosmos';
+import { BulkOperationType } from '@azure/cosmos';
 import type {
   GetChunksOptions,
   StreamChunksResponse,
   StreamInfoResponse,
+  StreamWriteSession,
   Streamer,
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
-import { debug, isConflictError, isNotFoundError, withCosmosRetry } from './util.js';
+import {
+  assertBatchCommitted,
+  BatchOperationError,
+  debug,
+  isConflictError,
+  isNotFoundError,
+  withCosmosRetry,
+} from './util.js';
 
 interface StreamerConfig {
   /** Container for stream chunks (partition key: /streamId) */
@@ -93,6 +102,109 @@ export function createStreamer(config: StreamerConfig): Streamer & {
     );
   }
 
+  /** Cosmos batches hold 100 operations and 2 MB; stay well inside both. */
+  const MAX_BATCH_OPERATIONS = 100;
+  const MAX_BATCH_BYTES = 1_500_000;
+
+  /**
+   * Insert chunks with ids chosen by the caller, in same-partition batches.
+   * A batch commits whole, so a 409 means an earlier attempt of the same
+   * batch already landed and the ids are safe to retry.
+   */
+  async function insertChunks(
+    name: string,
+    runId: string,
+    ids: string[],
+    chunks: Buffer[],
+    eof: boolean,
+  ): Promise<void> {
+    let start = 0;
+    while (start < ids.length) {
+      const operations: OperationInput[] = [];
+      let bytes = 0;
+      while (start + operations.length < ids.length && operations.length < MAX_BATCH_OPERATIONS) {
+        const index = start + operations.length;
+        const chunk = chunks[index] as Buffer;
+        if (operations.length > 0 && bytes + chunk.length * 1.4 > MAX_BATCH_BYTES) break;
+        bytes += chunk.length * 1.4;
+        const chunkId = ids[index] as string;
+        operations.push({
+          operationType: BulkOperationType.Create,
+          resourceBody: {
+            id: chunkId,
+            streamId: name,
+            runId,
+            chunkId,
+            chunkData: chunk.toString('base64'),
+            eof,
+            createdAt: new Date().toISOString(),
+          },
+        });
+      }
+      try {
+        await withCosmosRetry(async () => {
+          const response = await streamsContainer.items.batch(operations, name);
+          assertBatchCommitted(response);
+        });
+      } catch (error: unknown) {
+        if (!(error instanceof BatchOperationError && error.code === 409)) throw error;
+      }
+      start += operations.length;
+    }
+  }
+
+  /**
+   * An ordered writer for one stream. A group that failed is retried under the
+   * same chunk ids, so a write that committed before its reply was lost is
+   * not stored twice.
+   */
+  function createWriteSession(runId: string, name: string): StreamWriteSession {
+    let durable = 0;
+    let closed = false;
+    let tail: Promise<unknown> = Promise.resolve();
+    let attempt: { seq: number; ids: string[] } | undefined;
+    let closeId: string | undefined;
+    const serial = <T>(task: () => Promise<T>): Promise<T> => {
+      const next = tail.then(task);
+      tail = next.catch(() => undefined);
+      return next;
+    };
+    return {
+      write(chunkSeq, chunks) {
+        return serial(async () => {
+          if (closed) throw new Error('Stream writer is closed');
+          const end = chunkSeq + chunks.length;
+          if (end <= durable) return;
+          if (chunkSeq !== durable) {
+            throw new Error(`Expected stream chunk sequence ${durable}, got ${chunkSeq}`);
+          }
+          const ids =
+            attempt?.seq === chunkSeq && attempt.ids.length === chunks.length
+              ? attempt.ids
+              : chunks.map(() => `chnk_${ulid()}`);
+          attempt = { seq: chunkSeq, ids };
+          await insertChunks(
+            name,
+            runId,
+            ids,
+            chunks.map((chunk) => Buffer.from(chunk)),
+            false,
+          );
+          durable = end;
+          attempt = undefined;
+        });
+      },
+      close() {
+        return serial(async () => {
+          if (closed) return;
+          closeId ??= `chnk_${ulid()}`;
+          await insertChunks(name, runId, [closeId], [Buffer.from([])], true);
+          closed = true;
+        });
+      },
+    };
+  }
+
   /**
    * Fetch chunks for a stream in chunkId (ULID) order, strictly after the
    * given cursor. Passing `null` fetches from the start of the stream.
@@ -156,6 +268,7 @@ export function createStreamer(config: StreamerConfig): Streamer & {
   return {
     purgeRun,
     streams: {
+      createWriteSession,
       async write(runId: string, name: string, chunk: string | Uint8Array) {
         const chunkId = `chnk_${ulid()}` as `chnk_${string}`;
         const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : Buffer.from(chunk);
