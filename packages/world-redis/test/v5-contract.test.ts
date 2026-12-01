@@ -83,6 +83,19 @@ describe('stable v5 contract (Redis integration)', () => {
 
   const hasData = (event: Event) => 'eventData' in event && event.eventData !== undefined;
 
+  it("omits the step input key under 'skip-step-inputs', not just its value", async () => {
+    const run = await startedRun();
+    await runningStep(run.runId, 'step_skip');
+    const page = await events.list({
+      runId: run.runId,
+      resolveData: 'skip-step-inputs',
+      pagination: { limit: 1000 },
+    });
+    const stepCreated = page.data.find((e) => e.eventType === 'step_created');
+    expect(stepCreated?.eventData).toEqual({ stepName: 's' });
+    expect(stepCreated?.eventData).not.toHaveProperty('input');
+  });
+
   describe('dynamic workflow code', () => {
     it('persists inline code on the run and keeps it out of the event log', async () => {
       const created = await events.create(null, {
