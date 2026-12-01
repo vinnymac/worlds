@@ -80,6 +80,22 @@ describe('Storage (NATS JetStream integration)', () => {
     await container?.stop();
   });
 
+  it('reports ordered bulk cancellation outcomes and cancels a run once', async () => {
+    const run = await createRun();
+    const results = await world.runs.cancelMany!({
+      runIds: [run.runId, 'missing-bulk'],
+      cancelReason: 'bulk test',
+    });
+    expect(results.results.map((r) => r.outcome)).toEqual(['cancelled', 'not_found']);
+    expect(results.summary).toMatchObject({ requested: 2, cancelled: 1, notFound: 1 });
+    const repeated = await world.runs.cancelMany!({ runIds: [run.runId] });
+    expect(repeated.summary.alreadyCancelled).toBe(1);
+    expect(
+      (await world.events.list({ runId: run.runId })).data.filter(
+        (e) => e.eventType === 'run_cancelled',
+      ),
+    ).toHaveLength(1);
+  });
   it('returns ordered bulk snapshots including repeated and missing ids', async () => {
     const run = await createRun();
     const rows = await world.runs.getMany!([run.runId, 'missing', run.runId], {
