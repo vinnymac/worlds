@@ -169,10 +169,33 @@ function filterRunData(
   resolveData: ResolveData,
 ): WorkflowRun | WorkflowRunWithoutData {
   if (resolveData === 'none') {
-    const { input: _, output: __, ...rest } = run;
+    const { input: _, output: __, dynamicWorkflowCode: ___, ...rest } = run;
     return { input: undefined, output: undefined, ...rest };
   }
   return run;
+}
+
+/**
+ * Refuse creating-write fields whose capability this World does not declare.
+ * Core gates both on the capability, so reaching here means a caller skipped
+ * the gate; dropping the field would lose user data silently.
+ */
+function refuseUndeclaredStartFields(eventData: {
+  dynamicWorkflowCodeRef?: string;
+  startHook?: unknown;
+}): void {
+  if (eventData.dynamicWorkflowCodeRef !== undefined) {
+    throw new WorkflowWorldError(
+      'This World does not support deferred dynamic workflow code refs; send the code inline',
+      { status: 400 },
+    );
+  }
+  if (eventData.startHook !== undefined) {
+    throw new WorkflowWorldError(
+      'This World does not declare atomicStartHook, so a run cannot carry a start Hook',
+      { status: 400 },
+    );
+  }
 }
 
 // ============================================================
@@ -1459,6 +1482,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         runInputData.workflowName &&
         runInputData.input !== undefined
       ) {
+        refuseUndeclaredStartFields(runInputData);
         validateAttributeChanges(
           Object.entries(runInputData.attributes ?? {}).map(([key, value]) => ({ key, value })),
           { allowReservedAttributes: runInputData.allowReservedAttributes === true },
@@ -1477,6 +1501,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           startedAt: undefined,
           attributes: runInputData.attributes ?? {},
           encryptionPublicKey: runInputData.encryptionPublicKey,
+          dynamicWorkflowCode: runInputData.dynamicWorkflowCode,
           createdAt: now,
           updatedAt: now,
         };
@@ -1646,10 +1671,12 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           );
         }
 
+        // A step_started begins work nothing will consume on a finished run,
+        // so it is refused even when a redelivery finds the step running.
         if (currentRun && isTerminalWorkflowRunStatus(currentRun.status)) {
-          if (validatedStep.status !== 'running') {
+          if (validatedStep.status !== 'running' || data.eventType === 'step_started') {
             throw new RunExpiredError(
-              `Cannot modify non-running step on run in terminal state "${currentRun.status}"`,
+              `Cannot ${data.eventType === 'step_started' ? 'start' : 'modify non-running'} step on run in terminal state "${currentRun.status}"`,
             );
           }
         }
@@ -1674,6 +1701,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     // Handle run_created event: create the run entity + event atomically
     if (data.eventType === 'run_created') {
       const eventData = data.eventData;
+      refuseUndeclaredStartFields(eventData);
       validateAttributeChanges(
         Object.entries(eventData.attributes ?? {}).map(([key, value]) => ({ key, value })),
         { allowReservedAttributes: eventData.allowReservedAttributes === true },
@@ -1693,12 +1721,17 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         startedAt: undefined,
         attributes: eventData.attributes ?? {},
         encryptionPublicKey: eventData.encryptionPublicKey,
+        // Kept on the run only: every replay reads it from runs.get, and a
+        // second copy in the log would double what retention has to purge.
+        dynamicWorkflowCode: eventData.dynamicWorkflowCode,
         createdAt: now,
         updatedAt: now,
       };
+      const { dynamicWorkflowCode: _code, ...eventDataWithoutCode } = eventData;
       const placeholder = eventIdPlaceholder();
       const event = {
         ...data,
+        eventData: eventDataWithoutCode,
         runId: effectiveRunId,
         eventId: placeholder,
         createdAt: now,
@@ -1803,6 +1836,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         specVersion: effectiveSpecVersion,
         createdAt: now,
         ...(eventData.isSystem !== undefined ? { isSystem: eventData.isSystem } : {}),
+        ...(eventData.isWebhook !== undefined ? { isWebhook: eventData.isWebhook } : {}),
       };
       const placeholder = eventIdPlaceholder();
       const event = {
