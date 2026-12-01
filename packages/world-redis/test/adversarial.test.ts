@@ -273,6 +273,8 @@ describe('adversarial v5 surfaces (Redis integration)', () => {
         indexKeyOf(runId),
         '__unused__',
         runKeyOf(runId),
+        `${keyPrefix}events:stream:${runId}`,
+        `${keyPrefix}run_expired:${runId}`,
         `${keyPrefix}event:${runId}:`,
         payload,
         placeholder,
