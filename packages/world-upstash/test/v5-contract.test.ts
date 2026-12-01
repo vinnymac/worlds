@@ -208,6 +208,21 @@ describe('stable v5 contract (Upstash Redis integration)', () => {
       ]);
     });
 
+    it('answers a stale writer with supersession before any entity refusal', async () => {
+      const runId = await spec9Run();
+      const lazyStart = {
+        eventType: 'step_started',
+        correlationId: 'step_twice',
+        eventData: { stepName: 's', input: bytes(3) },
+      } as const;
+      await events.create(runId, lazyStart, { inBand: true, expectedSeqInBand: 2 });
+      const stale = await events
+        .create(runId, lazyStart, { inBand: true, expectedSeqInBand: 2 })
+        .catch((err: unknown) => err);
+      expect(stale).toBeInstanceOf(InBandSupersededError);
+      expect(stale).toMatchObject({ seq: 3, seqInBand: 3 });
+    });
+
     it('refuses runs stamped beyond spec 9', async () => {
       await expect(
         events.create(null, {

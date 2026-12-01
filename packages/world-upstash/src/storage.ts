@@ -3358,9 +3358,14 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         { status: 400 },
       );
     }
-    const result = await createImpl(runId, data, params).catch((err: unknown) =>
-      rethrowSuperseded(runId, err),
-    );
+    const result = await createImpl(runId, data, params).catch(async (err: unknown) => {
+      // Entity checks run before the script's fence check; a stale writer
+      // still learns it was superseded rather than the domain refusal.
+      if (runId && params?.inBand && data.eventType !== 'run_created') {
+        await assertInBandCurrent(runId, String(params.expectedSeqInBand));
+      }
+      return rethrowSuperseded(runId, err);
+    });
     const resolveData = params?.resolveData ?? 'all';
 
     // Inline-delta optimization: the delta of events strictly after
