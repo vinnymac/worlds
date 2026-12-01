@@ -42,8 +42,12 @@ describe('forced spec version', () => {
     expect(resolveMintedSpecVersion({}, { WORKFLOW_SPEC_VERSION: 'nine' })).toBe(8);
   });
 
-  it('createWorld refuses at construction when the environment forces spec 9', () => {
-    process.env.WORKFLOW_SPEC_VERSION = '9';
-    expect(() => createWorld()).toThrow(/WORKFLOW_SPEC_VERSION=9/);
+  it('createWorld mints spec 9 by default, honours a forced 8 and refuses a forced 10', () => {
+    delete process.env.WORKFLOW_SPEC_VERSION;
+    expect(createWorld().specVersion).toBe(9);
+    process.env.WORKFLOW_SPEC_VERSION = '8';
+    expect(createWorld().specVersion).toBe(8);
+    process.env.WORKFLOW_SPEC_VERSION = '10';
+    expect(() => createWorld()).toThrow(/WORKFLOW_SPEC_VERSION=10/);
   });
 });

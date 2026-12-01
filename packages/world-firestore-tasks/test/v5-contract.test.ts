@@ -8,10 +8,12 @@ import type { StartedFirestoreEmulatorContainer } from '@testcontainers/gcloud';
 import { FirestoreEmulatorContainer } from '@testcontainers/gcloud';
 import { EntityConflictError, HookForceClaimedError, RunExpiredError } from '@workflow/errors';
 import type { Event, WorldCapabilities, WorkflowRun } from '@workflow/world';
+import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
 import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
 import { ulid } from 'ulid';
 import {
   ATTRIBUTE_EVENT_DATA_MAX_BYTES,
+  IN_BAND_SEQ_AT_RUN_CREATION,
   RETENTION_ATTRIBUTE,
   RETENTION_ZERO,
 } from '@workflow/world';
@@ -86,7 +88,16 @@ describe('stable v5 contract (Firestore integration)', () => {
     hookForceClaim: true,
     hookRetention: { active: true },
     atomicStartHook: { active: true },
+    inBandFence: true,
   };
+  inBandFenceConformance({
+    name: 'firestore',
+    events: () => storage.events,
+    capabilities: () => declared,
+    newRunId: () => `wrun_${ulid(Date.now())}`,
+    atRunCreation: IN_BAND_SEQ_AT_RUN_CREATION,
+    secondEvents: () => createStorage({ firestore, deploymentId: 'v5-deployment' }).events,
+  });
   const actualNow = Date.now;
   atomicStartHookConformance({
     name: 'firestore',
