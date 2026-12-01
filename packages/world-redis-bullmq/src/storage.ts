@@ -1760,7 +1760,8 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     return {
       ...result,
       events,
-      cursor: events.at(-1)?.eventId ?? null,
+      // A report of what was skipped, not a page read to the end.
+      cursor: null,
       hasMore: events.length < span,
     };
   }
