@@ -69,9 +69,11 @@ export async function parseStoredEvents(
  */
 export function resolveEventData(event: Event, mode: EventsResolveData): Event {
   if (mode !== 'skip-step-inputs') return stripEventDataRefs(event, mode);
-  // The schema types `input` as required `unknown`, so it is cleared, not deleted.
   if (event.eventType === 'step_created') {
-    return { ...event, eventData: { ...event.eventData, input: undefined } };
+    // The key must be absent, not undefined. The schema types `input` as
+    // required, so the stripped event needs the cast upstream's helper hides.
+    const { input: _input, ...eventData } = event.eventData;
+    return { ...event, eventData } as Event;
   }
   if (event.eventType === 'step_started' && event.eventData) {
     const { input: _input, ...eventData } = event.eventData;
