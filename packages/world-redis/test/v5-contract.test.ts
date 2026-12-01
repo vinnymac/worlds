@@ -608,6 +608,8 @@ describe('stable v5 contract (Redis integration)', () => {
         expect(event.createdAt).toBeInstanceOf(Date);
       }
       expect(log[2]?.correlationId).toBe('a');
+      // The event mirror holds payloads too, so the purge drops it.
+      expect(await redis.exists(`${keyPrefix}events:stream:${run.runId}`)).toBe(0);
       const one = await events.get(run.runId, log[4]?.eventId ?? '');
       expect(one.eventType).toBe('step_completed');
 
