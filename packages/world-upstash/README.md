@@ -35,6 +35,8 @@ UPSTASH_REDIS_REST_TOKEN=your-redis-token
 # QStash (required)
 QSTASH_TOKEN=your-qstash-token
 QSTASH_TARGET_URL=https://your-app.com/api/workflow
+QSTASH_CURRENT_SIGNING_KEY=your-current-signing-key
+QSTASH_NEXT_SIGNING_KEY=your-next-signing-key
 
 # Optional
 WORKFLOW_REDIS_KEY_PREFIX=workflow:
@@ -165,10 +167,15 @@ on demand and reports one outcome per run.
 
 With `QSTASH_CURRENT_SIGNING_KEY` and `QSTASH_NEXT_SIGNING_KEY` set, the
 handler verifies the QStash signature before the runtime sees a delivery,
-and the queue declares `queueAuthMode: 'skip'`. Without them the flow route
-accepts unsigned requests: the queue leaves `queueAuthMode` undeclared and
-logs a warning at startup. Set the signing keys in production. Loopback
-mode does not authenticate deliveries.
+and the queue declares `queueAuthMode: 'skip'`. Without them `createWorld`
+throws, because the flow route could not tell QStash deliveries from forged
+ones. For local development only, pass
+`dangerouslyAcceptUnsignedDeliveries: true` to accept unsigned deliveries;
+the queue then leaves `queueAuthMode` undeclared and logs a warning.
+
+Loopback mode declares `queueAuthMode: 'loopback'`. Each delivery carries
+the app's queue auth key, which every process shares through the Redis key
+`<keyPrefix>queue-auth-key`, and the runtime refuses deliveries without it.
 
 ## Comparison with Other Worlds
 

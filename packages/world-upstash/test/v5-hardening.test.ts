@@ -246,6 +246,7 @@ describe('v5 hardening regressions', () => {
         client,
         token: 'test-token',
         targetUrl: 'https://example.com/api/workflow',
+        dangerouslyAcceptUnsignedDeliveries: true,
       });
 
       const calls: unknown[] = [];

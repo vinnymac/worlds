@@ -17,12 +17,24 @@ describe('createWorld', () => {
     ).toThrow('QStash token is required. Set QSTASH_TOKEN environment variable.');
   });
 
+  it('refuses a QStash world without signing keys', () => {
+    expect(() =>
+      createWorld({
+        redisUrl: 'https://test.upstash.io',
+        redisToken: 'test-token',
+        qstashToken: 'test-qstash-token',
+        qstashTargetUrl: 'https://test.com/api/workflow',
+      }),
+    ).toThrow(/QSTASH_CURRENT_SIGNING_KEY/);
+  });
+
   it('creates world with valid configuration', () => {
     const world = createWorld({
       redisUrl: 'https://test.upstash.io',
       redisToken: 'test-token',
       qstashToken: 'test-qstash-token',
       qstashTargetUrl: 'https://test.com/api/workflow',
+      dangerouslyAcceptUnsignedDeliveries: true,
     });
 
     expect(world).toBeDefined();
