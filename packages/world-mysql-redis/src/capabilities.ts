@@ -5,5 +5,7 @@ export const capabilities = {
   hookForceClaim: true,
   dynamicWorkflowCode: true,
   inBandFence: true,
+  rateLimits: true,
+  rateEventsInBatch: true,
   atomicStartHook: { active: true },
 } satisfies WorldCapabilities;
