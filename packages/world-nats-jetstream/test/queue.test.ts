@@ -90,4 +90,17 @@ describe('Queue (NATS JetStream integration)', () => {
     expect(received[0]).toEqual({ attempt: 1, queueName, authenticated: true, deliveryCount: 1 });
     expect(received[1]).toEqual({ attempt: 2, queueName, authenticated: true, deliveryCount: 2 });
   }, 60_000);
+  it('reports every batch entry in input order after a partial failure', async () => {
+    const message = asQueueMessage({ runId: 'batch' });
+    const results = await world.queueBatch!(ValidQueueName.parse('__wkf_workflow_batch'), [
+      { message },
+      { message, opts: { delaySeconds: -1 } },
+      { message },
+    ]);
+    expect(results).toEqual([
+      { messageId: expect.any(String) },
+      { messageId: null, error: expect.stringContaining('Invalid queue delay'), retryable: false },
+      { messageId: expect.any(String) },
+    ]);
+  });
 });
