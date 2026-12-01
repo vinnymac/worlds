@@ -9,6 +9,7 @@
     "**/.changeset",
     "**/coverage",
     "**/CHANGELOG.md",
-    ".pi"
+    ".pi",
+    ".agents/skills"
   ]
 }
