@@ -1,6 +1,14 @@
 import { hostname } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { MessageId, type Queue, type QueuePayload, type ValidQueueName } from '@workflow/world';
+import {
+  MessageId,
+  type Queue,
+  type QueueBatchResult,
+  type QueueOptions,
+  type QueuePayload,
+  QueuePayloadSchema,
+  type ValidQueueName,
+} from '@workflow/world';
 import {
   createLogLimiter,
   createWorkflowUrl,
@@ -285,7 +293,12 @@ export function createQueue(
   setQueueAuthKeySource(authSourceId, { current: authKey.current, reload: () => authKey.reload() });
   const logAuthRefusal = createLogLimiter();
 
-  const queue: Queue['queue'] = async (queueName, message, opts) => {
+  /** The `LUA_ENQUEUE` arguments for one message. */
+  function enqueueArgs(
+    queueName: ValidQueueName,
+    message: QueuePayload,
+    opts: QueueOptions | undefined,
+  ) {
     const messageId = MessageId.parse(`msg_${generateMessageId()}`);
 
     const envelope: MessageEnvelope = {
@@ -302,25 +315,55 @@ export function createQueue(
     const delayMs = opts?.delaySeconds ? Math.max(0, opts.delaySeconds * 1000) : 0;
     const deliverAt = delayMs > 0 ? Date.now() + delayMs : 0;
 
-    // Reservation + enqueue is a single atomic Lua call: a crash can no
-    // longer reserve the key without the message landing, and delayed
-    // deliveries survive process restarts in the `:delayed` zset.
-    await redis.eval(
-      LUA_ENQUEUE,
-      3,
-      idempotencyKeyFor(listKey, opts?.idempotencyKey ?? messageId),
-      listKey,
-      delayedKey(listKey),
-      opts?.idempotencyKey ? '1' : '0',
-      IDEMPOTENCY_TTL_SECONDS.toString(),
-      stringifyWithUint8Array(envelope),
-      deliverAt.toString(),
-      channelFor(listKey),
-    );
+    return {
+      messageId,
+      args: [
+        idempotencyKeyFor(listKey, opts?.idempotencyKey ?? messageId),
+        listKey,
+        delayedKey(listKey),
+        opts?.idempotencyKey ? '1' : '0',
+        IDEMPOTENCY_TTL_SECONDS.toString(),
+        stringifyWithUint8Array(envelope),
+        deliverAt.toString(),
+        channelFor(listKey),
+      ],
+    };
+  }
 
-    // Deduplicated enqueues still return a messageId, matching the previous
-    // behavior (callers cannot distinguish a dedup from a fresh enqueue).
+  // Reservation + enqueue is a single atomic Lua call: a crash can no
+  // longer reserve the key without the message landing, and delayed
+  // deliveries survive process restarts in the `:delayed` zset.
+  // Deduplicated enqueues still return a messageId, matching the previous
+  // behavior (callers cannot distinguish a dedup from a fresh enqueue).
+  const queue: Queue['queue'] = async (queueName, message, opts) => {
+    const { messageId, args } = enqueueArgs(queueName, message, opts);
+    await redis.eval(LUA_ENQUEUE, 3, ...args);
     return { messageId };
+  };
+
+  /** Every message's enqueue script in one pipelined round trip. */
+  const queueBatch: NonNullable<Queue['queueBatch']> = async (queueName, messages) => {
+    const pipeline = redis.pipeline();
+    const planned = messages.map(({ message, opts }): QueueBatchResult | MessageId => {
+      if (!QueuePayloadSchema.safeParse(message).success) {
+        return { messageId: null, error: 'Invalid queue payload', retryable: false };
+      }
+      const { messageId, args } = enqueueArgs(queueName, message, opts);
+      pipeline.eval(LUA_ENQUEUE, 3, ...args);
+      return messageId;
+    });
+    const replies = pipeline.length > 0 ? ((await pipeline.exec()) ?? []) : [];
+    if (replies.length !== pipeline.length) {
+      throw new Error('Queue batch lost replies; no entry outcome is known');
+    }
+    let reply = 0;
+    return planned.map((entry): QueueBatchResult => {
+      if (typeof entry !== 'string') return entry;
+      const [error] = replies[reply++] ?? [];
+      return error
+        ? { messageId: null, error: error.message || 'Queue publish failed', retryable: true }
+        : { messageId: entry };
+    });
   };
 
   const createQueueHandler: Queue['createQueueHandler'] = (queueNamePrefix, handler) => {
@@ -717,6 +760,7 @@ export function createQueue(
     createQueueHandler,
     getDeploymentId,
     queue,
+    queueBatch,
     getQueueStats,
     async start() {
       if (started) return;

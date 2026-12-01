@@ -102,6 +102,13 @@ the runtime falls back to polling.
 index the stream and notify readers in one script call. A session refuses a
 chunk sequence gap and closes only after its earlier writes are durable.
 
+Bulk and waiting reads: `runs.getMany` reads every run in one `MGET`;
+`runs.waitForTerminalStatus` re-reads the run when its channel reports a new
+event, with a one second safety poll, and returns the live snapshot at its
+budget; `runs.cancelMany` cancels each run through the atomic cancel script and
+reports a per-run outcome; `queue.queueBatch` pipelines every enqueue script in
+one round trip and reports a malformed entry without failing the batch.
+
 ## Data Retention
 
 A run started with `retention: 0` (the `$retention` attribute set to `"0"`)
