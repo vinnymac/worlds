@@ -466,7 +466,7 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
     // Rebuild as a 4.x database: files 0000-0007, no v5 migration.
     await connection.query('DROP SCHEMA IF EXISTS `workflow`');
     const migrationsDir = join(__dirname, '..', 'migrations');
-    for (const file of MIGRATION_FILES.slice(0, -2)) {
+    for (const file of MIGRATION_FILES.slice(0, 8)) {
       const raw = await readFile(join(migrationsDir, file), 'utf8');
       const statements = raw
         .split('\n')
@@ -540,6 +540,17 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
       expect(appended.event?.eventId.startsWith('wevt_')).toBe(true);
     }
     expect((await hooks.get('legacy-hook')).token).toBe('legacy-token');
+
+    const admitted = await events.create(null, {
+      eventType: 'run_created',
+      eventData: {
+        workflowName: 'upgraded',
+        deploymentId: 'upgrade',
+        input: new Uint8Array([1]),
+        startHook: { token: 'post-migration-start-hook' },
+      },
+    });
+    expect(admitted.run?.startHook?.hookId).toMatch(/^hook_/);
 
     // Fresh runs on the migrated database are slot-numbered from 1.
     const fresh = await createRun();
