@@ -487,13 +487,25 @@ describe('Adversarial audit (Postgres integration)', () => {
         env: { ...process.env, WORKFLOW_POSTGRES_URL: legacyUrl, DATABASE_URL: legacyUrl },
       });
       const tags = await lsql`SELECT tag FROM workflow.__migrations ORDER BY tag`;
-      expect(tags.length).toBe(9);
+      expect(tags.length).toBe(10);
       expect(String(tags[7].tag)).toBe('0007_workflow_v5_slots');
       expect(String(tags[8].tag)).toBe('0008_stable_v5');
+      expect(String(tags[9].tag)).toBe('0009_atomic_start_hook');
 
       const ldrizzle = createClient(lsql);
       const lruns = createRunsStorage(ldrizzle);
       const levents = createEventsStorage(ldrizzle);
+
+      const admitted = await levents.create(null, {
+        eventType: 'run_created',
+        eventData: {
+          workflowName: 'upgraded',
+          deploymentId: 'upgrade',
+          input: new Uint8Array([1]),
+          startHook: { token: 'post-migration-start-hook' },
+        },
+      });
+      expect(admitted.run?.startHook?.hookId).toMatch(/^hook_/);
 
       // Seeded legacy run is readable post-migration.
       const legacyRun = await lruns.get(legacyRunId);
