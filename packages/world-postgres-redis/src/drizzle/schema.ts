@@ -268,6 +268,15 @@ const bytea = customType<{ data: Buffer; notNull: false; default: false }>({
   },
 });
 
+export const streamWriteLocks = schema.table(
+  'workflow_stream_write_locks',
+  {
+    runId: text('run_id').notNull(),
+    streamId: text('stream_id').notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.runId, table.streamId] })],
+);
+
 export const streams = schema.table(
   'workflow_stream_chunks',
   {
