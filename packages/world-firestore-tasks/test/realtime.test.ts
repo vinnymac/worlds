@@ -667,6 +667,20 @@ describe('Firestore Real-time Listeners', () => {
       },
     );
 
+    it('keeps two runs that share a stream name apart, including across a purge', async () => {
+      const streamer = createStreamer({ firestore, mode: 'polling', pollIntervalMs: 50 });
+      const name = `stream-shared-${Date.now()}`;
+      for (const run of ['run-share-a', 'run-share-b']) {
+        await streamer.streams.write(run, name, `${run}-1`);
+        await streamer.streams.close(run, name);
+      }
+      await streamer.purgeRun('run-share-a');
+      expect(await collectStream(await streamer.streams.get('run-share-a', name))).toEqual([]);
+      expect(await collectStream(await streamer.streams.get('run-share-b', name))).toEqual([
+        'run-share-b-1',
+      ]);
+    });
+
     it('should stream chunks written after the reader attached (listener)', async () => {
       const streamer = createStreamer({ firestore, mode: 'listener' });
       const name = `stream-live-${Date.now()}`;
