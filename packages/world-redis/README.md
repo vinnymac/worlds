@@ -77,11 +77,21 @@ Declared capabilities:
   is refused with a 400.
 - `hookForceClaim`: the token transfer, the owner's `hook_disposed` and the
   claimer's `hook_created` commit in one script.
+- `hookResumeDedup`: a `hook_received` carrying a `resumeId` commits at most
+  once per run. The append script records the claim in
+  `hook_resumes:{runId}` in the same script as the event, so a retry returns
+  the original event even if the hook has since been disposed or the run has
+  finished. Reusing the key for a different hook or with a conflicting
+  payload digest returns an entity conflict. Deleting the run's data deletes
+  its claims too, after which a retry is refused.
 - `hookRetention`: a run's end keeps a Hook whose retention runs on; it reads
   as a Hook, refuses deliveries and holds its token until the retention
   passes. Retentions beyond 30 days are refused.
 - `atomicStartHook`: `run_created` (and the resilient `run_started`) admit the
   start Hook in the script that creates the run.
+- `maxConcurrency`: a spec 9 run's orchestrator deliveries hold a per-run
+  lease; the others wait in the delayed set until its release wakes them.
+  Step messages skip the lease.
 - `inBandFence`: each run keeps its in-band count in `in_band:{runId}`. Every
   append script checks the expected count and advances it in the same
   script, so a stale orchestrator write is refused before anything is
@@ -92,8 +102,9 @@ Declared capabilities:
   commits the decided event; a lost race decides again. The arrival time
   expires once it lapses.
 
-Not declared: `hookResumeDedup`, `maxConcurrency`, and `rateEventsInBatch`
-(the World has no `events.createBatch`, so rate events are single writes).
+Not declared: `rateEventsInBatch` (the World has no `events.createBatch`, so
+rate events are single writes) and `resolvedHookResume` (the storage API has
+no cached Hook delivery endpoint).
 
 Every entity change commits in one Lua script together with its event, so a
 run or step never changes state without the matching event in the log.
@@ -163,6 +174,10 @@ event slot, the order replay reads it in:
 - `workflow:runs:by_status:{status}`
 - `workflow:steps:by_run:{runId}`
 - `workflow:events:by_run:{runId}`
+
+**Hashes** - Resume claims, one field per `resumeId`:
+
+- `workflow:hook_resumes:{runId}`
 
 **Lists** - Job queue (`jobPrefix` defaults to `workflow_`):
 
