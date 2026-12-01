@@ -109,6 +109,57 @@ loudly if an existing queue lacks it; the setting cannot be changed after
 creation). When only a `ServiceBusClient` is injected, the configuration cannot
 be introspected; ensure the queue was provisioned with duplicate detection.
 
+## Workflow SDK 5 contract
+
+Spec version is minted with `mintedSpecVersion()`, so runs are created at spec 8
+unless `WORKFLOW_SPEC_VERSION` selects 6 to 8. A value of 9 or 10 is ignored
+with a warning, because this world has no in-band fence or rate-limit slots.
+
+Declared capabilities:
+
+- `hookResumeDedup`: a `hook_received` carrying a `resumeId` commits at most
+  once per `(runId, resumeId)`. A `resume:` document is created in the same
+  transactional batch as the event, so a redelivery returns the first event.
+
+Not declared:
+
+| Capability                         | Why                                                                                                                                                                        |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hookForceClaim`                   | The token claim (`hooks_by_token`) and the run log (`workflow_runs`) sit in different containers, and one Cosmos batch cannot span them, so the takeover cannot be atomic. |
+| `hookRetention`, `atomicStartHook` | Not implemented.                                                                                                                                                           |
+| `dynamicWorkflowCode`              | Storage round-trips it, but the production queue route is not authenticated (see below), and a dynamic start must not run on an unauthenticated route.                     |
+| `inBandFence`, `rateLimits`        | Spec 9 and 10 are not implemented.                                                                                                                                         |
+
+### Queue authentication
+
+Under test (the embedded pump) the world declares `queueAuthMode: 'loopback'`
+and the pump sends the app's queue key. In production Service Bus pushes through
+your host's own trigger glue, which cannot carry the key, so the world declares
+`'skip'`. Restrict the flow route to that trigger at the platform.
+
+### Run retention
+
+A run with the `$retention` attribute set to zero has its user data purged when
+it finishes. The terminal write commits the run document without
+input, output, error, dynamic workflow code or start hook metadata, sets
+`expiredAt`, and flags `purgePending`. The purge then scrubs the run's step and
+event documents (in pages, replacing each with an etag guard and marking it
+`purged`), clears its stream chunks, and clears the flag. Every step is
+idempotent: a crash leaves `purgePending` set and `start()` finishes the purge.
+A step that completes late on a purged run stores no output and writes a scrubbed
+event. A purged stream is empty and done.
+
+`runs.deleteDataMany()` applies the same purge to terminal runs on demand and
+reports `deleted`, `already_deleted`, `skipped`, `not_found` or `failed` per run.
+
+### Atomic writes
+
+A lazy `step_started` writes the synthetic `step_created`, the `step_started`
+event, the step document and a run-document fence in one batch, so a crash
+cannot strand a created-but-unstarted step. `events.list` reports `maxEvents`
+and honors `signal`; the `specVersion` hint is ignored because the log is read
+whole.
+
 ## Indexing
 
 The `cosmos-indexes.json` file contains the recommended indexing policy with composite indexes for common query patterns. Listings order and paginate on lexicographically ordered ids (`runId`, `stepId`, `hookId` are monotonic ULIDs; `eventId` is a fixed-width slot number, so string order equals log position), never `createdAt`, whose millisecond ties can skip or duplicate rows at page boundaries:
