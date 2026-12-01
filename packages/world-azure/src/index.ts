@@ -185,11 +185,10 @@ export function createAzureWorld(
     // compliant by construction: no pre-assigned positions, no noop sealing.
     specVersion,
 
-    // Not declared: hookForceClaim (the token claim and the run log live in
-    // different containers, so no single batch makes the takeover atomic),
-    // hookRetention, atomicStartHook, inBandFence and rateLimits.
+    // Not declared: hookRetention, atomicStartHook, inBandFence and rateLimits.
+    // hookForceClaim converges through a transfer record on the token document.
     // dynamicWorkflowCode is inline only, and every delivery is authenticated.
-    capabilities: { hookResumeDedup: true, dynamicWorkflowCode: true },
+    capabilities: { hookResumeDedup: true, hookForceClaim: true, dynamicWorkflowCode: true },
 
     get runs() {
       if (!storageInstance) {
