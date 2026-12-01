@@ -8,10 +8,14 @@ import {
 } from '@workflow/world';
 import { connect } from '@nats-io/transport-node';
 import { jetstream } from '@nats-io/jetstream';
-import { Kvm } from '@nats-io/kv';
+import { Bucket, Kvm } from '@nats-io/kv';
 import { ulid } from 'ulid';
-import { afterAll, beforeAll, describe, expect, it, test } from 'vitest';
-import { describeStorageContract, expectEventType, expectRejectedWith } from '@fantasticfour/testing';
+import { afterAll, beforeAll, describe, expect, it, test, vi } from 'vitest';
+import {
+  describeStorageContract,
+  expectEventType,
+  expectRejectedWith,
+} from '@fantasticfour/testing';
 import { parse, stringify } from '@fantasticfour/shared';
 import { createWorld } from '../src/index.js';
 import {
@@ -456,6 +460,48 @@ describe('Storage (NATS JetStream integration)', () => {
       ).rejects.toMatchObject({ name: 'EntityConflictError' });
     });
 
+    it('repairs a wait from its committed completion after the projection write fails', async () => {
+      const run = await createRun();
+      const correlationId = 'wait-crash';
+      await world.events.create(run.runId, {
+        eventType: 'wait_created',
+        correlationId,
+        eventData: { resumeAt: new Date() },
+      });
+      const update = Bucket.prototype.update;
+      const fault = vi
+        .spyOn(Bucket.prototype, 'update')
+        .mockImplementation(function (this: Bucket, key, value, revision) {
+          if (this.bucket === 'test_waits') throw new Error('projection interrupted');
+          return update.call(this, key, value, revision);
+        });
+      const complete = () =>
+        world.events.create(run.runId, {
+          eventType: 'wait_completed',
+          correlationId,
+          eventData: {},
+        });
+      try {
+        await expect(complete()).rejects.toThrow('projection interrupted');
+      } finally {
+        fault.mockRestore();
+      }
+      await expect(complete()).rejects.toMatchObject({ name: 'EntityConflictError' });
+      const log = await world.events.list({ runId: run.runId });
+      const completions = log.data.filter((event) => event.eventType === 'wait_completed');
+      expect(completions).toHaveLength(1);
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const waits = await new Kvm(jetstream(nc)).open('test_waits');
+        const entry = await waits.get(run.runId + '.' + correlationId);
+        expect(parse(entry!.string())).toMatchObject({
+          status: 'completed',
+          completedAt: completions[0]!.createdAt,
+        });
+      } finally {
+        await nc.close();
+      }
+    });
     it('leaves the wait untouched when the commit fence refuses the completion', async () => {
       // The fence can only answer once the slot is taken, so a completion
       // that loses the race to a terminal transition (or, as staged here, to
