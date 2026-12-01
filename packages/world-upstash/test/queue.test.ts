@@ -340,6 +340,28 @@ describe('QStash queue', () => {
       expect(publishedRequest(publishSpy, 2).body.deliveryCount).toBe(2);
     });
 
+    it('counts a spec 9 message delayed republish as an attempt, not a handoff', async () => {
+      const { queue, publishSpy } = makeQueue();
+      await queue.queue(QUEUE_NAME, {
+        runId: 'wrun_1',
+        runSpecVersion: 9,
+      } as unknown as QueuePayload);
+      const seen: { attempt: number; deliveryCount: number }[] = [];
+      const answers = [{ timeoutSeconds: 0 }, { timeoutSeconds: 3 }, undefined];
+      const httpHandler = queue.createQueueHandler(QUEUE_PREFIX, async (_message, meta) => {
+        seen.push({ attempt: meta.attempt, deliveryCount: meta.deliveryCount });
+        return answers[seen.length - 1];
+      });
+      for (let i = 0; i < 3; i++) {
+        await httpHandler(deliveryRequest(String(publishedRequest(publishSpy, i).request.body)));
+      }
+      expect(seen).toEqual([
+        { attempt: 1, deliveryCount: 1 },
+        { attempt: 1, deliveryCount: 2 },
+        { attempt: 2, deliveryCount: 3 },
+      ]);
+    });
+
     it('counts every delivery and keeps createdAt and caller headers across republishes', async () => {
       const { queue, publishSpy } = makeQueue();
       const before = Date.now();

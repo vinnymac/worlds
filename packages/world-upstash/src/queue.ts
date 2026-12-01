@@ -6,6 +6,7 @@ import {
   type QueuePayload,
   QueuePayloadSchema,
   type QueuePrefix,
+  isSingleOrchestratorMessage,
   ValidQueueName,
 } from '@workflow/world';
 import { Client, Receiver } from '@upstash/qstash';
@@ -718,10 +719,12 @@ export function createQueue(config: QStashQueueConfig): Queue & { close(): Promi
                 queueName,
                 payload,
                 messageId,
-                // Carry only the failed-delivery total. A soft republish is
-                // core asking to be re-invoked, not a delivery that failed,
-                // so it must not push `attempt` toward MAX_QUEUE_DELIVERIES.
-                deliveryCount: failedBefore,
+                // A soft republish is not a failed delivery, except that a
+                // spec 9+ run's delayed redelivery counts as an attempt (a
+                // `{ timeoutSeconds: 0 }` handoff still does not).
+                deliveryCount:
+                  failedBefore +
+                  (timeoutSeconds > 0 && isSingleOrchestratorMessage(payload) ? 1 : 0),
                 republishCount: republishes,
                 deliveries: deliveriesBefore + 1,
                 ...(typeof createdAt === 'number' ? { createdAt } : {}),
