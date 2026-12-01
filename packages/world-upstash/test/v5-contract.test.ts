@@ -231,6 +231,125 @@ describe('stable v5 contract (Upstash Redis integration)', () => {
       expect(stale).toMatchObject({ seq: 3, seqInBand: 3 });
     });
 
+    describe('late wait completion', () => {
+      const waitCreated = {
+        eventType: 'wait_created',
+        correlationId: 'wait_late',
+        eventData: { resumeAt: new Date(Date.now() + 1_000) },
+      } as const;
+      const waitCompleted = { eventType: 'wait_completed', correlationId: 'wait_late' } as const;
+      const inBand = (expectedSeqInBand: number) => ({ inBand: true, expectedSeqInBand });
+
+      /** A spec 9 run that ended at slot 4 with wait_late still pending. */
+      async function endedWithPendingWait(): Promise<string> {
+        const runId = await spec9Run();
+        await events.create(runId, waitCreated, inBand(2));
+        await events.create(
+          runId,
+          { eventType: 'run_completed', eventData: { output: bytes(4) } },
+          inBand(3),
+        );
+        return runId;
+      }
+
+      it('accepts the in-band completion at the next slot, once', async () => {
+        const runId = await endedWithPendingWait();
+        const late = await events.create(runId, waitCompleted, inBand(4));
+        expect(late.event).toMatchObject({
+          eventType: 'wait_completed',
+          eventId: slotToEventId(5),
+        });
+        expect((await events.list({ runId })).snapshot).toEqual({ seq: 5, seqInBand: 5 });
+        await expect(events.create(runId, waitCompleted, inBand(5))).rejects.toBeInstanceOf(
+          EntityConflictError,
+        );
+        expect((await events.list({ runId })).snapshot).toEqual({ seq: 5, seqInBand: 5 });
+      });
+
+      it('refuses a stale fence and an out-of-band completion without a slot', async () => {
+        const runId = await endedWithPendingWait();
+        const stale = await events
+          .create(runId, waitCompleted, inBand(3))
+          .catch((err: unknown) => err);
+        expect(stale).toBeInstanceOf(InBandSupersededError);
+        expect(stale).toMatchObject({ seq: 4, seqInBand: 4 });
+        const outOfBand = await events.create(runId, waitCompleted).catch((err: unknown) => err);
+        expect(outOfBand).toBeInstanceOf(WorkflowWorldError);
+        expect(outOfBand).toMatchObject({ status: 409, code: 'wait-completion-in-band-only' });
+        expect((await events.list({ runId })).snapshot).toEqual({ seq: 4, seqInBand: 4 });
+      });
+
+      it('refuses a completion for a wait that was never created', async () => {
+        const runId = await spec9Run();
+        await events.create(
+          runId,
+          { eventType: 'run_completed', eventData: { output: bytes(4) } },
+          inBand(2),
+        );
+        await expect(
+          events.create(runId, { ...waitCompleted, correlationId: 'wait_never' }, inBand(3)),
+        ).rejects.toBeInstanceOf(WorkflowWorldError);
+        expect((await events.list({ runId })).snapshot).toEqual({ seq: 3, seqInBand: 3 });
+      });
+
+      it('keeps refusing wait_created on the ended run', async () => {
+        const runId = await endedWithPendingWait();
+        await expect(
+          events.create(runId, { ...waitCreated, correlationId: 'wait_after' }, inBand(4)),
+        ).rejects.toBeInstanceOf(EntityConflictError);
+      });
+
+      it('leaves spec 8 runs refusing a completion after the run ended', async () => {
+        const run = await startedRun();
+        await events.create(run.runId, waitCreated);
+        await events.create(run.runId, {
+          eventType: 'run_completed',
+          eventData: { output: bytes(4) },
+        });
+        await expect(events.create(run.runId, waitCompleted)).rejects.toBeInstanceOf(
+          WorkflowWorldError,
+        );
+        expect((await allEvents(run.runId)).map((e) => e.eventType)).toEqual([
+          'run_created',
+          'run_started',
+          'wait_created',
+          'run_completed',
+        ]);
+      });
+
+      it('refuses a wait_created whose run ended after the check, inside the script', async () => {
+        const run = await startedRun();
+        let raced = 0;
+        // A client whose wait script first lets the run end, as a racing writer would.
+        const racing = new Proxy(redis, {
+          get(target, property, receiver) {
+            if (property !== 'eval') return Reflect.get(target, property, receiver);
+            const evaluate: Redis['eval'] = async (script, keys, args) => {
+              if (raced === 0 && script.includes('local wasCreated')) {
+                raced++;
+                await events.create(run.runId, {
+                  eventType: 'run_completed',
+                  eventData: { output: bytes(4) },
+                });
+              }
+              return target.eval(script, keys, args);
+            };
+            return evaluate;
+          },
+        });
+        const racingEvents = createEventsStorage({ redis: racing, keyPrefix });
+        await expect(racingEvents.create(run.runId, waitCreated)).rejects.toBeInstanceOf(
+          EntityConflictError,
+        );
+        expect(raced).toBe(1);
+        expect((await allEvents(run.runId)).map((e) => e.eventType)).toEqual([
+          'run_created',
+          'run_started',
+          'run_completed',
+        ]);
+      });
+    });
+
     it('refuses runs stamped beyond spec 10', async () => {
       await expect(
         events.create(null, {
