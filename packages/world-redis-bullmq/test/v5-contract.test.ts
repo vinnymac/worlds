@@ -1,0 +1,337 @@
+import { RedisContainer } from '@testcontainers/redis';
+import { describeStorageContract } from '@fantasticfour/testing';
+import type { Event, WorkflowRun } from '@workflow/world';
+import { Redis } from 'ioredis';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, test, vi } from 'vitest';
+import {
+  createEventsStorage,
+  createHooksStorage,
+  createRunsStorage,
+  createStepsStorage,
+} from '../src/storage.js';
+import { createStreamer } from '../src/streamer.js';
+
+describe('stable v5 contract (Redis integration)', () => {
+  if (process.platform === 'win32') {
+    test.skip('skipped on Windows since it relies on a docker container', () => {});
+    return;
+  }
+
+  let container: Awaited<ReturnType<RedisContainer['start']>>;
+  let redis: Redis;
+  let runs: ReturnType<typeof createRunsStorage>;
+  let steps: ReturnType<typeof createStepsStorage>;
+  let events: ReturnType<typeof createEventsStorage>;
+  let hooks: ReturnType<typeof createHooksStorage>;
+  let streamer: ReturnType<typeof createStreamer>;
+
+  const keyPrefix = 'workflow:v5:';
+  const bytes = (...values: number[]) => new Uint8Array(values);
+
+  beforeAll(async () => {
+    container = await new RedisContainer('redis:7-alpine').start();
+    redis = new Redis(container.getConnectionUrl());
+    const config = { redis, keyPrefix };
+    runs = createRunsStorage(config);
+    steps = createStepsStorage(config);
+    events = createEventsStorage(config);
+    hooks = createHooksStorage(config);
+    streamer = createStreamer(config);
+  }, 120_000);
+
+  beforeEach(async () => {
+    const keys = await redis.keys(`${keyPrefix}*`);
+    if (keys.length > 0) await redis.del(...keys);
+  });
+
+  afterAll(async () => {
+    await streamer?.closeStreamer();
+    redis?.disconnect();
+    await container?.stop();
+  });
+
+  describeStorageContract(() => ({ events, runs, steps }));
+
+  async function startedRun(attributes?: Record<string, string>): Promise<WorkflowRun> {
+    const created = await events.create(null, {
+      eventType: 'run_created',
+      eventData: {
+        deploymentId: 'd',
+        workflowName: 'wf',
+        input: bytes(1),
+        ...(attributes ? { attributes, allowReservedAttributes: true as const } : {}),
+      },
+    });
+    const run = created.run;
+    if (!run) throw new Error('run_created returned no run');
+    await events.create(run.runId, { eventType: 'run_started' });
+    return run;
+  }
+
+  async function runningStep(runId: string, stepId: string): Promise<void> {
+    await events.create(runId, {
+      eventType: 'step_created',
+      correlationId: stepId,
+      eventData: { stepName: 's', input: bytes(2) },
+    });
+    await events.create(runId, { eventType: 'step_started', correlationId: stepId });
+  }
+
+  async function allEvents(runId: string): Promise<Event[]> {
+    return (await events.list({ runId, pagination: { limit: 1000 } })).data;
+  }
+
+  const hasData = (event: Event) => 'eventData' in event && event.eventData !== undefined;
+
+  it("omits the step input key under 'skip-step-inputs', not just its value", async () => {
+    const run = await startedRun();
+    await runningStep(run.runId, 'step_skip');
+    const page = await events.list({
+      runId: run.runId,
+      resolveData: 'skip-step-inputs',
+      pagination: { limit: 1000 },
+    });
+    const stepCreated = page.data.find((e) => e.eventType === 'step_created');
+    expect(stepCreated?.eventData).toEqual({ stepName: 's' });
+    expect(stepCreated?.eventData).not.toHaveProperty('input');
+  });
+
+  describe('dynamic workflow code', () => {
+    it('persists inline code on the run and keeps it out of the event log', async () => {
+      const created = await events.create(null, {
+        eventType: 'run_created',
+        eventData: {
+          deploymentId: 'd',
+          workflowName: 'wf',
+          input: bytes(1),
+          dynamicWorkflowCode: 'export default 1',
+        },
+      });
+      const runId = created.run?.runId ?? '';
+      expect(created.run?.dynamicWorkflowCode).toBe('export default 1');
+      expect((await runs.get(runId)).dynamicWorkflowCode).toBe('export default 1');
+      expect((await runs.get(runId, { resolveData: 'none' })).dynamicWorkflowCode).toBeUndefined();
+      const [runCreated] = await allEvents(runId);
+      expect(runCreated?.eventType).toBe('run_created');
+      expect(JSON.stringify(runCreated)).not.toContain('export default 1');
+    });
+
+    it('refuses a deferred code ref and a start hook it cannot honor', async () => {
+      const base = { deploymentId: 'd', workflowName: 'wf', input: bytes(1) };
+      await expect(
+        events.create(null, {
+          eventType: 'run_created',
+          eventData: { ...base, dynamicWorkflowCodeRef: 'ref' },
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        events.create(null, {
+          eventType: 'run_created',
+          eventData: { ...base, startHook: { token: 't' } },
+        }),
+      ).rejects.toMatchObject({ status: 400 });
+    });
+  });
+
+  describe('run lifecycle', () => {
+    it('refuses run_started on a finished run', async () => {
+      const run = await startedRun();
+      await events.create(run.runId, { eventType: 'run_cancelled' });
+      await expect(events.create(run.runId, { eventType: 'run_started' })).rejects.toMatchObject({
+        name: 'RunExpiredError',
+      });
+    });
+
+    it('releases hooks when the run finishes, in the same commit', async () => {
+      const run = await startedRun();
+      await events.create(run.runId, {
+        eventType: 'hook_created',
+        correlationId: 'hook-1',
+        eventData: { token: 'release-me' },
+      });
+      await events.create(run.runId, {
+        eventType: 'run_completed',
+        eventData: { output: bytes(3) },
+      });
+      await expect(hooks.getByToken('release-me')).rejects.toMatchObject({
+        name: 'HookNotFoundError',
+      });
+      // The token is free for another run.
+      const next = await startedRun();
+      const claimed = await events.create(next.runId, {
+        eventType: 'hook_created',
+        correlationId: 'hook-2',
+        eventData: { token: 'release-me' },
+      });
+      expect(claimed.hook?.token).toBe('release-me');
+    });
+
+    it('commits the terminal event with the status change', async () => {
+      const run = await startedRun();
+      const result = await events.create(run.runId, {
+        eventType: 'run_failed',
+        eventData: { error: bytes(4), errorCode: 'USER_ERROR' },
+      });
+      expect(result.run?.status).toBe('failed');
+      const log = await allEvents(run.runId);
+      expect(log.at(-1)?.eventId).toBe(result.event?.eventId);
+      expect(log.at(-1)?.eventType).toBe('run_failed');
+    });
+
+    it('refuses attr_set event data over the size limit', async () => {
+      const run = await startedRun();
+      const changes = Array.from({ length: 40 }, (_, i) => ({
+        key: `k${i}`,
+        value: 'v'.repeat(250),
+      }));
+      await expect(
+        events.create(run.runId, {
+          eventType: 'attr_set',
+          eventData: { writer: { type: 'workflow' }, changes },
+        }),
+      ).rejects.toMatchObject({ name: 'AttributeValidationError' });
+    });
+  });
+
+  describe('zero retention', () => {
+    it('purges user data at terminal and keeps run metadata', async () => {
+      const run = await startedRun({ $retention: '0' });
+      await runningStep(run.runId, 'a');
+      await events.create(run.runId, {
+        eventType: 'step_completed',
+        correlationId: 'a',
+        eventData: { result: bytes(5) },
+      });
+      await streamer.streams.write(run.runId, 'out', bytes(6, 6));
+      await streamer.streams.close(run.runId, 'out');
+
+      const finished = await events.create(run.runId, {
+        eventType: 'run_completed',
+        eventData: { output: bytes(7) },
+      });
+      // The response is the committed run, before the purge.
+      expect(finished.run?.status).toBe('completed');
+
+      const purged = await runs.get(run.runId);
+      expect(purged.status).toBe('completed');
+      expect(purged.workflowName).toBe('wf');
+      expect(purged.attributes).toEqual({ $retention: '0' });
+      expect(purged.input).toBeUndefined();
+      expect(purged.output).toBeUndefined();
+      expect(purged.expiredAt).toBeInstanceOf(Date);
+
+      const step = await steps.get(run.runId, 'a');
+      expect(step.status).toBe('completed');
+      expect(step.input).toBeUndefined();
+      expect(step.output).toBeUndefined();
+
+      const log = await allEvents(run.runId);
+      expect(log.map((e) => e.eventType)).toEqual([
+        'run_created',
+        'run_started',
+        'step_created',
+        'step_started',
+        'step_completed',
+        'run_completed',
+      ]);
+      expect(log.filter(hasData)).toEqual([]);
+      for (const event of log) {
+        expect(event.runId).toBe(run.runId);
+        expect(event.createdAt).toBeInstanceOf(Date);
+      }
+      expect(log[2]?.correlationId).toBe('a');
+      const one = await events.get(run.runId, log[4]?.eventId ?? '');
+      expect(one.eventType).toBe('step_completed');
+
+      // Stream entries survive so the stream still ends; their data does not.
+      const chunks = await streamer.streams.getChunks(run.runId, 'out');
+      expect(chunks.done).toBe(true);
+      expect(chunks.data.every((c) => c.data.byteLength === 0)).toBe(true);
+      // A write after the purge stores nothing, even on a stream still open.
+      await streamer.streams.write(run.runId, 'late', bytes(8));
+      expect(await redis.xlen(`${keyPrefix}stream:late`)).toBe(0);
+    });
+
+    it('never lets a late step write restore purged data', async () => {
+      const run = await startedRun({ $retention: '0' });
+      const ids = ['r0', 'r1', 'r2', 'r3', 'r4', 'r5'];
+      for (const id of [...ids, 'late']) await runningStep(run.runId, id);
+
+      await Promise.all([
+        events.create(run.runId, { eventType: 'run_completed', eventData: { output: bytes(1) } }),
+        ...ids.map((id) =>
+          events.create(run.runId, {
+            eventType: 'step_completed',
+            correlationId: id,
+            eventData: { result: bytes(9, 9) },
+          }),
+        ),
+      ]);
+      // And one after the purge is certainly done.
+      const late = await events.create(run.runId, {
+        eventType: 'step_completed',
+        correlationId: 'late',
+        eventData: { result: bytes(9, 9) },
+      });
+      expect(late.event?.eventType).toBe('step_completed');
+
+      for (const id of [...ids, 'late']) {
+        const step = await steps.get(run.runId, id);
+        expect(step.status).toBe('completed');
+        expect(step.output).toBeUndefined();
+        expect(step.input).toBeUndefined();
+      }
+      expect((await allEvents(run.runId)).filter(hasData)).toEqual([]);
+    });
+
+    it('keeps the data for a retention value it does not implement', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const run = await startedRun({ $retention: '7' });
+        await events.create(run.runId, {
+          eventType: 'run_completed',
+          eventData: { output: bytes(7) },
+        });
+        const kept = await runs.get(run.runId);
+        expect(kept.output).toBeInstanceOf(Uint8Array);
+        expect(kept.expiredAt).toBeUndefined();
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('keeping the data'));
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
+  describe('runs.deleteDataMany', () => {
+    const deleteData = (runIds: string[]) => {
+      if (!runs.deleteDataMany) throw new Error('runs.deleteDataMany is not implemented');
+      return runs.deleteDataMany({ runIds });
+    };
+
+    it('reports one outcome per run and purges only finished runs', async () => {
+      const finished = await startedRun();
+      await events.create(finished.runId, {
+        eventType: 'run_completed',
+        eventData: { output: bytes(1) },
+      });
+      const running = await startedRun();
+
+      const first = await deleteData([finished.runId, running.runId, 'wrun_missing']);
+      expect(first.results).toEqual([
+        { runId: finished.runId, outcome: 'deleted' },
+        { runId: running.runId, outcome: 'skipped', reason: 'run_not_terminal', status: 'running' },
+        { runId: 'wrun_missing', outcome: 'not_found' },
+      ]);
+      expect(first.summary).toMatchObject({ requested: 3, deleted: 1, skipped: 1, notFound: 1 });
+
+      const purged = await runs.get(finished.runId);
+      expect(purged.output).toBeUndefined();
+      expect((await allEvents(finished.runId)).filter(hasData)).toEqual([]);
+      expect((await runs.get(running.runId)).input).toBeInstanceOf(Uint8Array);
+
+      const again = await deleteData([finished.runId]);
+      expect(again.results).toEqual([{ runId: finished.runId, outcome: 'already_deleted' }]);
+      expect((await runs.get(finished.runId)).expiredAt).toEqual(purged.expiredAt);
+    });
+  });
+});
