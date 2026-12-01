@@ -14,6 +14,7 @@ import {
 } from '@workflow/errors';
 import type {
   EventsSubscribeOptions,
+  SnapshotMetadata,
   CreateEventParams,
   DeleteRunDataResult,
   DeleteRunsDataRequest,
@@ -45,6 +46,8 @@ import type {
 } from '@workflow/world';
 import {
   applyAttributeChanges,
+  decodeSnapshotEnvelope,
+  encodeSnapshotEnvelope,
   DeleteRunsDataRequestSchema,
   EventSchema,
   eventIdToSlot,
@@ -732,6 +735,106 @@ export function createStorage(
     return stepFromDoc(doc.data() as FirebaseFirestore.DocumentData);
   }
 
+  const SNAPSHOT_CHUNK_BYTES = 900_000;
+  const SNAPSHOT_CHUNKS_PER_BATCH = 4;
+
+  const snapshotRefs = (runId: string) => {
+    const runRef = firestore.collection('workflow_runs').doc(runId);
+    return {
+      runRef,
+      manifest: runRef.collection('snapshots').doc('current'),
+      chunks: runRef.collection('snapshot_chunks'),
+    };
+  };
+  const snapshotChunkId = (generation: string, index: number) =>
+    `${generation}_${String(index).padStart(6, '0')}`;
+
+  async function deleteRefs(refs: FirebaseFirestore.DocumentReference[]): Promise<void> {
+    for (let i = 0; i < refs.length; i += 500) {
+      const batch = firestore.batch();
+      for (const ref of refs.slice(i, i + 500)) batch.delete(ref);
+      await batch.commit();
+    }
+  }
+
+  /** Drop a run's snapshot: the manifest first, so readers miss, then every chunk. */
+  async function deleteSnapshotDocs(runId: string): Promise<void> {
+    const { manifest, chunks } = snapshotRefs(runId);
+    await manifest.delete();
+    await deleteRefs(await chunks.listDocuments());
+  }
+
+  async function saveSnapshot(
+    runId: string,
+    data: Uint8Array,
+    metadata: SnapshotMetadata,
+  ): Promise<void> {
+    const { runRef, manifest, chunks } = snapshotRefs(runId);
+    const runSnap = await runRef.get();
+    if (!runSnap.exists) throw new WorkflowRunNotFoundError(runId);
+    if (isTerminalWorkflowRunStatus(String(runSnap.data()?.status))) return;
+
+    // Chunks land under a fresh generation, then one transaction points the
+    // manifest at it, so a reader sees the old snapshot or the new, never a mix.
+    const envelope = encodeSnapshotEnvelope(metadata, data);
+    const generation = ulid();
+    const count = Math.max(1, Math.ceil(envelope.byteLength / SNAPSHOT_CHUNK_BYTES));
+    for (let from = 0; from < count; from += SNAPSHOT_CHUNKS_PER_BATCH) {
+      const batch = firestore.batch();
+      for (let index = from; index < Math.min(count, from + SNAPSHOT_CHUNKS_PER_BATCH); index++) {
+        const slice = envelope.subarray(
+          index * SNAPSHOT_CHUNK_BYTES,
+          (index + 1) * SNAPSHOT_CHUNK_BYTES,
+        );
+        batch.create(chunks.doc(snapshotChunkId(generation, index)), { data: Buffer.from(slice) });
+      }
+      await batch.commit();
+    }
+
+    const previous = await firestore.runTransaction(async (tx) => {
+      const [run, current] = await tx.getAll(runRef, manifest);
+      if (!run.exists || isTerminalWorkflowRunStatus(String(run.data()?.status))) {
+        return 'terminal' as const;
+      }
+      const old = current.data();
+      tx.set(manifest, { generation, count, bytes: envelope.byteLength });
+      return old ? { generation: String(old.generation), count: Number(old.count) } : null;
+    });
+    if (previous === 'terminal') {
+      await deleteRefs(
+        Array.from({ length: count }, (_, i) => chunks.doc(snapshotChunkId(generation, i))),
+      );
+      return;
+    }
+    if (previous) {
+      await deleteRefs(
+        Array.from({ length: previous.count }, (_, i) =>
+          chunks.doc(snapshotChunkId(previous.generation, i)),
+        ),
+      );
+    }
+  }
+
+  async function loadSnapshot(
+    runId: string,
+  ): Promise<{ data: Uint8Array; metadata: SnapshotMetadata } | null> {
+    const { manifest, chunks } = snapshotRefs(runId);
+    // A save may swap the generation and delete the old chunks mid-read: re-read the manifest.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const head = (await manifest.get()).data();
+      if (!head) return null;
+      const generation = String(head.generation);
+      const count = Number(head.count);
+      const snaps = await firestore.getAll(
+        ...Array.from({ length: count }, (_, i) => chunks.doc(snapshotChunkId(generation, i))),
+      );
+      if (snaps.some((snap) => !snap.exists)) continue;
+      const parts = snaps.map((snap) => snap.data()?.data as Uint8Array);
+      return decodeSnapshotEnvelope(new Uint8Array(Buffer.concat(parts)));
+    }
+    throw new Error(`Snapshot of run ${runId} kept changing or lost chunks during load`);
+  }
+
   /**
    * Internal: cleanup (delete) all hooks and waits for a run when it reaches
    * a terminal state, releasing hook tokens for reuse.
@@ -783,6 +886,7 @@ export function createStorage(
         });
       });
     }
+    await deleteSnapshotDocs(runId);
   }
 
   const PURGE_PAGE_SIZE = 200;
@@ -2567,6 +2671,11 @@ export function createStorage(
 
   return {
     resumePendingPurges,
+    experimental_snapshots: {
+      save: saveSnapshot,
+      load: loadSnapshot,
+      delete: deleteSnapshotDocs,
+    },
     runs: {
       async get(runId: string, params?: GetWorkflowRunParams) {
         const run = await getRun(runId);

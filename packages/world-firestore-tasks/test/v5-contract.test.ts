@@ -1021,6 +1021,121 @@ describe('stable v5 contract (Firestore integration)', () => {
     });
   });
 
+  describe('experimental_snapshots', () => {
+    const meta = (cursor: string | null) => ({
+      eventsCursor: cursor,
+      createdAt: new Date(1_700_000_000_000),
+    });
+    const bytes = (length: number, seed: number) =>
+      Uint8Array.from({ length }, (_, i) => (i * 31 + seed) % 251);
+    const chunkCount = async (runId: string) =>
+      (await firestore.collection('workflow_runs').doc(runId).collection('snapshot_chunks').get())
+        .size;
+
+    it('round trips bytes and metadata across several chunks', async () => {
+      const run = await createRun();
+      expect(await storage.experimental_snapshots!.load(run.runId)).toBeNull();
+      const data = bytes(2_500_000, 7);
+      await storage.experimental_snapshots!.save(
+        run.runId,
+        data,
+        meta('evnt_0000000000000000000000001'),
+      );
+      const loaded = await storage.experimental_snapshots!.load(run.runId);
+      expect(loaded?.metadata).toMatchObject({ eventsCursor: 'evnt_0000000000000000000000001' });
+      expect(Buffer.from(loaded?.data ?? []).equals(Buffer.from(data))).toBe(true);
+      expect(await chunkCount(run.runId)).toBe(3);
+    });
+
+    it('replaces the previous snapshot and removes its chunks', async () => {
+      const run = await createRun();
+      await storage.experimental_snapshots!.save(run.runId, bytes(1_900_000, 1), meta('a'));
+      await storage.experimental_snapshots!.save(run.runId, bytes(10, 2), meta('b'));
+      const loaded = await storage.experimental_snapshots!.load(run.runId);
+      expect(loaded?.metadata.eventsCursor).toBe('b');
+      expect(loaded?.data).toHaveLength(10);
+      expect(await chunkCount(run.runId)).toBe(1);
+    });
+
+    it('refuses a missing run, skips a terminal one and deletes idempotently', async () => {
+      await expect(
+        storage.experimental_snapshots!.save('wrun_missing', bytes(5, 1), meta(null)),
+      ).rejects.toSatisfy((err) => WorkflowRunNotFoundError.is(err));
+      const run = await createRun();
+      await storage.events.create(run.runId, { eventType: 'run_started' });
+      await storage.events.create(run.runId, {
+        eventType: 'run_completed',
+        eventData: { output: [] },
+      });
+      await storage.experimental_snapshots!.save(run.runId, bytes(5, 1), meta(null));
+      expect(await storage.experimental_snapshots!.load(run.runId)).toBeNull();
+      await storage.experimental_snapshots!.delete(run.runId);
+      await storage.experimental_snapshots!.delete(run.runId);
+    });
+
+    it('drops the snapshot when the run ends', async () => {
+      const run = await createRun();
+      await storage.events.create(run.runId, { eventType: 'run_started' });
+      await storage.experimental_snapshots!.save(run.runId, bytes(1_000_000, 3), meta('x'));
+      await storage.events.create(run.runId, {
+        eventType: 'run_failed',
+        eventData: { error: 'boom' },
+      });
+      expect(await storage.experimental_snapshots!.load(run.runId)).toBeNull();
+      expect(await chunkCount(run.runId)).toBe(0);
+    });
+
+    it('leaves nothing behind when the run ends between the chunks and the flip', async () => {
+      const run = await createRun();
+      await storage.events.create(run.runId, { eventType: 'run_started' });
+      let afterFirstBatch: (() => Promise<unknown>) | undefined = () =>
+        storage.events.create(run.runId, { eventType: 'run_completed', eventData: { output: [] } });
+      const racing = new Proxy(firestore, {
+        get(target, prop) {
+          const value: unknown = Reflect.get(target, prop, target);
+          if (prop !== 'batch' || typeof value !== 'function') {
+            return typeof value === 'function' ? value.bind(target) : value;
+          }
+          return () => {
+            const batch = value.call(target) as FirebaseFirestore.WriteBatch;
+            return new Proxy(batch, {
+              get(inner, name) {
+                const member: unknown = Reflect.get(inner, name, inner);
+                if (name !== 'commit') {
+                  return typeof member === 'function' ? member.bind(inner) : member;
+                }
+                return async () => {
+                  const result = await inner.commit();
+                  const hook = afterFirstBatch;
+                  afterFirstBatch = undefined;
+                  await hook?.();
+                  return result;
+                };
+              },
+            });
+          };
+        },
+      });
+      const racer = createStorage({ firestore: racing, deploymentId: 'v5-deployment' });
+      await racer.experimental_snapshots!.save(run.runId, bytes(2_000_000, 9), meta('r'));
+      expect(await storage.experimental_snapshots!.load(run.runId)).toBeNull();
+      expect(await chunkCount(run.runId)).toBe(0);
+    });
+
+    it('keeps one consistent snapshot under concurrent saves', async () => {
+      const run = await createRun();
+      await Promise.all(
+        [1, 2, 3, 4].map((n) =>
+          storage.experimental_snapshots!.save(run.runId, bytes(950_000 * n, n), meta(`m${n}`)),
+        ),
+      );
+      const loaded = await storage.experimental_snapshots!.load(run.runId);
+      const n = Number(loaded?.metadata.eventsCursor?.slice(1));
+      expect(Buffer.from(loaded?.data ?? []).equals(Buffer.from(bytes(950_000 * n, n)))).toBe(true);
+      expect(await chunkCount(run.runId)).toBe(Math.ceil((950_000 * n + 200) / 900_000));
+    });
+  });
+
   describe('runs.deleteDataMany', () => {
     it('reports each outcome and is idempotent', async () => {
       const running = await createRun();
