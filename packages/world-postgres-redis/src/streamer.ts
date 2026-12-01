@@ -226,14 +226,6 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
               return lastChunkId >= chunkId;
             };
 
-            const shouldApplyOffset = (): boolean => {
-              if (offset > 0) {
-                offset--;
-                return true;
-              }
-              return false;
-            };
-
             const enqueueChunkData = (msg: {
               id: string;
               data: Uint8Array;
@@ -250,7 +242,11 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
 
             function enqueue(msg: { id: string; data: Uint8Array; eof: boolean }) {
               if (closed || shouldSkipChunk(msg.id)) return;
-              if (shouldApplyOffset()) return;
+              if (!msg.eof && offset > 0) {
+                offset--;
+                lastChunkId = msg.id;
+                return;
+              }
               enqueueChunkData(msg);
             }
 
@@ -295,6 +291,9 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
             }, 1000);
             expiry.unref();
             cleanups.push(() => clearInterval(expiry));
+            if (offset < 0) {
+              offset = Math.max(0, chunks.filter((chunk) => !chunk.eof).length + offset);
+            }
             for (const chunk of [...chunks, ...(buffer ?? [])]) {
               enqueue(chunk);
             }

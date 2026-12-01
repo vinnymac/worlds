@@ -99,27 +99,7 @@ const DEFAULT_MAX_EVENTS_PER_RUN = 25_000;
 /** Only for legacy (pre-slot) runs; see {@link allocateEventId}. */
 const legacyEventUlid = monotonicFactory();
 
-/** How many positions one insert tries before giving up. Reached only when a
- * run takes concurrent writes faster than any of them can commit. */
-const SLOT_INSERT_MAX_ATTEMPTS = 40;
-/**
- * Collisions that retry the instant the conflicting writer settles.
- * `ON CONFLICT DO NOTHING` waits on the conflicting writer's transaction
- * before reporting the conflict, so a lost race has already waited for the
- * thing the next position depends on; sleeping on top adds nothing. The
- * backoff below covers writers that keep arriving while the loop spins.
- */
-const SLOT_INSERT_IMMEDIATE_ATTEMPTS = 8;
-const SLOT_INSERT_BASE_DELAY_MS = 2;
-const SLOT_INSERT_MAX_DELAY_MS = 40;
-
-/**
- * Isolation for every transaction an event insert can run inside. A collision
- * retry only terminates if it can see rows committed since the transaction
- * began; REPEATABLE READ and above re-read the original snapshot and loop to
- * the limit. READ COMMITTED is Postgres' default, so this pins the requirement
- * against databases whose default_transaction_isolation was raised.
- */
+// Each append reads the log after acquiring the slot marker lock.
 const SLOT_INSERT_TRANSACTION = { isolationLevel: 'read committed' } as const;
 
 export interface EventsStorageOptions {
@@ -214,52 +194,34 @@ interface InsertedEventRow {
   occurredAt: Date | null;
 }
 
-/**
- * Inserts one event row, retrying while the position it computed is taken.
- * The primary-key conflict is absorbed by `ON CONFLICT DO NOTHING` rather
- * than raised, so a lost race costs a retry instead of poisoning the
- * enclosing transaction. Every other unique violation still raises, which is
- * what lets callers translate a dedup conflict on
- * `workflow_events_entity_creation_unique`.
- *
- * Returns `undefined` only for a fixed string id (a legacy ULID, or the
- * reserved first slot), where a conflict is the caller's answer.
- */
+async function lockSlotMarker(db: DrizzleOrTx, runId: string): Promise<void> {
+  const [marker] = await db
+    .select({ runId: Schema.eventSlots.runId })
+    .from(Schema.eventSlots)
+    .where(eq(Schema.eventSlots.runId, runId))
+    .for('update');
+  if (!marker) throw new Error(`Missing event slot marker for run "${runId}"`);
+}
+
+// The marker serializes appends. The log determines the next slot.
 async function insertEventRow(
   db: DrizzleOrTx,
   values: EventInsertValues,
 ): Promise<InsertedEventRow | undefined> {
-  const allocates = typeof values.eventId !== 'string';
-  for (let attempt = 0; ; attempt++) {
-    const [row] = await db
-      .insert(Schema.events)
-      .values(values)
-      .onConflictDoNothing({ target: [Schema.events.runId, Schema.events.eventId] })
-      .returning({
-        eventId: Schema.events.eventId,
-        createdAt: Schema.events.createdAt,
-        occurredAt: Schema.events.occurredAt,
-      });
-    if (row) {
-      return row;
-    }
-    if (!allocates || attempt >= SLOT_INSERT_MAX_ATTEMPTS) {
-      if (!allocates) {
-        return undefined;
-      }
-      throw new WorkflowWorldError(
-        `Could not allocate an event slot for run "${values.runId}" after ${SLOT_INSERT_MAX_ATTEMPTS} attempts`,
-        { status: 503 },
-      );
-    }
-    if (attempt >= SLOT_INSERT_IMMEDIATE_ATTEMPTS) {
-      const delay = Math.min(
-        SLOT_INSERT_MAX_DELAY_MS,
-        SLOT_INSERT_BASE_DELAY_MS * 2 ** (attempt - SLOT_INSERT_IMMEDIATE_ATTEMPTS),
-      );
-      await new Promise((resolve) => setTimeout(resolve, Math.random() * delay));
-    }
+  if (typeof values.eventId !== 'string') await lockSlotMarker(db, values.runId);
+  const [row] = await db
+    .insert(Schema.events)
+    .values(values)
+    .onConflictDoNothing({ target: [Schema.events.runId, Schema.events.eventId] })
+    .returning({
+      eventId: Schema.events.eventId,
+      createdAt: Schema.events.createdAt,
+      occurredAt: Schema.events.occurredAt,
+    });
+  if (!row && typeof values.eventId !== 'string') {
+    throw new Error(`Event slot conflict after locking run "${values.runId}"`);
   }
+  return row;
 }
 
 /**
