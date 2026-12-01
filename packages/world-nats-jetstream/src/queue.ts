@@ -302,6 +302,11 @@ export function createQueue(
     const messageId = MessageId.parse(`msg_${generateMessageId()}`);
     const idempotencyKey = opts?.idempotencyKey ?? messageId;
 
+    if (
+      opts?.delaySeconds !== undefined &&
+      (!Number.isFinite(opts.delaySeconds) || opts.delaySeconds < 0)
+    )
+      throw new RangeError('Invalid queue delay');
     const delayMs = opts?.delaySeconds ? Math.max(0, opts.delaySeconds * 1000) : 0;
 
     const envelope: MessageEnvelope = {
@@ -571,6 +576,21 @@ export function createQueue(
     createQueueHandler,
     getDeploymentId,
     queue,
+    async queueBatch(name, messages) {
+      return Promise.all(
+        messages.map(async ({ message, opts }) => {
+          try {
+            return await queue(name, message, opts);
+          } catch (error) {
+            return {
+              messageId: null,
+              error: String(error),
+              retryable: !(error instanceof RangeError),
+            };
+          }
+        }),
+      );
+    },
     async start() {
       void startWorkers();
     },
