@@ -1,3 +1,4 @@
+import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
 import { GenericContainer, type StartedTestContainer } from 'testcontainers';
 import type { WorkflowRun, Step } from '@workflow/world';
 import {
@@ -37,6 +38,15 @@ describe('Storage (NATS JetStream integration)', () => {
   let world: ReturnType<typeof createWorld>;
   let natsUrl: string;
 
+  let peer: ReturnType<typeof createWorld>;
+  inBandFenceConformance({
+    name: 'JetStream',
+    events: () => world.events,
+    secondEvents: () => peer.events,
+    capabilities: () => world.capabilities,
+    newRunId: () => null,
+    atRunCreation: 1,
+  });
   describeStorageContract(() => world);
 
   it('refuses rate events without consuming a slot', async () => {
@@ -58,6 +68,7 @@ describe('Storage (NATS JetStream integration)', () => {
   async function createRun(workflowName = 'test-workflow'): Promise<WorkflowRun> {
     const result = await world.events.create(null, {
       eventType: 'run_created',
+      specVersion: 8,
       eventData: {
         deploymentId: 'test-deployment',
         workflowName,
@@ -88,10 +99,12 @@ describe('Storage (NATS JetStream integration)', () => {
     const port = container.getMappedPort(4222);
     natsUrl = `${host}:${port}`;
     world = createWorld({ nats: natsUrl, keyPrefix: 'test_' });
+    peer = createWorld({ nats: natsUrl, keyPrefix: 'test_' });
     await world.start();
   }, 120_000);
 
   afterAll(async () => {
+    await peer?.close();
     await world?.close();
     await container?.stop();
   });
