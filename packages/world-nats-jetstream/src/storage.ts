@@ -24,6 +24,7 @@ import type {
   ListWorkflowRunStepsParams,
   ListWorkflowRunsParams,
   PaginatedResponse,
+  EventsResolveData,
   ResolveData,
   RunCreatedEventRequest,
   Step,
@@ -35,7 +36,10 @@ import type {
 } from '@workflow/world';
 import {
   applyAttributeChanges,
+  entityResolveData,
+  validateAttributeEventDataSize,
   EventSchema,
+  type EventListResponse,
   eventIdToSlot,
   FIRST_EVENT_SLOT,
   HookSchema,
@@ -373,8 +377,11 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
 
       // If filtering by status, use the secondary index for a fast lookup
       if (params?.status) {
-        const prefix = `${params.status}.`;
-        candidateRunIds = await collectIndexKeys(runsByStatusBucket, prefix);
+        const statuses = Array.isArray(params.status) ? params.status : [params.status];
+        const matches = await Promise.all(
+          statuses.map((status) => collectIndexKeys(runsByStatusBucket, `${status}.`)),
+        );
+        candidateRunIds = [...new Set(matches.flat())];
       }
 
       const runs: (WorkflowRun | WorkflowRunWithoutData)[] = [];
@@ -390,7 +397,12 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
             const run = parse<WorkflowRun>(data);
 
             const nameMatches = !params?.workflowName || run.workflowName === params.workflowName;
-            if (nameMatches) {
+            if (
+              nameMatches &&
+              (Array.isArray(params?.status)
+                ? params.status.includes(run.status)
+                : params?.status === run.status)
+            ) {
               const parsed = WorkflowRunSchema.parse(compact(run));
               runs.push(filterRunData(parsed, resolveData));
             }
@@ -903,7 +915,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
   /** The full replay page returned on `run_started`, sorted in log order. */
   async function preloadAllEvents(
     runId: string,
-    resolveData: ResolveData,
+    resolveData: EventsResolveData,
   ): Promise<{ events: Event[]; cursor: string | null; hasMore: boolean }> {
     const eventsList = await loadEventsForRun(runId);
     eventsList.sort((a, b) => compareIds(a.eventId, b.eventId));
@@ -922,7 +934,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
   async function reportSkippedSlots(
     result: EventResult,
     askedForRaw: number,
-    resolveData: ResolveData,
+    resolveData: EventsResolveData,
   ): Promise<EventResult> {
     if (!result.event) {
       return result;
@@ -1010,7 +1022,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     runId: string,
     data: CreateEventRequest | RunCreatedEventRequest,
     currentRun: { status: string; specVersion?: number },
-    params?: { resolveData?: ResolveData },
+    params?: { resolveData?: EventsResolveData },
   ): Promise<EventResult> {
     await initBuckets();
     const resolveData = params?.resolveData ?? 'all';
@@ -1035,7 +1047,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
           const parsed = WorkflowRunSchema.parse(compact(updatedRun));
           return {
-            run: filterRunData(parsed, resolveData) as WorkflowRun,
+            run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun,
           };
         }
         return {};
@@ -1153,6 +1165,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           completedAt: undefined,
           startedAt: undefined,
           attributes: runInputData.attributes ?? {},
+          dynamicWorkflowCode: runInputData.dynamicWorkflowCode,
+          startHook: runInputData.startHook,
           encryptionPublicKey: runInputData.encryptionPublicKey,
           createdAt: now,
           updatedAt: now,
@@ -1166,6 +1180,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
             executionContext: runInputData.executionContext,
             attributes: runInputData.attributes,
             allowReservedAttributes: runInputData.allowReservedAttributes,
+            dynamicWorkflowCode: runInputData.dynamicWorkflowCode,
+            startHook: runInputData.startHook,
             encryptionPublicKey: runInputData.encryptionPublicKey,
           },
           runId: effectiveRunId,
@@ -1250,7 +1266,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
                 WorkflowRunSchema.parse(
                   compact(parse<WorkflowRun>(kvValueToString(fullRunEntry.value))),
                 ),
-                resolveData,
+                entityResolveData(resolveData),
               ) as WorkflowRun)
             : undefined,
           maxEvents: maxEventsPerRun,
@@ -1381,6 +1397,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         completedAt: undefined,
         startedAt: undefined,
         attributes: eventData.attributes ?? {},
+        dynamicWorkflowCode: eventData.dynamicWorkflowCode,
+        startHook: eventData.startHook,
         encryptionPublicKey: eventData.encryptionPublicKey,
         createdAt: now,
         updatedAt: now,
@@ -1659,13 +1677,13 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         // entirely when it is absent.
         if (params?.skipPreload) {
           return {
-            run: filterRunData(parsedRun, resolveData) as WorkflowRun,
+            run: filterRunData(parsedRun, entityResolveData(resolveData)) as WorkflowRun,
             maxEvents: maxEventsPerRun,
           };
         }
         const preloaded = await preloadAllEvents(effectiveRunId, resolveData);
         return {
-          run: filterRunData(parsedRun, resolveData) as WorkflowRun,
+          run: filterRunData(parsedRun, entityResolveData(resolveData)) as WorkflowRun,
           events: preloaded.events,
           cursor: preloaded.cursor,
           hasMore: preloaded.hasMore,
@@ -1705,13 +1723,13 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         const parsedRun = WorkflowRunSchema.parse(compact(result.value));
         if (params?.skipPreload) {
           return {
-            run: filterRunData(parsedRun, resolveData) as WorkflowRun,
+            run: filterRunData(parsedRun, entityResolveData(resolveData)) as WorkflowRun,
             maxEvents: maxEventsPerRun,
           };
         }
         const preloaded = await preloadAllEvents(effectiveRunId, resolveData);
         return {
-          run: filterRunData(parsedRun, resolveData) as WorkflowRun,
+          run: filterRunData(parsedRun, entityResolveData(resolveData)) as WorkflowRun,
           events: preloaded.events,
           cursor: preloaded.cursor,
           hasMore: preloaded.hasMore,
@@ -1820,6 +1838,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     // workflow-writer attr_set with a correlationId is deduplicated by an
     // atomic claim, so a replayed event cannot apply (or log) twice.
     if (data.eventType === 'attr_set') {
+      validateAttributeEventDataSize(data.eventData);
       const eventData = data.eventData;
       let claimed = false;
       for (let attempt = 0; ; attempt++) {
@@ -2178,7 +2197,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     };
   }
 
-  async function listEvents(params: ListEventsParams): Promise<PaginatedResponse<Event>> {
+  async function listEvents(params: ListEventsParams): Promise<EventListResponse> {
+    params.signal?.throwIfAborted();
     await initBuckets();
     const limit = params?.pagination?.limit ?? 100;
     const sortOrder = params.pagination?.sortOrder || 'asc';
@@ -2210,6 +2230,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         const parsed = EventSchema.parse(compact(v));
         return stripEventDataRefs(parsed, resolveData);
       }),
+      maxEvents: maxEventsPerRun,
       cursor: values.at(-1)?.eventId ?? null,
       hasMore,
     };

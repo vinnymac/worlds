@@ -1,4 +1,4 @@
-import { SPEC_VERSION_CURRENT, type Storage, type World } from '@workflow/world';
+import { mintedSpecVersion, SPEC_VERSION_CURRENT, type Storage, type World } from '@workflow/world';
 import { connect, type NatsConnection } from '@nats-io/transport-node';
 import { jetstream, type JetStreamClient } from '@nats-io/jetstream';
 import type { NatsJetStreamWorldConfig } from './config.js';
@@ -41,6 +41,9 @@ export function createWorld(
   getHealth(): WorkerHealth;
   compactTerminalRuns(): Promise<number>;
 } {
+  if (Number(process.env.WORKFLOW_SPEC_VERSION) > SPEC_VERSION_CURRENT) {
+    throw new Error(`This world supports Workflow spec versions through ${SPEC_VERSION_CURRENT}`);
+  }
   let nc: NatsConnection | undefined;
   let js: JetStreamClient | undefined;
   let connectionPromise: Promise<NatsConnection> | undefined;
@@ -75,7 +78,7 @@ export function createWorld(
     // Event ids are slot-numbered and allocated by the KV create() that
     // commits each event, so this World is current-spec compliant by
     // construction (no pre-assigned positions, no noop sealing needed).
-    specVersion: SPEC_VERSION_CURRENT,
+    specVersion: mintedSpecVersion(),
     ...storage,
     ...streamer,
     ...queue,

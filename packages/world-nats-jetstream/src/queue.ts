@@ -13,7 +13,7 @@ import type { KV } from '@nats-io/kv';
 import { Kvm } from '@nats-io/kv';
 import { monotonicFactory } from 'ulid';
 import { parse, stringify } from '@fantasticfour/shared';
-import { createWorkflowUrl } from '@workflow/utils';
+import { getQueueAuthKey, QUEUE_AUTH_HEADER, createWorkflowUrl } from '@workflow/utils';
 import type { NatsJetStreamWorldConfig } from './config.js';
 import { debug } from './util.js';
 
@@ -323,10 +323,20 @@ export function createQueue(
         const body = parse<unknown>(await req.text());
         const result = await handler(body, {
           attempt,
+          deliveryCount: Number(req.headers.get('x-vqs-delivery-count') ?? attempt),
+          createdAt: req.headers.has('x-vqs-created-at')
+            ? new Date(Number(req.headers.get('x-vqs-created-at')))
+            : undefined,
+          invocationStartedAt: Date.now(),
           queueName: reqQueueName,
           messageId: reqMessageId,
         });
-        if (result && typeof result.timeoutSeconds === 'number') {
+        if (
+          typeof result === 'object' &&
+          result !== null &&
+          'timeoutSeconds' in result &&
+          typeof result.timeoutSeconds === 'number'
+        ) {
           return Response.json({ timeoutSeconds: result.timeoutSeconds }, { status: 503 });
         }
         return Response.json({ ok: true });
@@ -336,7 +346,12 @@ export function createQueue(
     };
   };
 
-  async function dispatch(envelope: MessageEnvelope, attempt: number): Promise<Response> {
+  async function dispatch(
+    envelope: MessageEnvelope,
+    attempt: number,
+    deliveryCount: number,
+    createdAt: number,
+  ): Promise<Response> {
     const baseUrl = resolveBaseUrl(config);
     const url = createWorkflowUrl(baseUrl, { type: 'flow' });
     return fetch(url, {
@@ -346,6 +361,9 @@ export function createQueue(
         'x-vqs-queue-name': envelope.queueName,
         'x-vqs-message-id': envelope.messageId,
         'x-vqs-message-attempt': String(attempt),
+        [QUEUE_AUTH_HEADER]: getQueueAuthKey(),
+        'x-vqs-delivery-count': String(deliveryCount),
+        'x-vqs-created-at': String(createdAt),
       },
       body: stringify(envelope.message),
       signal: AbortSignal.timeout(httpTimeoutMs),
@@ -382,7 +400,12 @@ export function createQueue(
         }
       }
 
-      const response = await dispatch(envelope, attempt);
+      const response = await dispatch(
+        envelope,
+        attempt,
+        msg.info.deliveryCount,
+        msg.time.getTime(),
+      );
 
       if (response.ok) {
         msg.ack();
@@ -524,6 +547,7 @@ export function createQueue(
   }
 
   return {
+    queueAuthMode: 'loopback',
     createQueueHandler,
     getDeploymentId,
     queue,
