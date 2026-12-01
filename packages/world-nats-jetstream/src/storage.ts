@@ -1,3 +1,4 @@
+import { transferKeyPart, transferKey, driveTransfer, type Transfer } from './transfer.js';
 import { checkedStart, expired, rejectStart, type Candidate } from './start-hook.js';
 import { tokenIndex } from './token-index.js';
 import { finishRate, planRate, type RateIntent } from './rate.js';
@@ -8,6 +9,7 @@ import {
   InBandSupersededError,
   HookNotFoundError,
   HookConflictError,
+  HookForceClaimedError,
   RunExpiredError,
   RunNotSupportedError,
   TooEarlyError,
@@ -67,6 +69,7 @@ import {
   slotToEventId,
   mintedSpecVersion,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_RATE_LIMITS,
   StepSchema,
@@ -323,6 +326,8 @@ type Projection =
   | { target: 'hook'; token: string; hookRevision: number; tokenRevision?: number };
 
 export interface StoredEventShape {
+  transferId?: string;
+  reserved?: boolean;
   projection?: Projection;
   hookClaim?: string;
   seqInBand?: number;
@@ -1101,6 +1106,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
   let projectionsBucket: KV;
   let ratesBucket: KV;
   let admissions: KV;
+  let transferJournals: KV;
+  let hookIdentities: KV;
 
   // Memoized: a caller arriving mid-init must wait for every bucket, not
   // skip init because the first bucket variable is already assigned.
@@ -1137,6 +1144,10 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       eventCountsBucket = await new Kvm(jetstream).create(`${keyPrefix}event_counts`, {
         history: 1,
       });
+      hookIdentities = await new Kvm(jetstream).create(keyPrefix + 'hook_identities', {
+        history: 1,
+      });
+      transferJournals = await new Kvm(jetstream).create(keyPrefix + 'transfers', { history: 1 });
       admissions = await new Kvm(jetstream).create(keyPrefix + 'admissions', { history: 1 });
       ratesBucket = await new Kvm(jetstream).create(keyPrefix + 'rates', { history: 1 });
       projectionsBucket = await new Kvm(jetstream).create(keyPrefix + 'projections', {
@@ -1221,6 +1232,10 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     for (const entry of entries) {
       if (!entry) continue;
       const event = parse<Event & { rateIntent?: RateIntent }>(entry.string());
+      if ('transferId' in event) {
+        events.push(await get(runId, event.eventId));
+        continue;
+      }
       if (event.rateIntent) {
         await finishRate(eventsBucket, ratesBucket, entry, event.rateIntent, isWrongLastSequence);
         const completed = await getLiveEntry(eventsBucket, entry.key);
@@ -1426,7 +1441,21 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     }
   }
 
-  async function persistCreation(event: Event, ticket?: string) {
+  async function hookContext(runId: string) {
+    const row = await getLiveEntry(runsBucket, runId);
+    if (!row) throw new WorkflowRunNotFoundError(runId);
+    const owner = parse<WorkflowRun>(row.string());
+    return {
+      deploymentId: owner.deploymentId,
+      workflowName: owner.workflowName,
+      runSpecVersion: owner.specVersion,
+      encryptionPublicKey: owner.encryptionPublicKey,
+      nodeVersion: owner.executionContext?.nodeVersion,
+      workflowCoreVersion: owner.executionContext?.workflowCoreVersion,
+      traceCarrier: owner.executionContext?.traceCarrier,
+    };
+  }
+  async function persistCreation(event: Event, ticket?: string, context?: Hook['resumeContext']) {
     const { runId, createdAt, specVersion } = event;
     // An old helper may resume after a delete. A tombstone still owns the
     // initial revision, so replay never resurrects the entity.
@@ -1497,9 +1526,6 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         break;
       }
       case 'hook_created': {
-        const row = await getLiveEntry(runsBucket, runId);
-        if (!row) throw new WorkflowRunNotFoundError(runId);
-        const owner = parse<WorkflowRun>(row.string());
         const { token, metadata, isSystem, isWebhook, tokenRetentionUntil } = event.eventData;
         await insert(hooksBucket, event.correlationId, {
           runId,
@@ -1510,19 +1536,12 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           isSystem,
           isWebhook,
           tokenRetentionUntil,
+          claimedFrom: event.eventData.forceClaimedFrom,
           hookId: event.correlationId,
           ownerId: '',
           projectId: '',
           environment: '',
-          resumeContext: {
-            deploymentId: owner.deploymentId,
-            workflowName: owner.workflowName,
-            runSpecVersion: owner.specVersion,
-            encryptionPublicKey: owner.encryptionPublicKey,
-            nodeVersion: owner.executionContext?.nodeVersion,
-            workflowCoreVersion: owner.executionContext?.workflowCoreVersion,
-            traceCarrier: owner.executionContext?.traceCarrier,
-          },
+          resumeContext: context ?? (await hookContext(runId)),
         });
         await indexHook(runId, event.correlationId);
         const tokenEntry = await getLiveEntry(hooksTokenBucket, token);
@@ -1565,12 +1584,16 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     );
   }
 
-  async function applyProjection(stored: StoredEventShape, slot: number) {
+  async function applyProjection(
+    stored: StoredEventShape,
+    slot: number,
+    context?: Hook['resumeContext'],
+  ) {
     const projection = stored.projection;
     if (!projection) return;
     const { runId, correlationId } = stored;
     const event = EventSchema.parse(stored);
-    if (projection.target === 'creation') return persistCreation(event, stored.hookClaim);
+    if (projection.target === 'creation') return persistCreation(event, stored.hookClaim, context);
     if (projection.target === 'delivery') return;
     if (projection.target === 'wait') {
       if (!correlationId) throw new Error('Missing wait id');
@@ -1591,6 +1614,13 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       return;
     }
     if (projection.target === 'hook') {
+      if (event.eventType === 'hook_disposed' && event.eventData?.forceClaimedBy) {
+        await tryCreate(
+          creationClaimsBucket,
+          runId + '.' + correlationId + '.redirect',
+          stringify({ ...event.eventData.forceClaimedBy, token: projection.token }),
+        );
+      }
       if (!correlationId) throw new Error('Missing hook id in projection');
       const entry = await getLiveEntry(hooksBucket, correlationId);
       if (entry?.revision === projection.hookRevision) {
@@ -1650,9 +1680,46 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     }
   }
 
+  async function claimHookId(hookId: string, runId: string, token: string) {
+    const identity = stringify({ runId, token });
+    const existing = await hooksBucket.get(hookId);
+    if (existing) {
+      if (existing.operation !== 'PUT') return false;
+      const hook = parse<Hook>(existing.string());
+      if (hook.runId !== runId || hook.token !== token) return false;
+    }
+    if (await tryCreate(hookIdentities, hookId, identity)) return true;
+    return (await getLiveEntry(hookIdentities, hookId))?.string() === identity;
+  }
+  function drive(plan: Transfer) {
+    return driveTransfer(
+      {
+        journals: transferJournals,
+        events: eventsBucket,
+        tokens: hooksTokenBucket,
+        conflict: isWrongLastSequence,
+        project: applyProjection,
+      },
+      plan,
+    );
+  }
+  async function helpMatchingTransfers(filter: string) {
+    const keys: string[] = [];
+    for await (const key of await transferJournals.keys(filter)) keys.push(key);
+    for (const key of keys) {
+      const entry = await getLiveEntry(transferJournals, key);
+      if (entry) await drive(parse<Transfer>(entry.string()));
+    }
+  }
+  async function helpTransfer(runId: string) {
+    const part = transferKeyPart(runId);
+    await helpMatchingTransfers(part + '.*.*.*');
+    await helpMatchingTransfers('*.' + part + '.*.*');
+  }
   // Only a completely applied prefix advances the checkpoint. A new process
   // can finish the same slot using the revision guard on each entity.
   async function recover(runId: string) {
+    await helpTransfer(runId);
     const admission = await getLiveEntry(admissions, runId);
     const candidate = admission && parse<Candidate>(admission.string());
     if (candidate?.state === 'committing') {
@@ -1688,6 +1755,11 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       const entry = await getLiveEntry(eventsBucket, eventKey(runId, slotToEventId(next)));
       if (!entry) return next;
       const stored = parse<StoredEventShape & { payloadsPurged?: boolean }>(entry.string());
+      if (stored.reserved) {
+        await helpTransfer(runId);
+        continue;
+      }
+      if (stored.transferId) await helpTransfer(runId);
       if (stored.following && !stored.payloadsPurged) {
         const following = stored.following;
         if (following.runId !== runId || following.eventId !== slotToEventId(next + 1))
@@ -1723,6 +1795,13 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
   }
 
   async function createCreation(body: Omit<StoredEventShape, 'eventId'>, slot: number) {
+    if (body.eventType === 'run_created' && slot === 1) {
+      if (!(await tryCreate(admissions, body.runId, stringify({ state: 'ordinary' })))) {
+        const row = await getLiveEntry(admissions, body.runId);
+        if (!row || parse<Candidate>(row.string()).state !== 'ordinary')
+          rejectStart('token_mismatch');
+      }
+    }
     const claim =
       (body.eventType === 'run_created' ? '__run__' : body.correlationId) + '.' + body.eventType;
     const recorded = await getLiveEntry(creationClaimsBucket, body.runId + '.' + claim);
@@ -1739,13 +1818,6 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       if (outcome.type === 'exists') throw new EntityConflictError('Entity already created');
       await recover(body.runId);
       return EventSchema.parse(outcome.event);
-    }
-    if (body.eventType === 'run_created' && slot === 1) {
-      if (!(await tryCreate(admissions, body.runId, stringify({ state: 'ordinary' })))) {
-        const row = await getLiveEntry(admissions, body.runId);
-        if (!row || parse<Candidate>(row.string()).state !== 'ordinary')
-          rejectStart('token_mismatch');
-      }
     }
     const eventId = slotToEventId(slot);
     const stored = { ...body, eventId, projection: { target: 'creation' } };
@@ -1793,8 +1865,16 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
   async function recoverToken(token: string) {
     await initBuckets();
+    await helpMatchingTransfers('*.*.' + transferKeyPart(token) + '.*');
     const record = await getLiveEntry(hooksTokenBucket, token);
     if (!record) return;
+    if (record.string().startsWith('#')) {
+      const journal = await getLiveEntry(transferJournals, record.string().slice(1));
+      if (journal) await drive(parse<Transfer>(journal.string()));
+      else if ((await getLiveEntry(hooksTokenBucket, token))?.revision === record.revision)
+        throw new Error('Missing active transfer journal');
+      return;
+    }
     if (record.string().startsWith('!')) {
       await finishHookClaim(token, record);
       return;
@@ -1832,7 +1912,15 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       }
       return;
     }
-    const entity = await getLiveEntry(hooksBucket, record.string());
+    const entity = await hooksBucket.get(record.string());
+    if (entity && entity.operation !== 'PUT') {
+      try {
+        await hooksTokenBucket.delete(token, { previousSeq: record.revision });
+      } catch (error) {
+        if (!isWrongLastSequence(error)) throw error;
+      }
+      return;
+    }
     if (entity) {
       const hook = parse<Hook>(entity.string());
       if (hook.tokenRetentionUntil && +new Date(hook.tokenRetentionUntil) <= Date.now()) {
@@ -1879,6 +1967,27 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     let run: WorkflowRun | undefined;
     let step: Step | undefined;
     let wait: Wait | undefined;
+    if (
+      data.eventType === 'hook_received' ||
+      data.eventType === 'hook_disposed' ||
+      (data.eventType === 'hook_created' && data.eventData.force)
+    ) {
+      const redirect = await getLiveEntry(
+        creationClaimsBucket,
+        effectiveRunId + '.' + data.correlationId + '.redirect',
+      );
+      if (redirect) {
+        const next = parse<{ token: string; runId: string; hookId: string }>(redirect.string());
+        await recoverToken(next.token);
+        const resolved = await getLiveEntry(hooksTokenBucket, next.token);
+        const owner =
+          resolved &&
+          !/^[#$!]/.test(resolved.string()) &&
+          (await getLiveEntry(hooksBucket, resolved.string()));
+        const current = owner ? parse<Hook>(owner.string()) : next;
+        throw new HookForceClaimedError(next.token, current.runId, current.hookId);
+      }
+    }
     // Validation
     let currentRun: {
       status: string;
@@ -1924,7 +2033,13 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       const row = await getLiveEntry(admissions, effectiveRunId);
       const candidate = row && parse<Candidate>(row.string());
       if (!row || !candidate) {
-        if (nextSlot !== 1 || currentRun) rejectStart('ordinary_run');
+        if (
+          nextSlot !== 1 ||
+          currentRun ||
+          (await getLiveEntry(runsBucket, effectiveRunId)) ||
+          (await getLiveEntry(creationClaimsBucket, effectiveRunId + '.__run__.run_created'))
+        )
+          rejectStart('ordinary_run');
         await tryCreate(
           admissions,
           effectiveRunId,
@@ -1942,7 +2057,15 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         const existing = await getLiveEntry(runsBucket, effectiveRunId);
         if (!existing || nextSlot === 1) throw new LostProjectionSlot();
         const accepted = WorkflowRunSchema.parse(compact(parse<object>(existing.string())));
-        if (data.eventType === 'run_created' || isTerminalWorkflowRunStatus(accepted.status))
+        if (data.eventType === 'run_created')
+          return {
+            event: await get(effectiveRunId, slotToEventId(1), {
+              resolveData: entityResolveData(resolveData),
+            }),
+            run: accepted,
+            maxEvents: maxEventsPerRun,
+          };
+        if (isTerminalWorkflowRunStatus(accepted.status))
           return { run: accepted, maxEvents: maxEventsPerRun };
       } else {
         const input = data.eventData;
@@ -1954,6 +2077,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         );
         if (params?.inBand && data.eventType === 'run_started' && params.expectedSeqInBand !== 1)
           throw new InBandSupersededError('Invalid admission fence', { seq: 0, seqInBand: 0 });
+        if (!(await claimHookId(start.hookId, effectiveRunId, start.token))) rejectStart('invalid');
         const ticket = '$' + effectiveRunId;
         const stored: StoredEventShape = {
           eventType: 'run_created',
@@ -1989,7 +2113,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           let owner: string;
           if (holder.string().startsWith('$')) owner = holder.string().slice(1);
           else {
-            if (holder.string().startsWith('!')) throw new LostProjectionSlot();
+            if (/^[#!]/.test(holder.string())) throw new LostProjectionSlot();
             const hook = await getLiveEntry(hooksBucket, holder.string());
             if (!hook) throw new LostProjectionSlot();
             owner = parse<Hook>(hook.string()).runId;
@@ -2352,9 +2476,15 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       await recoverToken(token);
       const claim = effectiveRunId + '.' + hookId + '.hook_created';
       const claimed = await getLiveEntry(creationClaimsBucket, claim);
-      if (claimed && claimed.string() !== CLAIM_PENDING && claimed.string() !== CLAIM_HEALING)
+      if (claimed && claimed.string() !== CLAIM_PENDING && claimed.string() !== CLAIM_HEALING) {
+        const row = eventData.force && (await getLiveEntry(hooksBucket, hookId));
+        const prior = row && HookSchema.parse(compact(parse<object>(row.string())));
+        if (prior && prior.runId === effectiveRunId && prior.token === token && prior.claimedFrom)
+          return { hook: prior, event: await get(effectiveRunId, claimed.string()) };
         throw new EntityConflictError('Hook already created');
+      }
       const record = await getLiveEntry(hooksTokenBucket, token);
+      if (record?.string().startsWith('#')) throw new LostProjectionSlot();
       if (record?.string().startsWith('!')) {
         await finishHookClaim(token, record);
         throw new LostProjectionSlot();
@@ -2399,11 +2529,84 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
               hook: existing,
             };
           }
+          let forceRefusedReason: 'victim-spec-version' | undefined;
+          if (eventData.force) {
+            const same = existing.runId === effectiveRunId;
+            const victimSlot = same ? nextSlot : await recover(existing.runId);
+            const victimRow = await getLiveEntry(runsBucket, existing.runId);
+            if (!victimRow) throw new LostProjectionSlot();
+            const owner = parse<WorkflowRun>(victimRow.string());
+            const checked = await getLiveEntry(hooksBucket, existing.hookId);
+            if (checked?.revision !== holder.revision) throw new LostProjectionSlot();
+            if (
+              (owner.specVersion ?? 0) < SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM &&
+              !isTerminalWorkflowRunStatus(owner.status)
+            )
+              forceRefusedReason = 'victim-spec-version';
+            else {
+              if (!(await claimHookId(hookId, effectiveRunId, token)))
+                throw new EntityConflictError('Hook id belongs to another claim');
+              const origin = {
+                runId: owner.runId,
+                hookId: existing.hookId,
+                ...(!isTerminalWorkflowRunStatus(owner.status) && {
+                  workflowName: owner.workflowName,
+                  deploymentId: owner.deploymentId,
+                  runSpecVersion: owner.specVersion,
+                }),
+              };
+              const winner: StoredEventShape = {
+                ...body,
+                eventId: slotToEventId(nextSlot + (same ? 1 : 0)),
+                eventData: { ...eventData, forceClaimedFrom: origin },
+                projection: { target: 'creation' },
+              };
+              const victim: StoredEventShape = {
+                eventType: 'hook_disposed',
+                runId: owner.runId,
+                eventId: slotToEventId(victimSlot),
+                createdAt: now,
+                specVersion: owner.specVersion ?? SPEC_VERSION_CURRENT,
+                seqInBand: await inBandCount(owner.runId, victimSlot - 1),
+                correlationId: existing.hookId,
+                eventData: { token, forceClaimedBy: { runId: effectiveRunId, hookId } },
+                projection: { target: 'hook', token, hookRevision: holder.revision },
+              };
+              EventSchema.parse(victim);
+              EventSchema.parse(winner);
+              const plan: Transfer = {
+                id: ulid(),
+                token,
+                revision: record.revision,
+                oldHook: existing.hookId,
+                newHook: hookId,
+                winner,
+                victim,
+                winnerCounter: priorCount,
+                context: await hookContext(effectiveRunId),
+                terminalVictim: isTerminalWorkflowRunStatus(owner.status),
+              };
+              await transferJournals.create(transferKey(plan), stringify(plan));
+              await drive(plan);
+              const actual = await getLiveEntry(hooksBucket, hookId);
+              const result = actual && HookSchema.parse(compact(parse<object>(actual.string())));
+              if (
+                !result ||
+                result.runId !== effectiveRunId ||
+                result.token !== token ||
+                !result.claimedFrom
+              )
+                throw new LostProjectionSlot();
+              const journal = await getLiveEntry(creationClaimsBucket, claim);
+              if (!journal) throw new LostProjectionSlot();
+              return { event: await get(effectiveRunId, journal.string()), hook: result };
+            }
+          }
           const stored = {
             ...body,
             eventId: slotToEventId(nextSlot),
             eventType: 'hook_conflict',
-            eventData: { token, conflictingRunId: existing.runId },
+            eventData: { token, conflictingRunId: existing.runId, forceRefusedReason },
           };
           if (
             !(await tryCreate(
@@ -2425,6 +2628,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         hookClaim: ulid(),
         projection: { target: 'creation' },
       };
+      if (!(await claimHookId(hookId, effectiveRunId, token)))
+        throw new EntityConflictError('Hook id belongs to another claim');
       const encoded = '!' + stringify(stored);
       try {
         if (record) await hooksTokenBucket.update(token, encoded, record.revision);
@@ -2845,7 +3050,14 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         status: 404,
       });
     }
-    const saved = parse<StoredEventShape>(entry.string());
+    let saved = parse<StoredEventShape>(entry.string());
+    if (saved.transferId) {
+      await helpTransfer(runId);
+      entry = await getLiveEntry(eventsBucket, entry.key);
+      if (!entry) throw new WorkflowWorldError('Transfer event disappeared', { status: 503 });
+      saved = parse<StoredEventShape>(entry.string());
+      if (saved.reserved) throw new WorkflowWorldError('Transfer still pending', { status: 503 });
+    }
     if (saved.rateIntent) {
       await finishRate(eventsBucket, ratesBucket, entry, saved.rateIntent, isWrongLastSequence);
       entry = await getLiveEntry(eventsBucket, entry.key);
@@ -3111,6 +3323,7 @@ export function createHooksStorage(config: NatsStorageConfig): Storage['hooks'] 
         throw new HookNotFoundError(token);
       }
       const hookId = kvValueToString(entry.value);
+      if (/^[#!]/.test(hookId)) return this.getByToken(token, params);
       if (hookId.startsWith('$')) throw new HookNotFoundError(token);
       return this.get(hookId, params);
     },
@@ -3239,6 +3452,20 @@ export async function compactTerminalRuns(config: NatsStorageConfig): Promise<nu
 
         if (!run.completedAt || run.completedAt.getTime() >= cutoff) continue;
 
+        const hookIds = await collectIndexKeys(hooksByRunBucket, `${runId}.`);
+        let retained = false;
+        for (const id of hookIds) {
+          const entry = await getLiveEntry(hooksBucket, id);
+          const hook = entry && parse<Hook>(entry.string());
+          if (
+            hook?.runId === runId &&
+            hook.tokenRetentionUntil &&
+            +new Date(hook.tokenRetentionUntil) > Date.now()
+          )
+            retained = true;
+        }
+        if (retained) continue;
+
         // Delete associated steps
         const stepIds = await collectIndexKeys(stepsByRunBucket, `${runId}.`);
         for (const stepId of stepIds) {
@@ -3255,7 +3482,6 @@ export async function compactTerminalRuns(config: NatsStorageConfig): Promise<nu
         }
 
         // Delete associated hooks
-        const hookIds = await collectIndexKeys(hooksByRunBucket, `${runId}.`);
         for (const hookId of hookIds) {
           try {
             const hookEntry = await getLiveEntry(hooksBucket, hookId);
@@ -3263,7 +3489,9 @@ export async function compactTerminalRuns(config: NatsStorageConfig): Promise<nu
               const hookData = kvValueToString(hookEntry.value);
               const hook = parse<Hook>(hookData);
               try {
-                await hooksTokenBucket.delete(hook.token);
+                const owner = await getLiveEntry(hooksTokenBucket, hook.token);
+                if (owner?.string() === hookId)
+                  await hooksTokenBucket.delete(hook.token, { previousSeq: owner.revision });
               } catch {
                 /* noop */
               }

@@ -94,7 +94,12 @@ export function createWorld(
     // Event ids are slot-numbered and allocated by the KV create() that
     // commits each event, so this World is current-spec compliant by
     // construction (no pre-assigned positions, no noop sealing needed).
-    capabilities: { inBandFence: true, rateLimits: true, atomicStartHook: { active: true } },
+    capabilities: {
+      inBandFence: true,
+      rateLimits: true,
+      atomicStartHook: { active: true },
+      hookForceClaim: true,
+    },
     specVersion: mintedSpecVersion(process.env, { inBandFence: true, rateLimits: true }),
     ...storage,
     streams: streamer.streams,
