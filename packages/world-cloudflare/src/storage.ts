@@ -1,3 +1,4 @@
+import type { HookPointer } from './token.js';
 import {
   EntityConflictError,
   HookNotFoundError,
@@ -66,6 +67,9 @@ function resolveEvent(event: Event, mode: EventsResolveData): Event {
 }
 
 export interface WorkflowRunDOStub {
+  getHookPointer(): Promise<HookPointer | undefined | null>;
+  setHookPointer(pointer: HookPointer): Promise<void>;
+  releaseHookPointer(runId: string, token: string): Promise<void>;
   pendingHookReleases(): Promise<Array<{ hookId: string; token: string }>>;
   finishHookRelease(hookId: string): Promise<void>;
   purgeData(runId: string): Promise<DeleteRunDataResult>;
@@ -212,6 +216,8 @@ function throwOutcomeError(
       throw new WorkflowWorldError(outcome.message, { status: 404 });
     case 'TOO_EARLY':
       throw new TooEarlyError(outcome.message, { retryAfter: outcome.retryAfterSeconds });
+    case 'UNSUPPORTED_CODE_REF':
+      throw new WorkflowWorldError(outcome.message, { status: 422 });
     case 'VALUE_TOO_LARGE':
       throw new RangeError(outcome.message);
     case 'ATTRIBUTE_INVALID':
@@ -431,6 +437,10 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
               effectiveRunId,
               released.hookId,
             );
+            await getRunDO('hook-id:' + released.hookId).releaseHookPointer(
+              effectiveRunId,
+              released.token,
+            );
             await env.WORKFLOW_INDEX.delete('hookid:' + released.hookId);
             await stub.finishHookRelease(released.hookId);
           }
@@ -638,13 +648,12 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
 
     hooks: {
       async get(hookId: string, params?: GetHookParams) {
-        const raw = await env.WORKFLOW_INDEX.get(`hookid:${hookId}`);
-
-        if (!raw) {
-          throw new HookNotFoundError(hookId);
+        let pointer = await getRunDO('hook-id:' + hookId).getHookPointer();
+        if (pointer === undefined) {
+          const legacy = await env.WORKFLOW_INDEX.get('hookid:' + hookId);
+          pointer = legacy && legacy.length > 0 ? parse<HookPointer>(legacy) : null;
         }
-
-        const pointer = parse<Pick<Hook, 'token' | 'runId'>>(raw);
+        if (!pointer) throw new HookNotFoundError(hookId);
         const hook = await getRunDO('token:' + pointer.token).getTokenHook(pointer.token);
         if (!hook || hook.hookId !== hookId || hook.runId !== pointer.runId)
           throw new HookNotFoundError(hookId);

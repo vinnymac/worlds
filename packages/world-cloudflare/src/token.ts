@@ -1,7 +1,9 @@
-import { parse, stringify } from '@fantasticfour/shared';
+import { parse } from '@fantasticfour/shared';
 import type { Hook } from '@workflow/world';
 import type { ApplyEventRequest, EventStore } from './apply-event.js';
 import type { CloudflareStorageConfig } from './storage.js';
+
+export type HookPointer = Pick<Hook, 'token' | 'hookId' | 'runId'>;
 
 // The caller serializes all operations on the token's object, including
 // external RPC. A durable pending request repairs a crash between objects.
@@ -17,9 +19,17 @@ export function tokenCoordinator(
     const outcome = await apply({ ...request, tokenHolder: null });
     if (outcome.ok && outcome.hookToIndex) {
       const { runId, hookId, token } = outcome.hookToIndex;
-      await env.WORKFLOW_INDEX.put('hookid:' + hookId, stringify({ runId, hookId, token }));
+      await env.WORKFLOW_DB.get(env.WORKFLOW_DB.idFromName('hook-id:' + hookId)).setHookPointer({
+        runId,
+        hookId,
+        token,
+      });
     }
-    await store.put('owner', outcome.ok ? (outcome.hookToIndex ?? null) : null);
+    const hook = outcome.ok && outcome.hookToIndex;
+    await store.put(
+      'owner',
+      hook ? { hookId: hook.hookId, runId: hook.runId, token: hook.token } : null,
+    );
     await store.delete('pending');
     return outcome;
   }

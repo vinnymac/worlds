@@ -1,4 +1,4 @@
-import { tokenCoordinator } from './token.js';
+import { tokenCoordinator, type HookPointer } from './token.js';
 import type { CloudflareStorageConfig } from './storage.js';
 /**
  * Test mocks for Node.js environment.
@@ -193,6 +193,20 @@ class MockWorkflowRunDOStub {
   async getRun(): Promise<WorkflowRun | null> {
     const run = await this.store.get<WorkflowRun>('run');
     return run ?? null;
+  }
+
+  async getHookPointer() {
+    return await this.store.get<HookPointer | null>('pointer');
+  }
+  async setHookPointer(pointer: HookPointer) {
+    await this.store.put('pointer', pointer);
+  }
+  async releaseHookPointer(runId: string, token: string) {
+    await this.serialize(async () => {
+      const pointer = await this.store.get<HookPointer | null>('pointer');
+      if (pointer === undefined || (pointer?.runId === runId && pointer.token === token))
+        await this.store.put('pointer', null);
+    });
   }
 
   async getHook(hookId: string): Promise<Hook | null> {
