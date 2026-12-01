@@ -80,6 +80,16 @@ describe('Storage (NATS JetStream integration)', () => {
     await container?.stop();
   });
 
+  it('wakes a terminal status reader and respects an empty timeout', async () => {
+    const run = await createRun();
+    expect((await world.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 0 })).status).toBe(
+      'pending',
+    );
+    const waiting = world.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 2000 });
+    await world.events.create(run.runId, { eventType: 'run_cancelled' });
+    expect((await waiting).status).toBe('cancelled');
+  });
+
   it('purges retained KV revisions, streams and late step results', async () => {
     const { run } = await world.events.create(null, {
       eventType: 'run_created',
