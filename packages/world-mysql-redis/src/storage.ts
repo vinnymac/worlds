@@ -44,7 +44,9 @@ import {
   AttributeValidationError,
   EVENT_ID_BODY_LENGTH,
   EVENT_ID_PREFIX,
+  decodeSnapshotEnvelope,
   DeleteRunsDataRequestSchema,
+  encodeSnapshotEnvelope,
   EventSchema,
   entityResolveData,
   eventIdToSlot,
@@ -437,6 +439,7 @@ async function purgeRunData(drizzle: Drizzle, runId: string): Promise<DeleteRunD
       .update(schema.streams)
       .set({ chunkData: Buffer.alloc(0) })
       .where(eq(schema.streams.runId, runId));
+    await tx.delete(schema.snapshots).where(eq(schema.snapshots.runId, runId));
     await tx.delete(schema.streamWriteLocks).where(eq(schema.streamWriteLocks.runId, runId));
     await tx.delete(schema.pendingPurges).where(eq(schema.pendingPurges.runId, runId));
     return { runId, outcome: run.expiredAt ? 'already_deleted' : 'deleted' };
@@ -569,6 +572,42 @@ function ownerRunIsTerminalSubquery(drizzle: Drizzle) {
         inArray(schema.runs.status, [...TERMINAL_WORKFLOW_RUN_STATUSES]),
       ),
     );
+}
+
+export function createSnapshotsStorage(
+  drizzle: Drizzle,
+): NonNullable<Storage['experimental_snapshots']> {
+  const { runs, snapshots } = schema;
+  return {
+    async save(runId, data, metadata) {
+      const envelope = Buffer.from(encodeSnapshotEnvelope(metadata, data));
+      await drizzle.transaction(async (tx) => {
+        const [run] = await tx
+          .select({ status: runs.status })
+          .from(runs)
+          .where(eq(runs.runId, runId))
+          .for('share');
+        if (!run) throw new WorkflowRunNotFoundError(runId);
+        if (isTerminalWorkflowRunStatus(run.status)) return;
+        await tx
+          .insert(snapshots)
+          .values({ runId, data: envelope })
+          .onDuplicateKeyUpdate({ set: { data: envelope } });
+      }, SLOT_INSERT_TRANSACTION);
+    },
+    async load(runId) {
+      const [snapshot] = await drizzle
+        .select({ data: snapshots.data })
+        .from(snapshots)
+        .where(eq(snapshots.runId, runId));
+      if (!snapshot) return null;
+      const { buffer, byteOffset, byteLength } = snapshot.data;
+      return decodeSnapshotEnvelope(new Uint8Array(buffer, byteOffset, byteLength));
+    },
+    async delete(runId) {
+      await drizzle.delete(snapshots).where(eq(snapshots.runId, runId));
+    },
+  };
 }
 
 export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
@@ -1672,6 +1711,7 @@ export function createEventsStorage(
         await tx
           .delete(schema.hooks)
           .where(and(eq(schema.hooks.runId, effectiveRunId), hookRetentionEnded));
+        await tx.delete(schema.snapshots).where(eq(schema.snapshots.runId, effectiveRunId));
         await tx.delete(schema.waits).where(eq(schema.waits.runId, effectiveRunId));
         if (purge) {
           await tx.insert(schema.pendingPurges).values({ runId: effectiveRunId });
@@ -2837,6 +2877,7 @@ export function createStepsStorage(drizzle: Drizzle): Storage['steps'] {
 export function createStorage(drizzle: Drizzle, options: EventsStorageOptions = {}): Storage {
   return {
     runs: createRunsStorage(drizzle),
+    experimental_snapshots: createSnapshotsStorage(drizzle),
     events: createEventsStorage(drizzle, options),
     hooks: createHooksStorage(drizzle),
     steps: createStepsStorage(drizzle),

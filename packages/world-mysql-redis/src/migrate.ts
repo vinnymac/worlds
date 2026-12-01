@@ -25,6 +25,7 @@ export const MIGRATION_FILES = [
   '0011_in_band_fences.sql',
   '0012_event_timestamp_precision.sql',
   '0013_stream_write_locks.sql',
+  '0014_snapshots.sql',
 ];
 
 /**
