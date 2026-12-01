@@ -1,5 +1,9 @@
-import type { Storage, World } from '@workflow/world';
-import { SPEC_VERSION_CURRENT } from '@workflow/world';
+import type { Storage, World, WorldCapabilities } from '@workflow/world';
+import {
+  mintedSpecVersion,
+  SPEC_VERSION_ENV_VAR,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+} from '@workflow/world';
 import { Redis } from '@upstash/redis';
 import type { UpstashWorldConfig } from './config.js';
 import { createQueue } from './queue.js';
@@ -12,8 +16,13 @@ import {
 import { createStreamer } from './streamer.js';
 import { instrumentRedis } from './util.js';
 
-function createStorage(redis: Redis, keyPrefix: string, maxEventsPerRun?: number): Storage {
-  const config = { redis, keyPrefix, maxEventsPerRun };
+function createStorage(
+  redis: Redis,
+  keyPrefix: string,
+  specVersion: number,
+  maxEventsPerRun?: number,
+): Storage {
+  const config = { redis, keyPrefix, specVersion, maxEventsPerRun };
   return {
     runs: createRunsStorage(config),
     events: createEventsStorage(config),
@@ -21,6 +30,30 @@ function createStorage(redis: Redis, keyPrefix: string, maxEventsPerRun?: number
     steps: createStepsStorage(config),
   };
 }
+
+/**
+ * `mintedSpecVersion` falls back to the current spec with a warning when a
+ * newer one is requested without the fence it needs; refuse loudly instead.
+ */
+function specVersionFor(env: Record<string, string | undefined>) {
+  const requested = env[SPEC_VERSION_ENV_VAR]?.trim();
+  if (
+    requested &&
+    /^\d+$/.test(requested) &&
+    Number(requested) >= SPEC_VERSION_SINGLE_ORCHESTRATOR
+  ) {
+    throw new Error(
+      `${SPEC_VERSION_ENV_VAR}=${requested} is not supported by @fantasticfour/world-upstash: spec ${SPEC_VERSION_SINGLE_ORCHESTRATOR} and later need the in-band writer fence, which this World does not implement.`,
+    );
+  }
+  return mintedSpecVersion(env);
+}
+
+/** Only what this World enforces; every absent capability fails closed. */
+const capabilities: WorldCapabilities = {
+  // run_created and the resilient run_started store the code on the run.
+  dynamicWorkflowCode: true,
+};
 
 export function createWorld(config: UpstashWorldConfig = {}): World {
   const redisUrl = config.redisUrl || process.env.UPSTASH_REDIS_REST_URL;
@@ -54,15 +87,16 @@ export function createWorld(config: UpstashWorldConfig = {}): World {
     loopbackConcurrency: config.loopbackConcurrency,
   });
 
-  const storage = createStorage(storageRedis, keyPrefix, config.maxEventsPerRun);
+  const specVersion = specVersionFor(process.env);
+  const storage = createStorage(storageRedis, keyPrefix, specVersion, config.maxEventsPerRun);
   const streamer = createStreamer({ redis: streamerRedis, keyPrefix });
 
   return {
     // Event ids are slot-numbered and allocated at the commit inside the Lua
-    // scripts, so this World is current-spec compliant by construction. The
-    // queue transport uses the tagged-JSON codec, so Uint8Array payloads
-    // survive.
-    specVersion: SPEC_VERSION_CURRENT,
+    // scripts. The queue transport uses the tagged-JSON codec, so Uint8Array
+    // payloads survive.
+    specVersion,
+    capabilities,
     ...storage,
     ...streamer,
     ...queue,

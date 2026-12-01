@@ -54,6 +54,26 @@ async function readClosedFlag(redis: Redis, closedKey: string): Promise<boolean>
 }
 
 /**
+ * Append chunks and index the stream under its run on the first write, in
+ * one request. Chunks for a run whose data retention purged it are dropped:
+ * the purge blanked what was there, and a late write must not restore data.
+ *
+ * KEYS[1] = chunks list, KEYS[2] = streams by run set, KEYS[3] = run expiry marker
+ * ARGV[1] = stream name, ARGV[2..] = encoded chunks
+ * Returns the list length, or -1 when the chunks were dropped.
+ */
+const LUA_PUSH_CHUNKS = `
+  if redis.call('EXISTS', KEYS[3]) == 1 then
+    return -1
+  end
+  local length = redis.call('RPUSH', KEYS[1], unpack(ARGV, 2))
+  if length == #ARGV - 1 then
+    redis.call('SADD', KEYS[2], ARGV[1])
+  end
+  return length
+`;
+
+/**
  * Create a streamer for Upstash world using Redis lists as storage.
  *
  * Because Upstash Redis is HTTP-based, there is no long-lived connection for
@@ -71,15 +91,17 @@ export function createStreamer(config: UpstashStreamerConfig): Streamer {
     `${keyPrefix}stream:${runId}:${name}:closed`;
   const streamsByRunKey = (runId: string) => `${keyPrefix}streams:by_run:${runId}`;
 
-  /** RPUSH chunks and index the stream under its run on the first write.
-   * Gating the SADD on the first chunk keeps the steady-state cost at one
-   * billed request per write. */
+  const runExpiredKey = (runId: string) => `${keyPrefix}run_expired:${runId}`;
+
+  /** One billed request per write; see {@link LUA_PUSH_CHUNKS}. */
   async function pushChunks(runId: string, name: string, chunks: (string | Uint8Array)[]) {
-    const key = streamChunksKey(runId, name);
-    const [first, ...rest] = chunks.map(encodeChunk);
-    const length = await redis.rpush(key, first, ...rest);
-    if (length === chunks.length) {
-      await redis.sadd(streamsByRunKey(runId), name);
+    const length = await redis.eval<string[], number>(
+      LUA_PUSH_CHUNKS,
+      [streamChunksKey(runId, name), streamsByRunKey(runId), runExpiredKey(runId)],
+      [name, ...chunks.map(encodeChunk)],
+    );
+    if (length === -1) {
+      debug(`dropped ${chunks.length} chunk(s) for purged run ${runId} stream ${name}`);
     }
   }
 

@@ -10,7 +10,7 @@
  *     with a named non-2xx error instead of being ACKed and dropped.
  */
 import type { MessageId, QueuePayload, QueuePrefix, ValidQueueName } from '@workflow/world';
-import { SPEC_VERSION_CURRENT } from '@workflow/world';
+import { SPEC_VERSION_MAX_SUPPORTED } from '@workflow/world';
 import { Client } from '@upstash/qstash';
 import { RedisContainer } from '@testcontainers/redis';
 import { Redis } from '@upstash/redis';
@@ -162,7 +162,7 @@ describe('v5 hardening regressions', () => {
       // the raw client so the tagged-JSON codec round-trips.
       const runKey = `${keyPrefix}run:${run.runId}`;
       const stored = parse<Record<string, unknown>>(String(await rawRedis.get(runKey)));
-      stored.specVersion = SPEC_VERSION_CURRENT + 1;
+      stored.specVersion = SPEC_VERSION_MAX_SUPPORTED + 1;
       await rawRedis.set(runKey, stringify(stored));
 
       await expect(
@@ -187,7 +187,7 @@ describe('v5 hardening regressions', () => {
       );
       expect(result.events).toBeDefined();
       expect(result.events!.map((e) => e.eventType)).toEqual(['run_created']);
-      expect(result.cursor).toBeNull();
+      expect(result.cursor).toBe(result.events![0]!.eventId);
       expect(result.hasMore).toBe(false);
     });
   });

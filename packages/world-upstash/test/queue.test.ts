@@ -376,9 +376,10 @@ describe('queueAuthMode', () => {
       nextSigningKey: 'next',
     });
     const handler = vi.fn(async () => undefined);
-    const response = await queue.createQueueHandler(QUEUE_PREFIX, handler)(
-      deliveryRequest(stringify({ queueName: QUEUE_NAME, payload: {}, messageId: 'wmsg_1' })),
-    );
+    const response = await queue.createQueueHandler(
+      QUEUE_PREFIX,
+      handler,
+    )(deliveryRequest(stringify({ queueName: QUEUE_NAME, payload: {}, messageId: 'wmsg_1' })));
     expect(response.status).toBe(401);
     expect(handler).not.toHaveBeenCalled();
   });
