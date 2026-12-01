@@ -124,7 +124,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (method === 'POST' && segments[0] === 'hooks' && segments.length === 2) {
     const hook = await getHookByToken(decodeURIComponent(segments[1]));
     const payload = JSON.parse((await readBody(req)).toString('utf8')) as Record<string, unknown>;
-    const { runId } = await resumeHook(hook.token, { ...payload, metadata: hook.metadata });
+    const { runId } = await resumeHook(hook.token, { ...payload, metadata: await hook.metadata });
     json(res, 200, { runId, hookId: hook.hookId });
     return;
   }
