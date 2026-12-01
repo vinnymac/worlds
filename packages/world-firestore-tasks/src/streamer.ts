@@ -48,7 +48,14 @@ function decodeChunkData(chunk: StoredChunk): Uint8Array {
   return new Uint8Array(Buffer.from(chunk.chunkData, 'base64'));
 }
 
-export function createStreamer(config: StreamerConfig | FirestoreStreamerConfig): Streamer {
+/** Sorts before every real chunk id, so readers stop at it and see no data. */
+const PURGE_MARKER_ID = 'chnk_00000000000000000000000000';
+const PURGE_PAGE_SIZE = 400;
+
+export function createStreamer(config: StreamerConfig | FirestoreStreamerConfig): Streamer & {
+  /** Drop every chunk of a run's streams, leaving an end marker that serves nothing. */
+  purgeRun(runId: string): Promise<void>;
+} {
   const { firestore, mode = 'listener', pollIntervalMs = 1000 } = config;
   const ulid = monotonicFactory();
 
@@ -297,7 +304,33 @@ export function createStreamer(config: StreamerConfig | FirestoreStreamerConfig)
     });
   }
 
+  async function purgeRun(runId: string): Promise<void> {
+    const streams = await firestore
+      .collection('workflow_streams')
+      .where('runId', '==', runId)
+      .get();
+    for (const stream of streams.docs) {
+      const chunks = stream.ref.collection('chunks');
+      for (;;) {
+        const page = await chunks.limit(PURGE_PAGE_SIZE + 1).get();
+        const stale = page.docs.filter((doc) => doc.id !== PURGE_MARKER_ID);
+        if (stale.length === 0) break;
+        const batch = firestore.batch();
+        for (const doc of stale.slice(0, PURGE_PAGE_SIZE)) batch.delete(doc.ref);
+        await batch.commit();
+      }
+      await chunks.doc(PURGE_MARKER_ID).set({
+        chunkId: PURGE_MARKER_ID,
+        streamId: stream.get('streamId') ?? stream.id,
+        chunkData: '',
+        eof: true,
+        createdAt: new Date(),
+      });
+    }
+  }
+
   return {
+    purgeRun,
     streams: {
       async write(runId: string, name: string, chunk: string | Uint8Array) {
         // Generate the chunkId synchronously BEFORE any await so ULID order

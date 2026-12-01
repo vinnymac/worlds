@@ -3,7 +3,7 @@ import { Firestore as FirestoreClass } from '@google-cloud/firestore';
 import type { CloudTasksClient } from '@google-cloud/tasks';
 import { CloudTasksClient as CloudTasksClientClass } from '@google-cloud/tasks';
 import type { World } from '@workflow/world';
-import { SPEC_VERSION_CURRENT } from '@workflow/world';
+import { mintedSpecVersion } from '@workflow/world';
 import { createQueue } from './queue.js';
 import { createStorage } from './storage.js';
 import { createStreamer } from './streamer.js';
@@ -72,12 +72,6 @@ export function createWorld(
     });
   }
 
-  const storage = createStorage({
-    firestore: firestoreInstance,
-    deploymentId,
-    maxEventsPerRun: config.maxEventsPerRun,
-  });
-
   const queue = createQueue({
     client: tasksClientInstance,
     firestore: firestoreInstance,
@@ -94,15 +88,34 @@ export function createWorld(
     pollIntervalMs: config.streamerPollIntervalMs,
   });
 
+  const storage = createStorage({
+    firestore: firestoreInstance,
+    deploymentId,
+    maxEventsPerRun: config.maxEventsPerRun,
+    purgeStreams: (runId) => streamer.purgeRun(runId),
+  });
+
+  const { resumePendingPurges, ...storageApi } = storage;
+  const { purgeRun: _purgeRun, ...streamerApi } = streamer;
+
   return {
-    ...storage,
+    ...storageApi,
     ...queue,
-    ...streamer,
+    ...streamerApi,
     // Event ids are slot-numbered and allocated inside the committing
     // Firestore transaction, so this World is current-spec compliant by
     // construction (no pre-assigned positions, no noop sealing needed).
-    specVersion: SPEC_VERSION_CURRENT,
+    specVersion: mintedSpecVersion(),
+
+    // Not declared: hookForceClaim (feasible in one transaction, not built),
+    // hookRetention, atomicStartHook, inBandFence, rateLimits and
+    // dynamicWorkflowCode (the production queue route is not authenticated).
+    capabilities: { hookResumeDedup: true },
+
     async start() {
+      // Finish any retention purge a crashed process left half-done.
+      await resumePendingPurges();
+
       // Explicitly call queue.start() to ensure embedded world starts in test mode
       if (queue.start) {
         await queue.start();
