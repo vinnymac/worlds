@@ -16,7 +16,10 @@ interface SentMessage {
 function fakeServiceBus(sent: SentMessage[]): ServiceBusClient {
   const client = {
     createSender: () => ({
-      sendMessages: async (message: SentMessage) => {
+      sendMessages: async (message: SentMessage & { body?: unknown }) => {
+        if (JSON.stringify(message.body ?? '').includes('boom')) {
+          throw new Error('send refused');
+        }
         sent.push(message);
       },
       close: async () => {},
@@ -99,6 +102,35 @@ describe('production queue delivery authentication', () => {
     );
     expect(accepted.status).toBe(200);
     expect(handler).toHaveBeenCalledTimes(1);
+    await queue.close();
+  });
+});
+
+describe('queueBatch', () => {
+  beforeEach(() => {
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('NODE_ENV', 'production');
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    clearQueueAuthKeySources();
+  });
+
+  it('sends every message and answers in input order, reporting a failed entry', async () => {
+    const key = generateQueueAuthKey();
+    const { queue, sent } = makeProduction(key);
+    const name = '__wkf_workflow_a' as never;
+    const messages = Array.from({ length: 25 }, (_, i) => ({
+      message: { runId: i === 7 ? 'boom' : `wrun_${i}` } as never,
+    }));
+    const results = await queue.queueBatch!(name, messages);
+    expect(results).toHaveLength(25);
+    expect(results[7]).toMatchObject({ messageId: null, retryable: true });
+    expect(results[7]?.error).toMatch(/send refused/);
+    expect(results.filter((result) => result.error === undefined)).toHaveLength(24);
+    expect(sent).toHaveLength(24);
+    expect(sent.every((m) => m.applicationProperties?.[QUEUE_AUTH_HEADER] === key)).toBe(true);
+    expect(await queue.queueBatch!(name, [])).toEqual([]);
     await queue.close();
   });
 });

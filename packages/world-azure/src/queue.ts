@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { ServiceBusClient, ServiceBusSender } from '@azure/service-bus';
 import { ServiceBusAdministrationClient } from '@azure/service-bus';
 import { createWorkflowUrl, getQueueAuthKey, QUEUE_AUTH_HEADER } from '@workflow/utils';
-import type { Queue, QueueOptions } from '@workflow/world';
+import type { Queue, QueueBatchResult, QueueOptions } from '@workflow/world';
 import { MessageId, type QueuePayload, type ValidQueueName } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
 import { parse, stringify } from '@fantasticfour/shared';
@@ -214,6 +214,9 @@ function createTestPump(config: ServiceBusConfig) {
   };
 }
 
+/** Sends in flight at once during a batched fan-out. */
+const QUEUE_BATCH_CONCURRENCY = 10;
+
 export function createQueue(config: ServiceBusConfig): Queue & {
   start(): Promise<void>;
   close(): Promise<void>;
@@ -367,32 +370,65 @@ export function createQueue(config: ServiceBusConfig): Queue & {
     };
   };
 
+  const enqueue: Queue['queue'] = async (name, message, opts) => {
+    if (isTest) {
+      const messageId = MessageId.parse(`msg_${generateMessageId()}`);
+      const effectiveId = testPump.push(
+        {
+          messageId,
+          idempotencyKey: opts?.idempotencyKey,
+          queueName: name,
+          attempt: 1,
+          message,
+          createdAt: new Date(),
+        },
+        opts?.delaySeconds,
+      );
+      return { messageId: MessageId.parse(effectiveId) };
+    }
+
+    const messageId = await sendToServiceBus(name, message, opts);
+    return { messageId };
+  };
+
+  // Neither transport has a batch send, so the fan-out runs the single sends
+  // with bounded concurrency and reports each outcome in input order.
+  const queueBatch: NonNullable<Queue['queueBatch']> = async (name, messages) => {
+    const results: (QueueBatchResult | undefined)[] = Array.from({ length: messages.length });
+    let next = 0;
+    const worker = async () => {
+      for (let index = next++; index < messages.length; index = next++) {
+        const { message, opts } = messages[index]!;
+        try {
+          const { messageId } = await enqueue(name, message, opts);
+          results[index] = { messageId };
+        } catch (error) {
+          results[index] = {
+            messageId: null,
+            error: error instanceof Error ? error.message : String(error),
+            retryable: true,
+          };
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(QUEUE_BATCH_CONCURRENCY, messages.length) }, worker),
+    );
+    return results.map((result) => {
+      if (!result) throw new Error('queueBatch left a message without a result');
+      return result;
+    });
+  };
+
   return {
     // Test: the pump delivers over loopback with the process key. Production:
     // every message carries the shared WORKFLOW_QUEUE_AUTH_KEY, which the
     // runtime checks through the key source registered above.
     queueAuthMode: 'loopback',
 
-    async queue(name, message, opts) {
-      if (isTest) {
-        const messageId = MessageId.parse(`msg_${generateMessageId()}`);
-        const effectiveId = testPump.push(
-          {
-            messageId,
-            idempotencyKey: opts?.idempotencyKey,
-            queueName: name,
-            attempt: 1,
-            message,
-            createdAt: new Date(),
-          },
-          opts?.delaySeconds,
-        );
-        return { messageId: MessageId.parse(effectiveId) };
-      }
+    queue: enqueue,
 
-      const messageId = await sendToServiceBus(name, message, opts);
-      return { messageId };
-    },
+    queueBatch,
 
     createQueueHandler,
 

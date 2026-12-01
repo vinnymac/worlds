@@ -6,7 +6,11 @@
  */
 import { CosmosClient } from '@azure/cosmos';
 import type { Container } from '@azure/cosmos';
-import { EntityConflictError, HookForceClaimedError } from '@workflow/errors';
+import {
+  EntityConflictError,
+  HookForceClaimedError,
+  WorkflowRunNotFoundError,
+} from '@workflow/errors';
 import { IN_BAND_SEQ_AT_RUN_CREATION, START_HOOK_CANDIDATE_MAX_AGE_MS } from '@workflow/world';
 import type { Event, WorldCapabilities } from '@workflow/world';
 import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
@@ -305,6 +309,64 @@ describe.skipIf(IS_WINDOWS)('hookForceClaim (real Cosmos DB emulator)', () => {
     const disposals = await Promise.all(runs.map((run) => countOf(run, 'hook_disposed')));
     expect(disposals.reduce((a, b) => a + b, 0)).toBe(3);
     expect(disposals[runs.indexOf(owner.runId)]).toBe(0);
+  });
+
+  describe('runs.getMany and waitForTerminalStatus', () => {
+    it('answers in input order with null for a missing run and honours resolveData', async () => {
+      const a = await (async () => {
+        const created = await storage().events.create(null, {
+          eventType: 'run_created',
+          eventData: { deploymentId: DEPLOYMENT, workflowName: `gm-${n++}`, input: ['payload'] },
+        });
+        if (!created.run) throw new Error('run not created');
+        return created.run;
+      })();
+      const b = await (async () => {
+        const created = await storage().events.create(null, {
+          eventType: 'run_created',
+          eventData: { deploymentId: DEPLOYMENT, workflowName: `gm-${n++}`, input: ['payload'] },
+        });
+        if (!created.run) throw new Error('run not created');
+        return created.run;
+      })();
+      const missing = 'wrun_does_not_exist';
+      const many = await storage().runs.getMany!([b.runId, missing, a.runId, b.runId]);
+      expect(many.map((run) => run?.runId ?? null)).toEqual([b.runId, null, a.runId, b.runId]);
+      const bare = await storage().runs.getMany!([a.runId], { resolveData: 'none' });
+      expect(bare[0]).not.toHaveProperty('input');
+      expect(await storage().runs.getMany!([])).toEqual([]);
+    });
+
+    it('returns a terminal run at once and a running one when the budget ends', async () => {
+      const run = await (async () => {
+        const created = await storage().events.create(null, {
+          eventType: 'run_created',
+          eventData: { deploymentId: DEPLOYMENT, workflowName: `gm-${n++}`, input: ['payload'] },
+        });
+        if (!created.run) throw new Error('run not created');
+        return created.run;
+      })();
+      const started = Date.now();
+      const snapshot = await storage().runs.waitForTerminalStatus!(run.runId, { timeoutMs: 400 });
+      expect(snapshot.status).toBe('pending');
+      expect(Date.now() - started).toBeGreaterThanOrEqual(350);
+      await storage().events.create(run.runId, { eventType: 'run_started' });
+      const waiting = storage().runs.waitForTerminalStatus!(run.runId, { timeoutMs: 10_000 });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await storage().events.create(run.runId, {
+        eventType: 'run_completed',
+        eventData: { output: [] },
+      });
+      const done = await waiting;
+      expect(done.status).toBe('completed');
+      expect(Date.now() - started).toBeLessThan(5_000);
+    });
+
+    it('fails like get for a missing run', async () => {
+      await expect(
+        storage().runs.waitForTerminalStatus!('wrun_does_not_exist', { timeoutMs: 100 }),
+      ).rejects.toSatisfy((err) => WorkflowRunNotFoundError.is(err));
+    });
   });
 
   describe('events.subscribe', () => {

@@ -174,6 +174,13 @@ Declared capabilities:
   landed. A group already durable is accepted again without a write; a gap or a
   write after close is refused.
 
+- Bulk and read APIs: `runs.getMany` (input order, `null` for a missing run),
+  `runs.waitForTerminalStatus` (re-reads every 250 ms, returns the latest
+  snapshot when the budget ends) and `queueBatch` (Service Bus has no batch send,
+  so it runs the single sends 10 at a time and reports each entry). There is no
+  `runs.cancelMany`: the runtime's fast path skips the orchestrator wake that
+  its per-run cancel sends, and a loop of single cancels has the same store cost.
+
 Not declared:
 
 | Capability   | Why                         |
