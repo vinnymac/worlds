@@ -945,6 +945,77 @@ describe('Storage (Redis integration)', () => {
       expect(byToken.runId).toBe(testRunId);
     });
 
+    it('keeps a retained hook past its run until the retention passes', async () => {
+      const owner = await createRun();
+      const until = new Date(Date.now() + 3_600_000);
+      const created = await events.create(owner.runId, {
+        eventType: 'hook_created',
+        correlationId: 'kept-hook',
+        eventData: { token: 'kept-token', tokenRetentionUntil: until },
+      });
+      expect(created.hook?.tokenRetentionUntil).toEqual(until);
+      await events.create(owner.runId, { eventType: 'run_started' });
+      await events.create(owner.runId, { eventType: 'run_completed', eventData: { output: [] } });
+
+      expect(await _hooks.getByToken('kept-token')).toMatchObject({
+        hookId: 'kept-hook',
+        runId: owner.runId,
+        tokenRetentionUntil: until,
+      });
+      await expect(
+        events.create(owner.runId, {
+          eventType: 'hook_received',
+          correlationId: 'kept-hook',
+          eventData: { token: 'kept-token', payload: ['late'] },
+        }),
+      ).rejects.toThrow();
+      const other = await createRun();
+      const conflict = await events.create(other.runId, {
+        eventType: 'hook_created',
+        correlationId: 'early-hook',
+        eventData: { token: 'kept-token' },
+      });
+      expect(conflict.event).toMatchObject({
+        eventType: 'hook_conflict',
+        eventData: { conflictingRunId: owner.runId },
+      });
+
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(until.getTime() + 1_000);
+        await expect(_hooks.getByToken('kept-token')).rejects.toMatchObject({
+          name: 'HookNotFoundError',
+        });
+        const taken = await events.create(other.runId, {
+          eventType: 'hook_created',
+          correlationId: 'late-hook',
+          eventData: { token: 'kept-token' },
+        });
+        expect(taken.event?.eventType).toBe('hook_created');
+        expect(taken.hook?.claimedFrom).toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(await _hooks.getByToken('kept-token')).toMatchObject({ hookId: 'late-hook' });
+      await expect(_hooks.get('kept-hook')).rejects.toMatchObject({ name: 'HookNotFoundError' });
+    });
+
+    it('refuses a retention beyond the limit before claiming the token', async () => {
+      await expect(
+        events.create(testRunId, {
+          eventType: 'hook_created',
+          correlationId: 'long-hook',
+          eventData: {
+            token: 'long-token',
+            tokenRetentionUntil: new Date(Date.now() + 31 * 86_400_000),
+          },
+        }),
+      ).rejects.toMatchObject({ name: 'WorkflowWorldError', status: 400 });
+      await expect(_hooks.getByToken('long-token')).rejects.toMatchObject({
+        name: 'HookNotFoundError',
+      });
+    });
+
     it('transfers a forced token and refuses a resume to the old owner', async () => {
       await events.create(testRunId, {
         eventType: 'hook_created',

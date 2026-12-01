@@ -56,6 +56,8 @@ const capabilities: WorldCapabilities = {
   // The token transfer, the owner's disposal and the claimer's creation
   // commit in one script; a delivery commits only while its hook exists.
   hookForceClaim: true,
+  // A run's end keeps a hook whose retention runs on, expiring it then.
+  hookRetention: { active: true },
 };
 
 export interface RedisWorld extends World {
