@@ -302,4 +302,85 @@ describe.skipIf(IS_WINDOWS)('hookForceClaim (real Cosmos DB emulator)', () => {
     expect(disposals.reduce((a, b) => a + b, 0)).toBe(3);
     expect(disposals[runs.indexOf(owner.runId)]).toBe(0);
   });
+
+  describe('hookRetention', () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const createRetained = (runId: string, hookId: string, token: string, until?: Date) =>
+      storage().events.create(runId, {
+        eventType: 'hook_created',
+        correlationId: hookId,
+        eventData: { token, ...(until && { tokenRetentionUntil: until }) },
+      });
+    const finish = (runId: string) =>
+      storage().events.create(runId, { eventType: 'run_completed', eventData: { output: [] } });
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    it('keeps a retained hook readable after the run ends and holds its token', async () => {
+      const [owner, other] = [await startRun(), await startRun()];
+      const token = `hr-held-${n++}`;
+      const until = new Date(Date.now() + DAY);
+      await createRetained(owner, 'ho', token, until);
+      await finish(owner);
+
+      const kept = await storage().hooks.getByToken(token);
+      expect(kept.runId).toBe(owner);
+      expect(kept.tokenRetentionUntil?.getTime()).toBe(until.getTime());
+      expect((await storage().hooks.list({ runId: owner })).data).toHaveLength(1);
+      await expect(receive(owner, 'ho', token)).rejects.toThrow();
+      const refused = await createRetained(other, 'hx', token);
+      expect(refused.event?.eventType).toBe('hook_conflict');
+    });
+
+    it('releases a retained token once the retention passes', async () => {
+      const [owner, next] = [await startRun(), await startRun()];
+      const id = n++;
+      const [hookO, hookN] = [`ho-${id}`, `hn-${id}`];
+      const token = `hr-passed-${id}`;
+      await createRetained(owner, hookO, token, new Date(Date.now() + 1500));
+      await finish(owner);
+      expect((await storage().hooks.getByToken(token)).runId).toBe(owner);
+
+      await sleep(1700);
+      await expect(storage().hooks.getByToken(token)).rejects.toThrow();
+      await expect(storage().hooks.get(hookO)).rejects.toThrow();
+      expect((await storage().hooks.list({ runId: owner })).data).toHaveLength(0);
+      const claimed = await createRetained(next, hookN, token);
+      expect(claimed.event?.eventType).toBe('hook_created');
+      expect((await storage().hooks.getByToken(token)).runId).toBe(next);
+    });
+
+    it('frees the token at once when a retained hook is disposed', async () => {
+      const [owner, next] = [await startRun(), await startRun()];
+      const token = `hr-disposed-${n++}`;
+      await createRetained(owner, 'ho', token, new Date(Date.now() + DAY));
+      await storage().events.create(owner, { eventType: 'hook_disposed', correlationId: 'ho' });
+      const claimed = await createRetained(next, 'hn', token);
+      expect(claimed.event?.eventType).toBe('hook_created');
+    });
+
+    it('drops an unretained hook when its run ends', async () => {
+      const owner = await startRun();
+      const token = `hr-plain-${n++}`;
+      await createRetained(owner, 'ho', token);
+      await finish(owner);
+      await expect(storage().hooks.getByToken(token)).rejects.toThrow();
+    });
+
+    it('refuses a retention beyond the world limit', async () => {
+      const owner = await startRun();
+      await expect(
+        createRetained(owner, 'ho', `hr-long-${n++}`, new Date(Date.now() + 31 * DAY)),
+      ).rejects.toMatchObject({ status: 400 });
+    });
+
+    it('lets a forced claim take a retained hook of a finished run', async () => {
+      const [owner, claimer] = [await startRun(), await startRun()];
+      const token = `hr-force-${n++}`;
+      await createRetained(owner, 'ho', token, new Date(Date.now() + DAY));
+      await finish(owner);
+      const taken = await createHook(storage(), claimer, 'hc', token, true);
+      expect(taken.hook?.claimedFrom?.runId).toBe(owner);
+      expect((await storage().hooks.getByToken(token)).runId).toBe(claimer);
+    });
+  });
 });

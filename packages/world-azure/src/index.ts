@@ -188,7 +188,12 @@ export function createAzureWorld(
     // Not declared: hookRetention, atomicStartHook, inBandFence and rateLimits.
     // hookForceClaim converges through a transfer record on the token document.
     // dynamicWorkflowCode is inline only, and every delivery is authenticated.
-    capabilities: { hookResumeDedup: true, hookForceClaim: true, dynamicWorkflowCode: true },
+    capabilities: {
+      hookResumeDedup: true,
+      hookForceClaim: true,
+      hookRetention: { active: true },
+      dynamicWorkflowCode: true,
+    },
 
     get runs() {
       if (!storageInstance) {
