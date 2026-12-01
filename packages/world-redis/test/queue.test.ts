@@ -1,5 +1,6 @@
 import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { type AddressInfo, connect, createServer as createNetServer, type Socket } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { RedisContainer } from '@testcontainers/redis';
 import type { QueuePayload, ValidQueueName } from '@workflow/world';
 import { Redis } from 'ioredis';
@@ -281,5 +282,48 @@ describe('Queue (Redis integration)', () => {
 
     await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
     expect(await redis.llen(`${jobPrefix}flows:processing:dead-host-1-abc`)).toBe(0);
+  }, 30_000);
+  it('stop() returns while its Redis connections are reconnecting', async () => {
+    // ioredis leaves a command pending forever when disconnect() lands during
+    // a reconnect, so stop() must not wait on the commands themselves.
+    const target = new URL(container.getConnectionUrl());
+    const sockets = new Set<Socket>();
+    const proxy = createNetServer((client) => {
+      const upstream = connect(Number(target.port), target.hostname);
+      for (const [a, b] of [
+        [client, upstream],
+        [upstream, client],
+      ] as const) {
+        sockets.add(a);
+        a.pipe(b);
+        a.on('error', () => b.destroy());
+        a.on('close', () => b.destroy());
+      }
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const viaProxy = new Redis((proxy.address() as AddressInfo).port, '127.0.0.1');
+    viaProxy.on('error', () => {});
+    const q = createQueue(viaProxy, {
+      redis: '',
+      jobPrefix: `qtestdown_${Date.now()}_`,
+      queueConcurrency: 2,
+      baseUrl,
+    });
+    try {
+      await q.start();
+      await vi.waitFor(() => expect(sockets.size).toBeGreaterThanOrEqual(6), { timeout: 10_000 });
+      await new Promise<void>((resolve) => {
+        proxy.close(() => resolve());
+        for (const socket of sockets) socket.destroy();
+      });
+      await sleep(300);
+      const outcome = await Promise.race([
+        q.stop().then(() => 'stopped'),
+        sleep(3_000).then(() => 'still stopping'),
+      ]);
+      expect(outcome).toBe('stopped');
+    } finally {
+      viaProxy.disconnect();
+    }
   }, 30_000);
 });
