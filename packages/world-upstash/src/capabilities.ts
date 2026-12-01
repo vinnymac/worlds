@@ -1,5 +1,16 @@
 import type { WorldCapabilities } from '@workflow/world';
 
+// Left out (each fails closed):
+// invoke: deliveries are asynchronous HTTP POSTs; nothing keeps one runner per run processing inputs.
+// rateEventsInBatch, events.createBatch: each event type is decided by its own script, so a
+//   batch cannot commit consecutive slots atomically with per-item outcomes.
+// hookResumeDedup: hook_received keeps no (runId, resumeId) claim, so concurrent resumes would each append.
+// resolvedHookResume: requires hookResumeDedup.
+// deploymentAffinity: the deployment id is configured (default upstash-default) and routes nothing.
+// maxConcurrency: QStash would need per-run flow control this repo cannot test, and loopback
+//   mode has no gate across processes.
+// events.subscribe: the REST client has no push channel, so the World omits it.
+
 /** Only what this World enforces; every absent capability fails closed. */
 export const capabilities: WorldCapabilities = {
   // run_created and the resilient run_started store the code on the run.
@@ -13,7 +24,6 @@ export const capabilities: WorldCapabilities = {
   atomicStartHook: { active: true },
   // Every append script checks and advances the run's in-band count.
   inBandFence: true,
-  // One script checks the key's arrival time and commits the decided event;
-  // rate events are single writes since this World has no events.createBatch.
+  // One script checks the key's arrival time and commits the decided event.
   rateLimits: true,
 };
