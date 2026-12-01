@@ -169,6 +169,13 @@ Declared capabilities:
   is refused with a 400.
 - `hookForceClaim`: the token transfer, the owner's `hook_disposed` and the
   claimer's `hook_created` commit in one script.
+- `hookResumeDedup`: each run keeps its claimed resume IDs in
+  `hook_resumes:{runId}`. The `EVAL` that appends a keyed `hook_received`
+  claims its resume ID, so a retried resume returns the original event even
+  if the Hook was disposed or the run has finished. Reusing a resume ID for
+  a different Hook or payload digest is refused as an entity conflict.
+  Deleting the run's data deletes its claims too, after which a retry is
+  refused.
 - `hookRetention`: a run's end keeps a Hook whose retention runs on; it reads
   as a Hook, refuses deliveries and holds its token until the retention
   passes. Retentions beyond 30 days are refused.
@@ -184,8 +191,9 @@ Declared capabilities:
   commits the decided event; a lost race decides again. The arrival time
   expires once it lapses.
 
-Not declared: `hookResumeDedup`, `maxConcurrency`, and `rateEventsInBatch`
-(the World has no `events.createBatch`, so rate events are single writes).
+Not declared: `maxConcurrency`, `rateEventsInBatch` (the World has no
+`events.createBatch`, so rate events are single writes), and
+`resolvedHookResume` (the storage API has no cached Hook delivery endpoint).
 
 Every entity change commits in one Lua `EVAL` together with its event, so a
 run or step never changes state without the matching event in the log.

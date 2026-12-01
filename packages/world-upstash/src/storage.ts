@@ -314,10 +314,41 @@ const LUA_APPEND_EVENT_FN = `
  * ARGV[9] = token key of the hook KEYS[4] to dispose ('' = none)
  * ARGV[10] = hooks index key of that hook
  * ARGV[11] = that hook's ID
- * KEYS[5], ARGV[12] = in-band fence key and expected count
- * Returns: the committed event ID
+ * KEYS[5] = the run's resume claims hash
+ * ARGV[12] = resume ID ('' = none)
+ * ARGV[13] = hook ID the resume delivers to
+ * ARGV[14] = payload digest of the resume ('' = none)
+ * KEYS[6], ARGV[15] = in-band fence key and expected count
+ * Returns: [eventId, 0] when committed, [eventId, 1] for an earlier claim
+ *
+ * A keyed hook delivery answers with the event its resume ID already claimed,
+ * ahead of every guard, so a retry after disposal or the run's end still
+ * converges. Otherwise it claims the ID for the event it appends.
  */
 const LUA_APPEND_EVENT = `${LUA_APPEND_EVENT_FN}
+  local function claimResume(eventId)
+    if ARGV[12] ~= '' then
+      local claim = {eventId = eventId, hookId = ARGV[13]}
+      if ARGV[14] ~= '' then
+        claim['digest'] = ARGV[14]
+      end
+      redis.call('HSET', KEYS[5], ARGV[12], cjson.encode(claim))
+    end
+    return {eventId, 0}
+  end
+  if ARGV[12] ~= '' then
+    local raw = redis.call('HGET', KEYS[5], ARGV[12])
+    if raw then
+      local claim = cjson.decode(raw)
+      if claim['hookId'] ~= ARGV[13] then
+        error({err = 'resume claim conflict: ' .. ARGV[12] .. ' belongs to another hook'})
+      end
+      if ARGV[14] ~= '' and claim['digest'] and claim['digest'] ~= ARGV[14] then
+        error({err = 'resume claim conflict: ' .. ARGV[12] .. ' carried another payload'})
+      end
+      return {claim['eventId'], 1}
+    end
+  end
   if ARGV[7] == '1' then
     local runJson = redis.call('GET', KEYS[3])
     if runJson then
@@ -343,7 +374,7 @@ const LUA_APPEND_EVENT = `${LUA_APPEND_EVENT_FN}
     if ARGV[4] == '1' then
       redis.call('ZADD', KEYS[2], tonumber(ARGV[6]), ARGV[5])
     end
-    return ARGV[5]
+    return claimResume(ARGV[5])
   end
   if ARGV[9] ~= '' then
     redis.call('DEL', KEYS[4])
@@ -356,7 +387,7 @@ const LUA_APPEND_EVENT = `${LUA_APPEND_EVENT_FN}
     end
     redis.call('ZREM', ARGV[10], ARGV[11])
   end
-  return appendEvent(KEYS[1], ARGV[4] == '1' and KEYS[2] or '', ARGV[1], ARGV[2], ARGV[3])
+  return claimResume(appendEvent(KEYS[1], ARGV[4] == '1' and KEYS[2] or '', ARGV[1], ARGV[2], ARGV[3]))
 `;
 
 /**
@@ -805,8 +836,8 @@ const LUA_COMPLETE_WAIT_FROM_LOG = `${LUA_APPEND_EVENT_FN}
  * from an allowlist of scalar fields, so no payload survives and a purged
  * event still carries its id, type, correlation, and time. Stream chunks
  * keep their positions with empty data, and the closed flag is untouched,
- * so readers still see where a stream ends. The caller writes the purged run
- * entity itself.
+ * so readers still see where a stream ends. Resume claims go too, so a later
+ * retry meets the expired run. The caller writes the purged run entity itself.
  */
 const LUA_PURGE_RUN_FN = `
   local PURGED_STEP_FIELDS = {'runId', 'stepId', 'stepName', 'status', 'attempt',
@@ -825,8 +856,9 @@ const LUA_PURGE_RUN_FN = `
     return cjson.encode(kept)
   end
   local function purgeRunData(markerKey, stepsIdx, stepKeyPrefix, eventsIdx, eventKeyPrefix,
-      streamsByRun, streamKeyPrefix)
+      streamsByRun, streamKeyPrefix, resumesKey)
     redis.call('SET', markerKey, '1')
+    redis.call('DEL', resumesKey)
     for _, stepId in ipairs(redis.call('ZRANGE', stepsIdx, 0, -1)) do
       local key = stepKeyPrefix .. stepId
       local raw = redis.call('GET', key)
@@ -869,7 +901,8 @@ const LUA_PURGE_RUN_FN = `
  * KEYS[8] = steps by run index key
  * KEYS[9] = streams by run set key
  * KEYS[10] = snapshot key
- * KEYS[11] = in-band fence key
+ * KEYS[11] = resume claims hash
+ * KEYS[12] = in-band fence key
  * ARGV[1] = 'sha1:' + SHA-1 of the expected current run JSON
  * ARGV[2] = updated run JSON
  * ARGV[3] = run ID
@@ -943,7 +976,7 @@ const LUA_RUN_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_PURGE_RUN_FN}
   end
   if ARGV[9] ~= '' then
     redis.call('SET', KEYS[1], ARGV[9])
-    purgeRunData(KEYS[7], KEYS[8], ARGV[13], KEYS[4], ARGV[7], KEYS[9], ARGV[14])
+    purgeRunData(KEYS[7], KEYS[8], ARGV[13], KEYS[4], ARGV[7], KEYS[9], ARGV[14], KEYS[11])
   end
   return {1, eventId}
 `;
@@ -1002,6 +1035,7 @@ const LUA_STEP_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
  * KEYS[3] = steps by run index key
  * KEYS[4] = events by run index key
  * KEYS[5] = streams by run set key
+ * KEYS[6] = resume claims hash
  * ARGV[1] = 'sha1:' + SHA-1 of the expected current run JSON
  * ARGV[2] = purged run JSON
  * ARGV[3] = step key prefix (run-scoped)
@@ -1042,7 +1076,7 @@ const LUA_PURGE_RUN = `${LUA_PURGE_RUN_FN}
     return 0
   end
   redis.call('SET', KEYS[1], ARGV[2])
-  purgeRunData(KEYS[2], KEYS[3], ARGV[3], KEYS[4], ARGV[4], KEYS[5], ARGV[5])
+  purgeRunData(KEYS[2], KEYS[3], ARGV[3], KEYS[4], ARGV[4], KEYS[5], ARGV[5], KEYS[6])
   return 1
 `;
 
@@ -1391,6 +1425,7 @@ export function createRunsStorage(config: UpstashStorageConfig): Storage['runs']
           `${keyPrefix}steps:by_run:${runId}`,
           `${keyPrefix}events:by_run:${runId}`,
           `${keyPrefix}streams:by_run:${runId}`,
+          `${keyPrefix}hook_resumes:${runId}`,
         ],
         [
           existing.digest,
@@ -1639,6 +1674,8 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
   /** Present once a run's user data was purged; late writes check it. */
   const runExpiredKey = (runId: string) => `${keyPrefix}run_expired:${runId}`;
   const inBandFenceKey = (runId: string) => `${keyPrefix}in_band:${runId}`;
+  // resumeId -> {eventId, hookId, digest?} for each keyed hook delivery.
+  const hookResumesKey = (runId: string) => `${keyPrefix}hook_resumes:${runId}`;
   const streamsByRunKey = (runId: string) => `${keyPrefix}streams:by_run:${runId}`;
 
   const stepKey = (runId: string, stepId: string) => `${keyPrefix}step:${runId}:${stepId}`;
@@ -1710,12 +1747,71 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     specVersion: number;
     correlationId?: string;
     eventData?: unknown;
+    resumeId?: string;
+  }
+
+  /** A keyed hook delivery's resume identity. */
+  interface ResumeClaim {
+    resumeId: string;
+    hookId: string;
+    digest?: string;
+  }
+
+  /** The resume identity a keyed hook delivery carries, if any. */
+  function resumeClaimOf(
+    data: CreateEventRequest | RunCreatedEventRequest,
+    params: CreateEventParams | undefined,
+  ): ResumeClaim | undefined {
+    if (data.eventType !== 'hook_received' || params?.resumeId === undefined) return undefined;
+    return {
+      resumeId: params.resumeId,
+      hookId: data.correlationId,
+      ...(params.resumePayloadDigest !== undefined ? { digest: params.resumePayloadDigest } : {}),
+    };
+  }
+
+  function resumeClaimArgs(resume: ResumeClaim | undefined): string[] {
+    return resume ? [resume.resumeId, resume.hookId, resume.digest ?? ''] : ['', '', ''];
+  }
+
+  /** The script's reply: the committed event, or the one a resume claimed. */
+  async function settleAppend(
+    event: Omit<StoredEventShape, 'eventId'>,
+    reply: unknown,
+  ): Promise<StoredEventShape | Record<string, unknown>> {
+    if (!Array.isArray(reply) || typeof reply[0] !== 'string') {
+      throw new WorkflowWorldError(`Unexpected append reply ${JSON.stringify(reply)}`, {
+        status: 500,
+      });
+    }
+    const [eventId, claimed] = reply;
+    if (claimed !== 1) return { ...event, eventId };
+    const json = await redis.get<unknown>(eventKey(event.runId, eventId));
+    if (json == null) {
+      throw new WorkflowWorldError(
+        `Resume ${event.resumeId} claims event ${eventId}, which run "${event.runId}" lacks`,
+        { status: 500 },
+      );
+    }
+    return parse<Record<string, unknown>>(json);
+  }
+
+  /** Map the append script's resume refusals to the SQL worlds' conflict. */
+  function rethrowResumeConflict(err: unknown, resumeId: string | undefined): void {
+    if (!resumeId || !(err instanceof Error) || !err.message.includes('resume claim conflict')) {
+      return;
+    }
+    const reuse = err.message.includes('another hook')
+      ? 'for a different hook'
+      : 'with a different payload';
+    throw new EntityConflictError(`hook_received resumeId "${resumeId}" already recorded ${reuse}`);
   }
 
   /** Append an event at the next free slot, allocated inside the Lua script
    * at the commit. Returns the event under its committed id. With
    * `requireKey` it refuses once that key is gone, reported through
-   * `onMissing`. */
+   * `onMissing`. With `resume` an earlier claim of the resume ID wins,
+   * returned as stored. */
   async function appendEventAtNextSlot(
     event: Omit<StoredEventShape, 'eventId'>,
     opts?: {
@@ -1723,14 +1819,15 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       requireKey?: { key: string; onMissing: () => Promise<never> };
       /** Delete this hook in the same script. */
       dispose?: { hookKey: string; tokenKey: string; indexKey: string; hookId: string };
+      resume?: ResumeClaim;
       fence?: string;
     },
-  ): Promise<StoredEventShape> {
+  ): Promise<StoredEventShape | Record<string, unknown>> {
     const placeholder = eventIdPlaceholder();
     const payload = { ...event, eventId: placeholder };
-    let eventId: string;
+    let reply: unknown;
     try {
-      eventId = await redis.eval<string[], string>(
+      reply = await redis.eval<string[], unknown>(
         LUA_APPEND_EVENT,
         [
           eventsIndexKey(event.runId),
@@ -1739,6 +1836,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             : '__unused__',
           runKey(event.runId),
           opts?.requireKey?.key ?? opts?.dispose?.hookKey ?? '__unused__',
+          hookResumesKey(event.runId),
           inBandFenceKey(event.runId),
         ],
         [
@@ -1753,10 +1851,12 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           opts?.dispose?.tokenKey ?? '',
           opts?.dispose?.indexKey ?? '',
           opts?.dispose?.hookId ?? '',
+          ...resumeClaimArgs(opts?.resume),
           opts?.fence ?? '',
         ],
       );
     } catch (err) {
+      rethrowResumeConflict(err, opts?.resume?.resumeId);
       if (
         opts?.requireKey &&
         err instanceof Error &&
@@ -1771,7 +1871,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       }
       throw err;
     }
-    return { ...event, eventId: String(eventId) };
+    return settleAppend(event, reply);
   }
 
   /** The token's current owner and what the create should do about it, or
@@ -1920,33 +2020,45 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
   /** Append a legacy (`wevt_` ULID) event with a time-based score. Only
    * pre-slot runs (specVersion < SPEC_VERSION_SUPPORTS_SLOT_IDENTITY) take
    * this path. */
-  async function appendLegacyEvent(event: StoredEventShape): Promise<void> {
-    await redis.eval<string[], string>(
-      LUA_APPEND_EVENT,
-      [
-        eventsIndexKey(event.runId),
-        event.correlationId
-          ? eventsByCorrelationKey(event.runId, event.correlationId)
-          : '__unused__',
-        '__unused__',
-        '__unused__',
-        inBandFenceKey(event.runId),
-      ],
-      [
-        eventKeyPrefix(event.runId),
-        stringify(event),
-        'UNUSEDPLACEHOLDER',
-        event.correlationId ? '1' : '0',
-        event.eventId,
-        eventIdTime(event.eventId).toString(),
-        '0',
-        '0',
-        '',
-        '',
-        '',
-        '',
-      ],
-    );
+  async function appendLegacyEvent(
+    event: StoredEventShape,
+    resume?: ResumeClaim,
+  ): Promise<StoredEventShape | Record<string, unknown>> {
+    let reply: unknown;
+    try {
+      reply = await redis.eval<string[], unknown>(
+        LUA_APPEND_EVENT,
+        [
+          eventsIndexKey(event.runId),
+          event.correlationId
+            ? eventsByCorrelationKey(event.runId, event.correlationId)
+            : '__unused__',
+          '__unused__',
+          '__unused__',
+          hookResumesKey(event.runId),
+          inBandFenceKey(event.runId),
+        ],
+        [
+          eventKeyPrefix(event.runId),
+          stringify(event),
+          'UNUSEDPLACEHOLDER',
+          event.correlationId ? '1' : '0',
+          event.eventId,
+          eventIdTime(event.eventId).toString(),
+          '0',
+          '0',
+          '',
+          '',
+          '',
+          ...resumeClaimArgs(resume),
+          '',
+        ],
+      );
+    } catch (err) {
+      rethrowResumeConflict(err, resume?.resumeId);
+      throw err;
+    }
+    return settleAppend(event, reply);
   }
 
   function purgedRun(run: Record<string, unknown>, expiredAt: Date): Record<string, unknown> {
@@ -2010,6 +2122,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         stepsIndexKey(runId),
         streamsByRunKey(runId),
         `${keyPrefix}snapshot:${runId}`,
+        hookResumesKey(runId),
         inBandFenceKey(runId),
       ],
       [
@@ -2186,7 +2299,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     runId: string,
     data: CreateEventRequest | RunCreatedEventRequest,
     currentRun: { status: string; specVersion?: number },
-    params?: { resolveData?: EventsResolveData },
+    params?: CreateEventParams,
   ): Promise<EventResult> {
     const resolveData = params?.resolveData ?? 'all';
 
@@ -2231,16 +2344,17 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       case 'hook_received': {
         // Legacy: store the event only (no entity mutation). Legacy runs keep
         // ULID event ids, so the log's identity scheme stays uniform.
+        const resume = resumeClaimOf(data, params);
         const event = {
           ...data,
           runId,
           eventId: `wevt_${ulid()}`,
           createdAt: new Date(),
           specVersion: declaredSpecVersion,
+          ...(resume ? { resumeId: resume.resumeId } : {}),
         };
-        await appendLegacyEvent(event);
-
-        const parsed = EventSchema.parse(event);
+        const stored = await appendLegacyEvent(event, resume);
+        const [parsed] = await parseRunEvents(runId, [{ ...stored }]);
         return { event: resolveEventData(parsed, resolveData) };
       }
 
@@ -2812,8 +2926,11 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       }
     }
 
-    // Hook-related event validation (ordering)
-    if (isHookEventRequiringExistence(data.eventType) && data.correlationId) {
+    // Hook-related event validation (ordering). A keyed delivery skips it:
+    // its retry answers from the resume claim even after the hook is gone,
+    // and the append script still refuses a fresh one to a missing hook.
+    const resume = resumeClaimOf(data, params);
+    if (!resume && isHookEventRequiringExistence(data.eventType) && data.correlationId) {
       const existingHook = await redis.get(hookKey(data.correlationId));
       if (!existingHook) {
         await missingHook(effectiveRunId, data.correlationId);
@@ -3358,6 +3475,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       runId: effectiveRunId,
       createdAt: now,
       specVersion: effectiveSpecVersion,
+      ...(resume ? { resumeId: resume.resumeId } : {}),
     };
     // run_started carries the run's input for the resilient start path only.
     if (data.eventType === 'run_started' && 'eventData' in eventBody) {
@@ -3774,6 +3892,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       (await appendEventAtNextSlot(eventBody, {
         fence,
         dispose,
+        resume,
         rejectIfRunTerminal: data.eventType === 'hook_received',
         ...(data.eventType === 'hook_received' && data.correlationId
           ? {
