@@ -121,6 +121,7 @@ export interface ApplyEventRequest {
   /** `CreateEventParams.eventCount`: how many events the writer held when it
    * decided to write. A committed slot above `eventCount + 1` triggers the
    * report half of bump-and-report. */
+  cancelIfActive?: boolean;
   inBand?: boolean;
   expectedSeqInBand?: number;
   occurredAt?: Date;
@@ -448,6 +449,13 @@ async function applyEventCore(
     return failure('UNSUPPORTED_CODE_REF', 'This world requires inline dynamicWorkflowCode');
   }
   const storedRun = await store.get<WorkflowRun>(RUN_KEY);
+  if (
+    ctx.cancelIfActive &&
+    data.eventType === 'run_cancelled' &&
+    storedRun &&
+    isTerminalWorkflowRunStatus(storedRun.status)
+  )
+    return { ok: true, run: storedRun, releasedHooks: [] };
   const specVersion =
     storedRun?.specVersion ??
     data.specVersion ??
