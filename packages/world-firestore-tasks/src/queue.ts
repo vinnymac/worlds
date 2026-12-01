@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parse, stringify } from '@fantasticfour/shared';
 import type { Firestore } from '@google-cloud/firestore';
 import type { CloudTasksClient } from '@google-cloud/tasks';
-import { createWorkflowUrl } from '@workflow/utils';
+import { createWorkflowUrl, getQueueAuthKey, QUEUE_AUTH_HEADER } from '@workflow/utils';
 import type { Queue } from '@workflow/world';
 import { MessageId, type QueuePayload, type ValidQueueName } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
@@ -36,6 +36,8 @@ interface PumpEnvelope {
   queueName: ValidQueueName;
   attempt: number;
   message: QueuePayload;
+  /** First enqueue time, preserved across redeliveries. */
+  createdAt: Date;
   /** Dedup key held while the message is inflight (queued, dispatching, or backing off). */
   idempotencyKey?: string;
 }
@@ -66,6 +68,13 @@ function isAlreadyExistsError(err: unknown): boolean {
     return error.code === 6 || (error.message?.includes('ALREADY_EXISTS') ?? false);
   }
   return false;
+}
+
+/** `{ timeoutSeconds }` from a handler result, or undefined for any other result. */
+function timeoutSecondsOf(result: unknown): number | undefined {
+  if (typeof result !== 'object' || result === null) return undefined;
+  const { timeoutSeconds } = result as { timeoutSeconds?: unknown };
+  return typeof timeoutSeconds === 'number' ? timeoutSeconds : undefined;
 }
 
 function resolveBaseUrl(config: CloudTasksConfig): string {
@@ -148,6 +157,8 @@ function createTestPump(config: CloudTasksConfig) {
           'x-vqs-queue-name': envelope.queueName,
           'x-vqs-message-id': envelope.messageId,
           'x-vqs-message-attempt': String(envelope.attempt),
+          'x-vqs-message-created-at': envelope.createdAt.toISOString(),
+          [QUEUE_AUTH_HEADER]: getQueueAuthKey(),
         },
         // Tagged-JSON transport: preserves Uint8Array payloads (runInput)
         // across the queue boundary, required for SPEC_VERSION_CURRENT.
@@ -246,6 +257,7 @@ export function createQueue(config: CloudTasksConfig): Queue & {
         const reqQueueName = req.headers.get('x-vqs-queue-name') as ValidQueueName | null;
         const reqMessageId = req.headers.get('x-vqs-message-id') as MessageId | null;
         const attemptStr = req.headers.get('x-vqs-message-attempt');
+        const createdAtStr = req.headers.get('x-vqs-message-created-at');
 
         if (!reqQueueName || !reqMessageId || !attemptStr || !req.body) {
           return Response.json({ error: 'Missing required headers or body' }, { status: 400 });
@@ -254,15 +266,21 @@ export function createQueue(config: CloudTasksConfig): Queue & {
           return Response.json({ error: 'Unhandled queue' }, { status: 400 });
         }
         const attempt = Number.parseInt(attemptStr, 10);
+        const createdAt = createdAtStr ? new Date(createdAtStr) : undefined;
         try {
+          const invocationStartedAt = Date.now();
           const body = parse<unknown>(await req.text());
           const result = await handler(body, {
             attempt,
+            deliveryCount: attempt,
+            ...(createdAt && !Number.isNaN(createdAt.getTime()) ? { createdAt } : {}),
             queueName: reqQueueName,
             messageId: reqMessageId,
+            invocationStartedAt,
           });
-          if (result && typeof result.timeoutSeconds === 'number') {
-            return Response.json({ timeoutSeconds: result.timeoutSeconds }, { status: 503 });
+          const timeoutSeconds = timeoutSecondsOf(result);
+          if (timeoutSeconds !== undefined) {
+            return Response.json({ timeoutSeconds }, { status: 503 });
           }
           return Response.json({ ok: true });
         } catch (error) {
@@ -282,6 +300,7 @@ export function createQueue(config: CloudTasksConfig): Queue & {
           return new Response('Invalid queue', { status: 400 });
         }
 
+        const invocationStartedAt = Date.now();
         const message = parse<unknown>(await req.text());
 
         const taskName = req.headers.get('X-CloudTasks-TaskName') || '';
@@ -307,8 +326,10 @@ export function createQueue(config: CloudTasksConfig): Queue & {
 
         const result = await handler(message, {
           attempt,
+          deliveryCount: attempt,
           queueName: receivedQueueName,
           messageId: MessageId.parse(`msg_${taskId}`),
+          invocationStartedAt,
         });
 
         // { timeoutSeconds } is core's retry/sleep signal: the message must
@@ -316,9 +337,10 @@ export function createQueue(config: CloudTasksConfig): Queue & {
         // backoff, TooEarlyError). Schedule a fresh task; an unnamed task
         // is not subject to name-based dedup, and the original delivery can
         // safely be acked below.
-        if (result && typeof result.timeoutSeconds === 'number') {
+        const timeoutSeconds = timeoutSecondsOf(result);
+        if (timeoutSeconds !== undefined) {
           if (!client) throw new Error('Cloud Tasks client not initialized');
-          const delaySeconds = Math.max(0, Math.ceil(result.timeoutSeconds));
+          const delaySeconds = Math.max(0, Math.ceil(timeoutSeconds));
           await client.createTask({
             parent,
             task: {
@@ -355,6 +377,12 @@ export function createQueue(config: CloudTasksConfig): Queue & {
   };
 
   return {
+    // The test pump delivers over loopback with the app's queue key. In
+    // production Cloud Tasks pushes to the target URL from outside the process,
+    // which cannot share the in-memory key, so route protection belongs to the
+    // platform (an OIDC-authenticated target or a private ingress).
+    queueAuthMode: isTestAtConstruct ? 'loopback' : 'skip',
+
     async queue(name, message, opts) {
       if (isTestMode()) {
         if (opts?.idempotencyKey) {
@@ -370,6 +398,7 @@ export function createQueue(config: CloudTasksConfig): Queue & {
             queueName: name,
             attempt: 1,
             message,
+            createdAt: new Date(),
             idempotencyKey: opts?.idempotencyKey,
           },
           opts?.delaySeconds,
