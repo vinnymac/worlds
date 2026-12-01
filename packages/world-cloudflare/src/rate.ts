@@ -146,14 +146,15 @@ export async function reserveRate(
   pending: RatePending,
 ): Promise<RateResult | null> {
   const receiptKey = 'receipt:' + pending.runId;
-  const previous = await store.get<{ slot: number; result: RateResult }>(receiptKey);
-  if (previous && previous.slot >= pending.slot)
-    return previous.slot === pending.slot ? previous.result : null;
-  const nowMs = Date.now();
+  const previous = await store.get<{ slot: number; nowMs: number; priorTat?: number }>(receiptKey);
+  if (previous && previous.slot > pending.slot) return null;
+  const replay = previous?.slot === pending.slot;
+  const nowMs = replay ? previous.nowMs : Date.now();
+  const priorTat = replay ? previous.priorTat : await store.get<number>('tat');
   const { creatorMessageId, ...call } = pending.call;
   const expiresAt = new Date(Math.min(+call.expiresAt, nowMs + MAX_RATE_WAIT_MS));
   const decision = decideRateLimit({
-    tatUs: await store.get<number>('tat'),
+    tatUs: priorTat,
     intervalUs: rateLimitIntervalUs(call),
     toleranceUs: rateLimitToleranceUs(call),
     nowUs: nowMs * 1000,
@@ -188,8 +189,8 @@ export async function reserveRate(
         ...(!immediate && creatorMessageId ? { creatorMessageId } : {}),
       },
     };
-    await store.put('tat', decision.tatUs);
+    if (!replay) await store.put('tat', decision.tatUs);
   }
-  await store.put(receiptKey, { slot: pending.slot, result });
+  if (!replay) await store.put(receiptKey, { slot: pending.slot, nowMs, priorTat });
   return result;
 }
