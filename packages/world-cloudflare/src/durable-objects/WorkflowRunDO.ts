@@ -1,4 +1,4 @@
-import { tokenCoordinator } from '../token.js';
+import { tokenCoordinator, type HookPointer } from '../token.js';
 import type { CloudflareStorageConfig } from '../storage.js';
 import { DurableObject } from 'cloudflare:workers';
 import type { AttributeChange, Event, Hook, Step, WorkflowRun } from '@workflow/world';
@@ -247,6 +247,20 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
   /**
    * Get a specific step
    */
+  async getHookPointer() {
+    return await this.ctx.storage.get<HookPointer | null>('pointer');
+  }
+  async setHookPointer(pointer: HookPointer) {
+    await this.ctx.storage.put('pointer', pointer);
+  }
+  async releaseHookPointer(runId: string, token: string) {
+    await this.ctx.storage.transaction(async (txn) => {
+      const pointer = await txn.get<HookPointer | null>('pointer');
+      if (pointer === undefined || (pointer?.runId === runId && pointer.token === token))
+        await txn.put('pointer', null);
+    });
+  }
+
   async getHook(hookId: string): Promise<Hook | null> {
     return (await this.ctx.storage.get<Hook>(HOOK_KEY_PREFIX + hookId)) ?? null;
   }

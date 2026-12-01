@@ -54,6 +54,7 @@ import {
   isLegacySpecVersion,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  mintedSpecVersion,
   SPEC_VERSION_CURRENT,
   slotToEventId,
   StepSchema,
@@ -126,6 +127,7 @@ export interface ApplyEventRequest {
 }
 
 export type ApplyEventErrorCode =
+  | 'UNSUPPORTED_CODE_REF'
   | 'VALUE_TOO_LARGE'
   | 'RUN_NOT_FOUND'
   | 'STEP_NOT_FOUND'
@@ -400,7 +402,13 @@ async function applyEventCore(
   ctx: ApplyEventContext,
 ): Promise<ApplyEventOutcome> {
   const { runId, data, now } = ctx;
-  const specVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
+  if (
+    (data.eventType === 'run_created' || data.eventType === 'run_started') &&
+    data.eventData?.dynamicWorkflowCodeRef !== undefined
+  ) {
+    return failure('UNSUPPORTED_CODE_REF', 'This world requires inline dynamicWorkflowCode');
+  }
+  const specVersion = data.specVersion ?? mintedSpecVersion();
 
   // Slot base for this transaction. The DO serializes applyEvent calls and
   // the storage transaction makes the read atomic with every append below,
