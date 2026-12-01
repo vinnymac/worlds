@@ -23,6 +23,7 @@ export const MIGRATION_FILES = [
   '0010_snapshots.sql',
   '0011_rate_limits.sql',
   '0012_orchestrator_leases.sql',
+  '0013_hook_resume_dedup.sql',
 ];
 
 /**
