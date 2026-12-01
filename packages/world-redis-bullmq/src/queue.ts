@@ -3,7 +3,10 @@ import { hasBinary } from './util.js';
 import {
   MessageId,
   type Queue as QueueInterface,
+  type QueueBatchResult,
+  type QueueOptions,
   type QueuePayload,
+  QueuePayloadSchema,
   type ValidQueueName,
 } from '@workflow/world';
 import {
@@ -189,23 +192,19 @@ export function createQueue(
   setQueueAuthKeySource(authSourceId, { current: authKey.current, reload: () => authKey.reload() });
   const logAuthRefusal = createLogLimiter();
 
-  const queue: QueueInterface['queue'] = async (name, message, opts) => {
+  /** The BullMQ job for one message. */
+  function jobFor(name: ValidQueueName, message: QueuePayload, opts: QueueOptions | undefined) {
     const messageId = MessageId.parse(`msg_${generateMessageId()}`);
     const delayMs = opts?.delaySeconds ? Math.max(0, opts.delaySeconds * 1000) : undefined;
-
-    // Core treats queue() success as a durability guarantee, so add()
-    // failures must propagate. BullMQ does NOT throw on dedup hits; the
-    // addJob script returns the existing job id, so any rejection here is a
-    // real failure (connection loss, OOM, ...) and swallowing it would strand
-    // the run.
-    await bullQueue.add(
+    return {
+      messageId,
       name,
-      {
+      data: {
         queueName: name,
         message: serializeQueueMessage(message),
         headers: callerHeaders(opts?.headers),
       },
-      {
+      opts: {
         jobId: messageId,
         delay: delayMs,
         attempts: maxAttempts,
@@ -224,9 +223,33 @@ export function createQueue(
         removeOnComplete: { age: 86_400, count: 1000 },
         removeOnFail: { age: 7 * 86_400 },
       },
-    );
+    };
+  }
 
-    return { messageId };
+  // Core treats queue() success as a durability guarantee, so add()
+  // failures must propagate. BullMQ does NOT throw on dedup hits; the
+  // addJob script returns the existing job id, so any rejection here is a
+  // real failure (connection loss, OOM, ...) and swallowing it would strand
+  // the run.
+  const queue: QueueInterface['queue'] = async (name, message, opts) => {
+    const job = jobFor(name, message, opts);
+    await bullQueue.add(job.name, job.data, job.opts);
+    return { messageId: job.messageId };
+  };
+
+  /** Every valid message in one `addBulk` transaction. A failed transaction
+   * adds none of them, so it rejects the whole batch. */
+  const queueBatch: NonNullable<QueueInterface['queueBatch']> = async (name, messages) => {
+    const planned = messages.map(({ message, opts }) =>
+      QueuePayloadSchema.safeParse(message).success ? jobFor(name, message, opts) : undefined,
+    );
+    const jobs = planned.filter((job) => job !== undefined);
+    if (jobs.length > 0) await bullQueue.addBulk(jobs);
+    return planned.map((job): QueueBatchResult =>
+      job
+        ? { messageId: job.messageId }
+        : { messageId: null, error: 'Invalid queue payload', retryable: false },
+    );
   };
 
   async function processJob(job: Job<QueueJobData>, token?: string): Promise<void> {
@@ -414,6 +437,7 @@ export function createQueue(
     createQueueHandler,
     getDeploymentId,
     queue,
+    queueBatch,
     queueAuthMode: 'loopback' as const,
     getQueueStats,
     async start() {
