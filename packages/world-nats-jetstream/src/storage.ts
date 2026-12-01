@@ -36,6 +36,9 @@ import type {
 } from '@workflow/world';
 import {
   applyAttributeChanges,
+  purgesUserDataOnFinish,
+  DeleteRunsDataRequestSchema,
+  type DeleteRunDataResult,
   entityResolveData,
   validateAttributeEventDataSize,
   EventSchema,
@@ -50,7 +53,6 @@ import {
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
-  requiresNewerWorld,
   slotToEventId,
   SPEC_VERSION_CURRENT,
   StepSchema,
@@ -61,6 +63,7 @@ import {
 } from '@workflow/world';
 import type { JetStreamClient } from '@nats-io/jetstream';
 import type { KV, KvEntry } from '@nats-io/kv';
+import { headers as createHeaders } from '@nats-io/transport-node';
 import { Kvm } from '@nats-io/kv';
 import { monotonicFactory } from 'ulid';
 import { parse, stringify } from '@fantasticfour/shared';
@@ -69,6 +72,7 @@ import { compact, debug } from './util.js';
 interface NatsStorageConfig {
   getJetStream: () => Promise<JetStreamClient>;
   keyPrefix: string;
+  purgeStreams?(runId: string): Promise<void>;
   terminalRunTTLMs?: number;
   maxEventsPerRun?: number;
 }
@@ -194,6 +198,13 @@ async function casMutate<T>(
     const entry = await getLiveEntry(bucket, key);
     if (!entry) return { type: 'missing' };
     const existing = parse<T>(kvValueToString(entry.value));
+    if (
+      existing &&
+      typeof existing === 'object' &&
+      'payloadsPurged' in existing &&
+      existing.payloadsPurged === true
+    )
+      throw new RunExpiredError('Run data has been purged');
     const result = mutate(existing);
     if (!result.write) return { type: 'unchanged', value: result.value };
     try {
@@ -250,7 +261,7 @@ function filterRunData(
   resolveData: ResolveData,
 ): WorkflowRun | WorkflowRunWithoutData {
   if (resolveData === 'none') {
-    const { input: _, output: __, ...rest } = run;
+    const { input: _, output: __, dynamicWorkflowCode: _code, ...rest } = run;
     return { input: undefined, output: undefined, ...rest };
   }
   return run;
@@ -281,6 +292,13 @@ async function collectIndexKeys(bucket: KV, prefix: string): Promise<string[]> {
 }
 
 /** An event object as persisted (before schema validation). */
+function resolveEvent(event: Event, mode: EventsResolveData): Event {
+  const skipInput =
+    mode === 'skip-step-inputs' &&
+    (event.eventType === 'step_created' || event.eventType === 'step_started');
+  return stripEventDataRefs(event, skipInput ? 'none' : mode);
+}
+
 export interface StoredEventShape {
   eventType: string;
   runId: string;
@@ -307,6 +325,118 @@ function eventKey(runId: string, eventId: string): string {
  * Uses a secondary index bucket (`<prefix>runs_by_status`) so that
  * `runs.list({ status })` no longer requires a full bucket scan.
  */
+function parseStoredEvent(event: Event): Event {
+  if ('payloadsPurged' in event) {
+    const { payloadsPurged: _, ...header } = event;
+    return header;
+  }
+  return EventSchema.parse(compact(event));
+}
+
+function shouldPurge(run: WorkflowRun) {
+  return (
+    isTerminalWorkflowRunStatus(run.status) &&
+    ((run.expiredAt !== undefined && run.expiredAt.getTime() <= Date.now()) ||
+      purgesUserDataOnFinish(run.attributes))
+  );
+}
+
+async function readRetainedRun(config: NatsStorageConfig, runs: KV, entry: KvEntry) {
+  const run = parse<WorkflowRun & { purgeComplete?: boolean }>(entry.string());
+  if (shouldPurge(run) && !run.purgeComplete) {
+    await purgeData(config, run.runId);
+    const final = await getLiveEntry(runs, run.runId);
+    if (!final) throw new WorkflowRunNotFoundError(run.runId);
+    return parse<WorkflowRun>(final.string());
+  }
+  return run;
+}
+
+async function purgeData(config: NatsStorageConfig, runId: string): Promise<DeleteRunDataResult> {
+  const js = await config.getJetStream();
+  const kv = new Kvm(js);
+  const runs = await kv.open(config.keyPrefix + 'runs');
+  const steps = await kv.open(config.keyPrefix + 'steps');
+  const events = await kv.open(config.keyPrefix + 'events');
+  // A subject rollup replaces all earlier revisions in the same broker write.
+  async function replace(entry: KvEntry, value: object) {
+    const headers = createHeaders();
+    headers.set('Nats-Rollup', 'sub');
+    await js.publish(`$KV.${entry.bucket}.${entry.key}`, stringify(value), {
+      headers,
+      expect: { lastSubjectSequence: entry.revision },
+    });
+  }
+  let outcome: 'deleted' | 'already_deleted' = 'deleted';
+  for (;;) {
+    const entry = await getLiveEntry(runs, runId);
+    if (!entry) return { runId, outcome: 'not_found' };
+    const run = parse<WorkflowRun>(entry.string());
+    if (!isTerminalWorkflowRunStatus(run.status))
+      return { runId, outcome: 'skipped', reason: 'run_not_terminal', status: run.status };
+    if (run.expiredAt && run.expiredAt <= new Date()) {
+      outcome = 'already_deleted';
+      break;
+    }
+    try {
+      await replace(entry, {
+        ...run,
+        input: undefined,
+        output: undefined,
+        error: undefined,
+        executionContext: undefined,
+        startHook: undefined,
+        dynamicWorkflowCode: undefined,
+        expiredAt: new Date(),
+      });
+      break;
+    } catch (error) {
+      if (!isWrongLastSequence(error)) throw error;
+    }
+  }
+  for (const bucket of [steps, events]) {
+    for (const suffix of await collectIndexKeys(bucket, runId + '.')) {
+      for (;;) {
+        const entry = await getLiveEntry(bucket, runId + '.' + suffix);
+        if (!entry) break;
+        const row = parse<Record<string, unknown>>(entry.string());
+        if (row.payloadsPurged === true) break;
+        if (
+          bucket === events &&
+          row.eventType === 'hook_created' &&
+          typeof row.correlationId === 'string'
+        ) {
+          const hooks = await kv.open(config.keyPrefix + 'hooks');
+          const hook = await hooks.get(row.correlationId);
+          if (hook && hook.operation !== 'PUT')
+            await hooks.purge(row.correlationId, { previousSeq: hook.revision });
+        }
+        for (const field of ['input', 'output', 'error', 'eventData']) delete row[field];
+        try {
+          await replace(entry, { ...row, payloadsPurged: true });
+          break;
+        } catch (error) {
+          if (!isWrongLastSequence(error)) throw error;
+        }
+      }
+    }
+  }
+  await config.purgeStreams?.(runId);
+  for (;;) {
+    const entry = await getLiveEntry(runs, runId);
+    if (!entry) return { runId, outcome: 'not_found' };
+    const run = parse<WorkflowRun & { purgeComplete?: boolean }>(entry.string());
+    if (run.purgeComplete) break;
+    try {
+      await replace(entry, { ...run, purgeComplete: true });
+      break;
+    } catch (error) {
+      if (!isWrongLastSequence(error)) throw error;
+    }
+  }
+  return { runId, outcome };
+}
+
 export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
   const { getJetStream, keyPrefix } = config;
   let runsBucket: KV;
@@ -332,7 +462,7 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
     const result = await casMutate<WorkflowRun>(runsBucket, runId, (existing) => {
       // Same newer-spec refusal as the event path: this world must not
       // mutate a run it cannot fully read.
-      if (existing.specVersion !== undefined && requiresNewerWorld(existing.specVersion)) {
+      if (existing.specVersion !== undefined && existing.specVersion > SPEC_VERSION_CURRENT) {
         throw new RunNotSupportedError(existing.specVersion, SPEC_VERSION_CURRENT);
       }
       const currentAttributes = existing.attributes ?? {};
@@ -361,8 +491,7 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
         // run.exists() and pollReturnValue's not-found retry tolerance.
         throw new WorkflowRunNotFoundError(id);
       }
-      const data = kvValueToString(entry.value);
-      const run = parse<WorkflowRun>(data);
+      const run = await readRetainedRun(config, runsBucket, entry);
       const parsed = WorkflowRunSchema.parse(compact(run));
       const resolveData = params?.resolveData ?? 'all';
       return filterRunData(parsed, resolveData);
@@ -393,8 +522,7 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
             const entry = await getLiveEntry(runsBucket, runId);
             if (!entry) continue;
 
-            const data = kvValueToString(entry.value);
-            const run = parse<WorkflowRun>(data);
+            const run = await readRetainedRun(config, runsBucket, entry);
 
             const nameMatches = !params?.workflowName || run.workflowName === params.workflowName;
             if (
@@ -414,8 +542,7 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
       } else {
         // No status filter: fall back to a scan of live entries
         for await (const entry of listLiveEntries(runsBucket)) {
-          const data = kvValueToString(entry.value);
-          const run: WorkflowRun = parse<WorkflowRun>(data);
+          const run = await readRetainedRun(config, runsBucket, entry);
 
           const statusMatches = !params?.status || run.status === params.status;
           const nameMatches = !params?.workflowName || run.workflowName === params.workflowName;
@@ -449,6 +576,31 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
       };
     }) as Storage['runs']['list'],
 
+    async deleteDataMany(request) {
+      const { runIds } = DeleteRunsDataRequestSchema.parse(request);
+      const results: DeleteRunDataResult[] = [];
+      for (const runId of runIds) {
+        try {
+          results.push(await purgeData(config, runId));
+        } catch {
+          results.push({ runId, outcome: 'failed', code: 'purge_failed', retryable: true });
+        }
+      }
+      const count = (outcome: DeleteRunDataResult['outcome']) =>
+        results.filter((r) => r.outcome === outcome).length;
+      return {
+        results,
+        summary: {
+          requested: runIds.length,
+          deleted: count('deleted'),
+          alreadyDeleted: count('already_deleted'),
+          skipped: count('skipped'),
+          notCreated: 0,
+          notFound: count('not_found'),
+          failed: count('failed'),
+        },
+      };
+    },
     experimentalSetAttributes,
   };
 }
@@ -909,6 +1061,11 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       if (!entry) continue;
       events.push(parse<Event>(kvValueToString(entry.value)));
     }
+    const entry = await getLiveEntry(runsBucket, runId);
+    if (entry && shouldPurge(await readRetainedRun(config, runsBucket, entry))) {
+      for (const event of events) Reflect.deleteProperty(event, 'eventData');
+      return events.map((event) => Object.assign(event, { payloadsPurged: true }));
+    }
     return events;
   }
 
@@ -919,9 +1076,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
   ): Promise<{ events: Event[]; cursor: string | null; hasMore: boolean }> {
     const eventsList = await loadEventsForRun(runId);
     eventsList.sort((a, b) => compareIds(a.eventId, b.eventId));
-    const events = eventsList.map((e) =>
-      stripEventDataRefs(EventSchema.parse(compact(e)), resolveData),
-    );
+    const events = eventsList.map((e) => resolveEvent(parseStoredEvent(e), resolveData));
     return { events, cursor: events.at(-1)?.eventId ?? null, hasMore: false };
   }
 
@@ -956,8 +1111,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     const events: Event[] = [];
     for (const entry of entries) {
       if (!entry) continue;
-      const parsed = EventSchema.parse(compact(parse<Event>(kvValueToString(entry.value))));
-      events.push(stripEventDataRefs(parsed, resolveData));
+      const parsed = parseStoredEvent(parse<Event>(kvValueToString(entry.value)));
+      events.push(resolveEvent(parsed, resolveData));
     }
     return {
       ...result,
@@ -979,6 +1134,17 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     return min;
   }
 
+  async function releaseHookToken(token: string, hookId: string) {
+    const owner = await getLiveEntry(hooksTokenBucket, token);
+    if (owner?.string() === hookId) {
+      try {
+        await hooksTokenBucket.delete(token, { previousSeq: owner.revision });
+      } catch (error) {
+        if (!isWrongLastSequence(error)) throw error;
+      }
+    }
+  }
+
   // Helper: Clean up hooks when run reaches terminal status
   async function cleanupHooks(runId: string): Promise<void> {
     await initBuckets();
@@ -990,8 +1156,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         if (hookEntry) {
           const hookData = kvValueToString(hookEntry.value);
           const hook = parse<Hook>(hookData);
-          await hooksBucket.delete(hook.hookId);
-          await hooksTokenBucket.delete(hook.token);
+          await hooksBucket.purge(hook.hookId, { previousSeq: hookEntry.revision });
+          await releaseHookToken(hook.token, hook.hookId);
         }
         await removeHookIndex(runId, hookId);
       } catch {
@@ -1078,7 +1244,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
         await eventsBucket.put(eventKey(runId, eventId), stringify(event));
         const parsed = EventSchema.parse(event);
-        return { event: stripEventDataRefs(parsed, resolveData) };
+        return { event: resolveEvent(parsed, resolveData) };
       }
 
       default:
@@ -1125,12 +1291,15 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       specVersion?: number;
     } | null = null;
 
-    const skipRunValidationEvents = ['step_completed', 'step_retrying'];
-    if (data.eventType !== 'run_created' && !skipRunValidationEvents.includes(data.eventType)) {
+    if (data.eventType !== 'run_created') {
       const runEntry = await getLiveEntry(runsBucket, effectiveRunId);
       if (runEntry) {
         const runData = kvValueToString(runEntry.value);
         const parsed = parse<WorkflowRun>(runData);
+        if (shouldPurge(parsed)) {
+          await purgeData(config, effectiveRunId);
+          throw new RunExpiredError('Run data has been purged');
+        }
         currentRun = {
           status: parsed.status,
           specVersion: parsed.specVersion,
@@ -1231,7 +1400,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
     // Version compatibility
     if (currentRun) {
-      if (requiresNewerWorld(currentRun.specVersion)) {
+      if ((currentRun.specVersion ?? 0) > SPEC_VERSION_CURRENT) {
         throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_CURRENT);
       }
 
@@ -1260,7 +1429,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
         const parsed = EventSchema.parse(stored);
         return {
-          event: stripEventDataRefs(parsed, resolveData),
+          event: resolveEvent(parsed, resolveData),
           run: fullRunEntry
             ? (filterRunData(
                 WorkflowRunSchema.parse(
@@ -1275,7 +1444,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
       // For run_started on terminal runs, use RunExpiredError so the
       // runtime knows to exit without retrying.
-      if (data.eventType === 'run_started') {
+      if (data.eventType === 'run_started' || data.eventType === 'step_started') {
         throw new RunExpiredError(
           `Workflow run "${effectiveRunId}" is already in terminal state "${currentRun.status}"`,
         );
@@ -1440,7 +1609,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
             })();
       const parsed = EventSchema.parse(storedEvent);
       return {
-        event: stripEventDataRefs(parsed, resolveData),
+        event: resolveEvent(parsed, resolveData),
         run,
         maxEvents: maxEventsPerRun,
       };
@@ -1488,7 +1657,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         step = StepSchema.parse(compact(parse<Step>(kvValueToString(existing.value))));
       }
       const parsed = EventSchema.parse(outcome.event);
-      return { event: stripEventDataRefs(parsed, resolveData), step };
+      return { event: resolveEvent(parsed, resolveData), step };
     }
 
     if (data.eventType === 'hook_created') {
@@ -1522,9 +1691,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
             // lost: resume the partial create.
             tokenOutcome = 'claimed';
           } else {
-            // Dangling token index (crash during hook cleanup): the owning
-            // entity is gone, so the token is free; heal and retry.
-            await hooksTokenBucket.delete(eventData.token).catch(() => {});
+            // The winning create may still be writing its hook entity.
+            await delay(CLAIM_POLL_INTERVAL_MS);
           }
           continue;
         }
@@ -1561,7 +1729,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
         const parsedConflict = EventSchema.parse(conflictEvent);
         return {
-          event: stripEventDataRefs(parsedConflict, resolveData),
+          event: resolveEvent(parsedConflict, resolveData),
           hook: undefined,
         };
       }
@@ -1583,22 +1751,36 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         }
         hook = HookSchema.parse(compact(existingHook!));
         const parsed = EventSchema.parse(outcome.event);
-        return { event: stripEventDataRefs(parsed, resolveData), hook };
+        return { event: resolveEvent(parsed, resolveData), hook };
       }
 
-      const newHook: Hook = {
-        runId: effectiveRunId,
-        hookId,
-        token: eventData.token,
-        ownerId: '',
-        projectId: '',
-        environment: '',
-        metadata: eventData.metadata,
-        specVersion: effectiveSpecVersion,
-        createdAt: now,
-        ...(eventData.isWebhook !== undefined ? { isWebhook: eventData.isWebhook } : {}),
-        ...(eventData.isSystem !== undefined ? { isSystem: eventData.isSystem } : {}),
-      };
+      const runEntry = await getLiveEntry(runsBucket, effectiveRunId);
+      if (!runEntry) throw new WorkflowRunNotFoundError(effectiveRunId);
+      const ownerRun = parse<WorkflowRun>(runEntry.string());
+      const newHook = HookSchema.parse(
+        compact({
+          runId: effectiveRunId,
+          hookId,
+          token: eventData.token,
+          ownerId: '',
+          projectId: '',
+          environment: '',
+          metadata: eventData.metadata,
+          resumeContext: {
+            deploymentId: ownerRun.deploymentId,
+            workflowName: ownerRun.workflowName,
+            runSpecVersion: ownerRun.specVersion,
+            encryptionPublicKey: ownerRun.encryptionPublicKey,
+            nodeVersion: ownerRun.executionContext?.nodeVersion,
+            workflowCoreVersion: ownerRun.executionContext?.workflowCoreVersion,
+            traceCarrier: ownerRun.executionContext?.traceCarrier,
+          },
+          specVersion: effectiveSpecVersion,
+          createdAt: now,
+          ...(eventData.isWebhook !== undefined ? { isWebhook: eventData.isWebhook } : {}),
+          ...(eventData.isSystem !== undefined ? { isSystem: eventData.isSystem } : {}),
+        }),
+      );
 
       await hooksBucket.put(hookId, stringify(newHook));
       await indexHook(effectiveRunId, hookId);
@@ -1613,7 +1795,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       }
       hook = HookSchema.parse(compact(newHook));
       const parsed = EventSchema.parse(outcome.event);
-      return { event: stripEventDataRefs(parsed, resolveData), hook };
+      return { event: resolveEvent(parsed, resolveData), hook };
     }
 
     if (data.eventType === 'wait_created') {
@@ -1653,7 +1835,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         wait = WaitSchema.parse(compact(parse<Wait>(kvValueToString(existing.value))));
       }
       const parsed = EventSchema.parse(outcome.event);
-      return { event: stripEventDataRefs(parsed, resolveData), wait };
+      return { event: resolveEvent(parsed, resolveData), wait };
     }
 
     // ============================================================
@@ -1892,7 +2074,11 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       const stepId = data.correlationId;
       const stepKey = `${effectiveRunId}.${stepId}`;
       if (!validatedStep && lazyStepStart) {
-        const lazyData = data.eventData as { stepName: string; input: unknown };
+        const lazyData = data.eventData;
+        if (!lazyData?.stepName || lazyData.input === undefined)
+          throw new WorkflowWorldError('Lazy step start requires stepName and input', {
+            status: 400,
+          });
         const newStep = {
           runId: effectiveRunId,
           stepId,
@@ -1917,7 +2103,12 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           createdAt: now,
           specVersion: effectiveSpecVersion,
           correlationId: stepId,
-          eventData: { stepName: lazyData.stepName, input: lazyData.input },
+          eventData: {
+            stepName: lazyData.stepName,
+            input: lazyData.input,
+            workflowName: lazyData.workflowName,
+            inline: lazyData.inline,
+          },
         });
         if (outcome.type === 'exists') {
           throw new EntityConflictError(`Step "${stepId}" already created`);
@@ -2065,8 +2256,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         throw new EntityConflictError(`Hook "${data.correlationId}" already disposed`);
       }
       const existingHook = parse<Hook>(kvValueToString(hookEntry.value));
-      await hooksBucket.delete(data.correlationId);
-      await hooksTokenBucket.delete(existingHook.token);
+      await hooksBucket.purge(data.correlationId, { previousSeq: hookEntry.revision });
+      await releaseHookToken(existingHook.token, existingHook.hookId);
       await removeHookIndex(effectiveRunId, data.correlationId);
     }
 
@@ -2103,6 +2294,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       specVersion: effectiveSpecVersion,
     };
 
+    if (data.eventType === 'step_started' && data.eventData)
+      eventBody.eventData = { ...data.eventData, input: undefined };
     // Strip eventData from run_started events before storage
     if (data.eventType === 'run_started' && 'eventData' in eventBody) {
       delete (eventBody as { eventData?: unknown }).eventData;
@@ -2176,7 +2369,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     }
 
     const base: EventResult = {
-      event: stripEventDataRefs(parsed, resolveData),
+      event: resolveEvent(parsed, resolveData),
       run,
       step,
       hook,
@@ -2200,7 +2393,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
   async function listEvents(params: ListEventsParams): Promise<EventListResponse> {
     params.signal?.throwIfAborted();
     await initBuckets();
-    const limit = params?.pagination?.limit ?? 100;
+    const limit = params.pagination?.limit ?? Infinity;
     const sortOrder = params.pagination?.sortOrder || 'asc';
     const resolveData = params?.resolveData ?? 'all';
 
@@ -2227,8 +2420,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
     return {
       data: values.map((v) => {
-        const parsed = EventSchema.parse(compact(v));
-        return stripEventDataRefs(parsed, resolveData);
+        const parsed = parseStoredEvent(v);
+        return resolveEvent(parsed, resolveData);
       }),
       maxEvents: maxEventsPerRun,
       cursor: values.at(-1)?.eventId ?? null,
@@ -2242,6 +2435,32 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     params?: CreateEventParams,
   ): Promise<EventResult> => {
     const result = await createImpl(runId, data, params);
+    if (entityResolveData(params?.resolveData) === 'none') {
+      if (result.run) {
+        delete result.run.input;
+        delete result.run.output;
+        delete result.run.dynamicWorkflowCode;
+      }
+      if (result.step) {
+        delete result.step.input;
+        delete result.step.output;
+      }
+      if (result.hook) delete result.hook.metadata;
+    }
+    const id = result.event?.runId ?? runId;
+    if (id) {
+      const entry = await getLiveEntry(runsBucket, id);
+      const run = entry && parse<WorkflowRun>(entry.string());
+      if (run && shouldPurge(run)) {
+        await purgeData(config, id);
+        if (!isTerminalRunEventType(data.eventType))
+          throw new RunExpiredError('Run data has been purged');
+        const stored = await getLiveEntry(runsBucket, id);
+        if (stored)
+          result.run = WorkflowRunSchema.parse(compact(parse<WorkflowRun>(stored.string())));
+        if (result.event) Reflect.deleteProperty(result.event, 'eventData');
+      }
+    }
     const resolveData = params?.resolveData ?? 'all';
 
     // Inline-delta optimization: the delta of events strictly after
@@ -2276,8 +2495,14 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         });
       }
       const event = parse<Event>(kvValueToString(entry.value));
-      const parsed = EventSchema.parse(compact(event));
-      return stripEventDataRefs(parsed, params?.resolveData ?? 'all');
+      const owner = await getLiveEntry(runsBucket, runId);
+      if (owner && shouldPurge(await readRetainedRun(config, runsBucket, owner))) {
+        Reflect.deleteProperty(event, 'eventData');
+        Reflect.deleteProperty(event, 'payloadsPurged');
+        return event;
+      }
+      const parsed = parseStoredEvent(event);
+      return resolveEvent(parsed, params?.resolveData ?? 'all');
     },
 
     list: listEvents,
@@ -2319,8 +2544,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
       return {
         data: values.map((v) => {
-          const parsed = EventSchema.parse(compact(v));
-          return stripEventDataRefs(parsed, resolveData);
+          const parsed = parseStoredEvent(v);
+          return resolveEvent(parsed, resolveData);
         }),
         cursor: values.at(-1)?.eventId ?? null,
         hasMore,
@@ -2356,6 +2581,15 @@ export function createStepsStorage(config: NatsStorageConfig): Storage['steps'] 
       });
     })());
 
+  async function scrubIfPurged(runId: string, steps: (Step | StepWithoutData)[]) {
+    const runs = await new Kvm(await getJetStream()).open(keyPrefix + 'runs');
+    const entry = await getLiveEntry(runs, runId);
+    if (entry && shouldPurge(await readRetainedRun(config, runs, entry))) {
+      for (const step of steps)
+        for (const field of ['input', 'output', 'error']) Reflect.deleteProperty(step, field);
+    }
+  }
+
   return {
     get: (async (runId: string, stepId: string, params?: GetStepParams) => {
       await initBuckets();
@@ -2371,6 +2605,7 @@ export function createStepsStorage(config: NatsStorageConfig): Storage['steps'] 
       const step = parse<Step>(data);
       const parsed = StepSchema.parse(compact(step));
       const resolveData = params?.resolveData ?? 'all';
+      await scrubIfPurged(runId, [parsed]);
       return filterStepData(parsed, resolveData);
     }) as Storage['steps']['get'],
 
@@ -2397,6 +2632,7 @@ export function createStepsStorage(config: NatsStorageConfig): Storage['steps'] 
         }
       }
 
+      await scrubIfPurged(params.runId, steps);
       // Sort by stepId descending (matches world-postgres)
       steps.sort((a, b) => compareIds(b.stepId, a.stepId));
 

@@ -74,6 +74,82 @@ describe('Storage (NATS JetStream integration)', () => {
     await container?.stop();
   });
 
+  it('purges retained KV revisions, streams and late step results', async () => {
+    const { run } = await world.events.create(null, {
+      eventType: 'run_created',
+      eventData: {
+        workflowName: 'purged',
+        deploymentId: 'd',
+        input: ['secret'],
+        attributes: { $retention: '0' },
+        allowReservedAttributes: true,
+      },
+    });
+    const runId = run!.runId;
+    await world.events.create(runId, {
+      eventType: 'step_started',
+      correlationId: 's',
+      eventData: { stepName: 's', input: ['secret'] },
+    });
+    await world.streams.write(runId, 's', 'secret');
+    await world.events.create(runId, {
+      eventType: 'run_completed',
+      eventData: { output: 'secret' },
+    });
+    await expect(
+      world.events.create(runId, {
+        eventType: 'step_completed',
+        correlationId: 's',
+        eventData: { result: 'late' },
+      }),
+    ).rejects.toMatchObject({ name: 'RunExpiredError' });
+    expect((await world.runs.get(runId)).input).toBeUndefined();
+    expect((await world.steps.get(runId, 's')).input).toBeUndefined();
+    expect((await world.events.list({ runId })).data.every((e) => !('eventData' in e))).toBe(true);
+    await expect(world.streams.getChunks(runId, 's')).rejects.toMatchObject({
+      name: 'RunExpiredError',
+    });
+    const nc = await connect({ servers: natsUrl });
+    try {
+      const runs = await new Kvm(jetstream(nc)).open('test_runs');
+      const revisions = [];
+      for await (const entry of await runs.history({ key: runId })) revisions.push(entry.string());
+      expect(revisions).toHaveLength(1);
+      expect(revisions[0]).not.toContain('secret');
+    } finally {
+      await nc.close();
+    }
+  });
+
+  it('omits step inputs during replay and filters by multiple run statuses', async () => {
+    const result = await world.events.create(null, {
+      eventType: 'run_created',
+      eventData: { workflowName: 'status-array', deploymentId: 'd', input: ['run input'] },
+    });
+    const runId = result.run!.runId;
+    const step = await world.events.create(
+      runId,
+      {
+        eventType: 'step_created',
+        correlationId: 's',
+        eventData: { stepName: 's', input: ['secret'] },
+      },
+      { resolveData: 'skip-step-inputs' },
+    );
+    expect(
+      step.event && ('eventData' in step.event ? step.event.eventData : {}),
+    ).not.toHaveProperty('input');
+    const page = await world.events.list({ runId, resolveData: 'skip-step-inputs' });
+    expect(page.data[0]).toHaveProperty('eventData.input', ['run input']);
+    expect(page.data[1]).not.toHaveProperty('eventData.input');
+    expect((await world.runs.list({ status: [], workflowName: 'status-array' })).data).toEqual([]);
+    expect(
+      (
+        await world.runs.list({ status: ['running', 'pending'], workflowName: 'status-array' })
+      ).data.map((r) => r.runId),
+    ).toContain(runId);
+  });
+
   describe('Event idempotency', () => {
     it('rejects a duplicate run_created with EntityConflictError', async () => {
       const workflowName = 'test-workflow-idempotent';

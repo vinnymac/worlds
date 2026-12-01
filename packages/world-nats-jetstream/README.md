@@ -395,3 +395,11 @@ Issues and pull requests welcome at [github.com/vinnymac/worlds](https://github.
 ## License
 
 Apache-2.0
+
+## Stable Workflow v5
+
+The default minted spec is 8. JetStream KV elects a writer for each event slot and creation claim. Separate KV buckets store the log and its entity projections. A broker or process failure between those writes can require recovery. Hooks cannot atomically take a token across two run logs, so the world leaves `hookForceClaim` undeclared.
+
+The HTTP flow route uses `queueAuthMode: 'loopback'`. Each consumer dispatches to its configured application URL with the SDK queue key. For a separate consumer process, set the same secret `WORKFLOW_NATS_QUEUE_AUTH_KEY` in the consumer and receiving app. Generate it with `generateQueueAuthKey()` from `@workflow/utils`. Co-located consumers use the process-local key. Keep the existing JetStream consumer acknowledgement deadline during rolling deployments.
+
+A terminal run with `$retention: "0"` keeps its metadata and event positions. Purging uses JetStream subject rollups to discard retained KV revisions and removes the run's stream messages. Deployment credentials need publish access to the world KV subjects and permission to purge its streams. `runs.deleteDataMany` also purges terminal runs on demand. Drain ULID-numbered runs on the v4 deployment before switching consumers to v5.
