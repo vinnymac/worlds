@@ -14,6 +14,7 @@ import {
 import {
   applyEvent,
   purgeRunData,
+  putRun,
   type ApplyEventOutcome,
   type ApplyEventRequest,
   EVENT_KEY_PREFIX,
@@ -254,7 +255,7 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
           updatedAt: new Date(),
         }),
       );
-      await txn.put('run', updated);
+      await putRun(storeFrom(txn), updated);
       return { ok: true as const, attributes: updated.attributes };
     });
   }
@@ -272,6 +273,16 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
 
   async saveSnapshot(bytes: Uint8Array) {
     return this.ctx.storage.transaction((txn) => saveSnapshot(storeFrom(txn), bytes));
+  }
+
+  async readRunRevision(includeRun: boolean) {
+    await this.ensureSchema();
+    return this.ctx.storage.transaction(async (txn) => {
+      const store = storeFrom(txn);
+      const revision = (await store.get<number>('runRevision')) ?? 0;
+      const run = includeRun ? ((await store.get<WorkflowRun>('run')) ?? null) : null;
+      return { run, revision };
+    });
   }
 
   async getRun(): Promise<WorkflowRun | null> {

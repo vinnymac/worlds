@@ -292,6 +292,12 @@ function seedAttributeChanges(attributes: Record<string, string> | undefined): A
   return Object.entries(attributes ?? {}).map(([key, value]) => ({ key, value }));
 }
 
+export async function putRun(store: EventStore, run: WorkflowRun) {
+  const revision = (await store.get<number>('runRevision')) ?? 0;
+  await store.put(RUN_KEY, run);
+  await store.put('runRevision', revision + 1);
+}
+
 export async function purgeRunData(
   store: EventStore,
   runId: string,
@@ -303,7 +309,7 @@ export async function purgeRunData(
     return { runId, outcome: 'skipped', reason: 'run_not_terminal', status: run.status };
   if (run.expiredAt && run.expiredAt <= now) return { runId, outcome: 'already_deleted' };
   await deleteSnapshot(store);
-  await store.put(RUN_KEY, {
+  await putRun(store, {
     ...run,
     input: undefined,
     output: undefined,
@@ -549,7 +555,7 @@ async function applyEventCore(
           encryptionPublicKey,
         },
       });
-      await store.put(RUN_KEY, createdRun);
+      await putRun(store, createdRun);
       await putEvent(runCreatedEvent);
       currentRun = createdRun;
       bootstrapped = { workflowName, createdAt: now };
@@ -722,7 +728,7 @@ async function applyEventCore(
         }),
       );
       const event = buildEvent({ ...data });
-      await store.put(RUN_KEY, run);
+      await putRun(store, run);
       await putEvent(event);
       return {
         ok: true,
@@ -759,7 +765,7 @@ async function applyEventCore(
         }),
       );
       const event = buildEvent({ ...data });
-      await store.put(RUN_KEY, run);
+      await putRun(store, run);
       await putEvent(event);
       return {
         ok: true,
@@ -787,7 +793,7 @@ async function applyEventCore(
         }),
       );
       const event = buildEvent({ ...data });
-      await store.put(RUN_KEY, run);
+      await putRun(store, run);
       await putEvent(event);
       const releasedHooks = await releaseAllHooks(store);
       await deleteAllWaits(store);
@@ -811,7 +817,7 @@ async function applyEventCore(
         }),
       );
       const event = buildEvent({ ...data });
-      await store.put(RUN_KEY, run);
+      await putRun(store, run);
       await putEvent(event);
       const releasedHooks = await releaseAllHooks(store);
       await deleteAllWaits(store);
@@ -833,7 +839,7 @@ async function applyEventCore(
         }),
       );
       const event = buildEvent({ ...data });
-      await store.put(RUN_KEY, run);
+      await putRun(store, run);
       await putEvent(event);
       const releasedHooks = await releaseAllHooks(store);
       await deleteAllWaits(store);
@@ -875,7 +881,7 @@ async function applyEventCore(
         }),
       );
       const event = buildEvent({ ...data });
-      await store.put(RUN_KEY, run);
+      await putRun(store, run);
       await putEvent(event);
       return { ok: true, event, run, releasedHooks: [] };
     }

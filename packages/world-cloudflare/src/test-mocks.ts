@@ -22,6 +22,7 @@ import {
 import {
   applyEvent,
   purgeRunData,
+  putRun,
   type ApplyEventOutcome,
   type ApplyEventRequest,
   EVENT_KEY_PREFIX,
@@ -212,7 +213,7 @@ class MockWorkflowRunDOStub {
         updatedAt: new Date(),
       }),
     );
-    await this.store.put('run', updated);
+    await putRun(this.store, updated);
     return { ok: true, attributes: updated.attributes };
   }
 
@@ -226,6 +227,15 @@ class MockWorkflowRunDOStub {
 
   async saveSnapshot(bytes: Uint8Array) {
     return this.serialize(() => saveSnapshot(this.store, bytes));
+  }
+
+  async readRunRevision(includeRun: boolean) {
+    return this.serialize(async () => {
+      const store = this.store;
+      const revision = (await store.get<number>('runRevision')) ?? 0;
+      const run = includeRun ? ((await store.get<WorkflowRun>('run')) ?? null) : null;
+      return { run, revision };
+    });
   }
 
   async getRun(): Promise<WorkflowRun | null> {
