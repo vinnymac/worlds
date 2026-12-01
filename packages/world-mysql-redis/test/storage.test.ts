@@ -223,6 +223,8 @@ describe('Storage (MySQL + Redis integration)', () => {
     expect(result.event?.eventId).toBe(slotToEventId(FIRST_EVENT_SLOT));
     expect(result.run).toMatchObject({ status: 'running', dynamicWorkflowCode: code, startHook });
     expect((await events.list({ runId })).data).toEqual([result.event]);
+    const lean = await events.list({ runId, resolveData: 'none' });
+    expect(lean.data[0]).not.toHaveProperty('eventData.dynamicWorkflowCode');
     expect((await runs.get(runId, { resolveData: 'none' })).dynamicWorkflowCode).toBeUndefined();
   });
 

@@ -543,7 +543,16 @@ function resolveEventData(event: Event, mode: EventsResolveData): Event {
     const { input: _input, ...eventData } = event.eventData;
     return { ...event, eventData } as Event;
   }
-  return stripEventDataRefs(event, mode);
+  const resolved = stripEventDataRefs(event, mode);
+  if (
+    mode === 'none' &&
+    (resolved.eventType === 'run_created' || resolved.eventType === 'run_started') &&
+    resolved.eventData?.dynamicWorkflowCode !== undefined
+  ) {
+    const { dynamicWorkflowCode: _code, ...eventData } = resolved.eventData;
+    return { ...resolved, eventData } as Event;
+  }
+  return resolved;
 }
 
 /** Payload columns stripped for `resolveData: 'none'`. Legacy `errorJson` is
