@@ -15,6 +15,10 @@ import type {
   CreateEventRequest,
   Event,
   EventResult,
+  DeleteRunDataResult,
+  DeleteRunsDataRequest,
+  DeleteRunsDataResult,
+  EventListResponse,
   EventsResolveData,
   GetEventParams,
   GetHookParams,
@@ -40,7 +44,9 @@ import {
   entityResolveData,
   EventSchema,
   eventIdToSlot,
+  DeleteRunsDataRequestSchema,
   FIRST_EVENT_SLOT,
+  getEventDataRefFields,
   HookSchema,
   isChildEntityCreationEvent,
   isHookEventRequiringExistence,
@@ -49,11 +55,13 @@ import {
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   slotToEventId,
   stripEventDataRefs,
   validateAttributeChanges,
+  validateAttributeEventDataSize,
   WaitSchema,
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
@@ -74,7 +82,7 @@ import {
  * All documents in `workflow_runs` container share a partition key of /runId
  * and are distinguished by their `type` field.
  */
-type DocType = 'run' | 'event' | 'step' | 'hook' | 'wait' | 'attrclaim';
+type DocType = 'run' | 'event' | 'step' | 'hook' | 'wait' | 'attrclaim' | 'resume';
 
 type CosmosDoc = Record<string, unknown>;
 
@@ -99,6 +107,8 @@ interface CosmosStorageConfig {
   /** Per-run event ceiling reported as `EventResult.maxEvents`. Defaults to
    * `WORKFLOW_MAX_EVENTS` or {@link DEFAULT_MAX_EVENTS_PER_RUN}. */
   maxEventsPerRun?: number;
+  /** Drops a run's stream chunks when its data is purged. */
+  purgeStreams?: (runId: string) => Promise<void>;
 }
 
 /** Event document fields minus identity; the slot allocator assigns the id. */
@@ -110,6 +120,10 @@ interface EventBody {
   eventData?: Uint8Array;
   specVersion: number;
   createdAt: string;
+  /** Hook resume dedup key, round-tripped on hook_received events. */
+  resumeId?: string;
+  /** Set when the event's user data was scrubbed at write or by a purge. */
+  purged?: boolean;
 }
 
 /** Resolve the per-run event ceiling: explicit config, then
@@ -166,6 +180,14 @@ function filterData<T extends object>(
     return newData;
   }
   return data;
+}
+
+type HookCreateResult = { hook?: Hook; conflictEventDoc?: CosmosDoc; eventDoc?: CosmosDoc };
+
+/** Dynamic workflow code lives on the run document, never in the event log. */
+function withoutDynamicCode(eventData: Record<string, unknown>): Record<string, unknown> {
+  const { dynamicWorkflowCode: _code, dynamicWorkflowCodeRef: _ref, ...rest } = eventData;
+  return rest;
 }
 
 function filterRunData<T extends WorkflowRun>(
@@ -248,7 +270,7 @@ function deserializeStep(doc: Record<string, unknown>): Step {
  * Deserialize an event document from Cosmos DB.
  */
 function deserializeEvent(doc: Record<string, unknown>): Event {
-  const data = stripCosmosMetadata(doc);
+  const { purged: _purged, ...data } = stripCosmosMetadata(doc);
   return {
     ...data,
     eventData: data.eventData ? decodeCbor(data.eventData) : undefined,
@@ -298,7 +320,63 @@ function deserializeWait(doc: Record<string, unknown>): Wait {
   );
 }
 
-export function createStorage(config: CosmosStorageConfig): Storage {
+/** A terminal run whose user data is gone, so a late write must not restore it.
+ * A future `expiredAt` is a retention deadline, not a deletion. */
+function runDataPurged(runDoc: CosmosDoc | undefined): boolean {
+  if (!runDoc || !isTerminalWorkflowRunStatus(runDoc.status as string)) {
+    return false;
+  }
+  if (purgesUserDataOnFinish(runDoc.attributes as Record<string, string> | undefined)) {
+    return true;
+  }
+  const expiredAt = fromCosmosTimestamp(runDoc.expiredAt);
+  return expiredAt !== undefined && expiredAt.getTime() <= Date.now();
+}
+
+/** Drop the user payloads an event carries; the envelope stays parseable. */
+function scrubEventData(
+  eventType: string,
+  eventData: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (eventData === undefined) return undefined;
+  const scrubbed = { ...eventData };
+  for (const field of getEventDataRefFields(eventType)) {
+    delete scrubbed[field];
+  }
+  if (eventType === 'run_created' || eventType === 'run_started') {
+    delete scrubbed.dynamicWorkflowCode;
+    delete scrubbed.dynamicWorkflowCodeRef;
+    const { startHook } = scrubbed;
+    if (typeof startHook === 'object' && startHook !== null) {
+      const { metadata: _metadata, ...rest } = startHook as Record<string, unknown>;
+      scrubbed.startHook = rest;
+    }
+  }
+  return scrubbed;
+}
+
+function withoutStartHookMetadata(encoded: unknown): unknown {
+  const startHook = decodeStored(encoded) as Record<string, unknown> | undefined;
+  if (startHook === undefined) return undefined;
+  const { metadata: _metadata, ...rest } = startHook;
+  return encodeCbor(rest);
+}
+
+/** Remove a run document's own user payloads and stamp `expiredAt`. */
+function purgeRunDocPayloads(doc: CosmosDoc, purgedAt: Date): void {
+  delete doc.input;
+  delete doc.output;
+  delete doc.error;
+  delete doc.dynamicWorkflowCode;
+  if (doc.startHook !== undefined) {
+    doc.startHook = withoutStartHookMetadata(doc.startHook);
+  }
+  doc.expiredAt = purgedAt.toISOString();
+}
+
+export function createStorage(
+  config: CosmosStorageConfig,
+): Storage & { resumePendingPurges(): Promise<number> } {
   const { container, hooksByTokenContainer } = config;
   const ulid = monotonicFactory();
   const maxEventsPerRun = resolveMaxEventsPerRun(config.maxEventsPerRun);
@@ -327,6 +405,8 @@ export function createStorage(config: CosmosStorageConfig): Storage {
       createdAt: body.createdAt,
       ...(body.correlationId !== undefined && { correlationId: body.correlationId }),
       ...(body.eventData !== undefined && { eventData: body.eventData }),
+      ...(body.resumeId !== undefined && { resumeId: body.resumeId }),
+      ...(body.purged && { purged: true }),
     };
   }
 
@@ -366,30 +446,38 @@ export function createStorage(config: CosmosStorageConfig): Storage {
    * failures propagate to the caller for classification; the event Create is
    * always operation 0.
    */
-  async function commitEventAtNextSlot(
-    body: EventBody,
-    extraOps: (eventDoc: CosmosDoc) => OperationInput[] = () => [],
-  ): Promise<CosmosDoc> {
+  async function commitEventsAtNextSlots(
+    bodies: EventBody[],
+    extraOps: (eventDocs: CosmosDoc[]) => OperationInput[] = () => [],
+  ): Promise<CosmosDoc[]> {
+    const runId = bodies[0].runId;
     for (let attempt = 0; attempt < MAX_SLOT_ATTEMPTS; attempt++) {
-      const slot = await nextEventSlot(body.runId);
-      const eventDoc = eventDocAt(body, slotToEventId(slot));
+      const first = await nextEventSlot(runId);
+      const eventDocs = bodies.map((body, i) => eventDocAt(body, slotToEventId(first + i)));
       try {
         await commitBatch(
           [
-            { operationType: BulkOperationType.Create, resourceBody: toResourceBody(eventDoc) },
-            ...extraOps(eventDoc),
+            ...eventDocs.map((eventDoc) => ({
+              operationType: BulkOperationType.Create,
+              resourceBody: toResourceBody(eventDoc),
+            })),
+            ...extraOps(eventDocs),
           ],
-          body.runId,
+          runId,
         );
-        return eventDoc;
+        return eventDocs;
       } catch (error: unknown) {
-        if (error instanceof BatchOperationError && error.index === 0 && error.code === 409) {
+        if (
+          error instanceof BatchOperationError &&
+          error.index < eventDocs.length &&
+          error.code === 409
+        ) {
           continue;
         }
         if (isWrappedBatchError(error) && !(error instanceof BatchOperationError)) {
           // Transport-wrapped batch failure with no per-operation status:
           // an occupied slot means this writer lost the race.
-          const taken = await readRunPartitionDoc(body.runId, eventDoc.id as string);
+          const taken = await readRunPartitionDoc(runId, eventDocs[0].id as string);
           if (taken) {
             continue;
           }
@@ -398,14 +486,28 @@ export function createStorage(config: CosmosStorageConfig): Storage {
       }
     }
     throw new WorkflowWorldError(
-      `Event slot contention on run "${body.runId}" exceeded ${MAX_SLOT_ATTEMPTS} attempts`,
+      `Event slot contention on run "${runId}" exceeded ${MAX_SLOT_ATTEMPTS} attempts`,
       { status: 500 },
     );
   }
 
+  async function commitEventAtNextSlot(
+    body: EventBody,
+    extraOps: (eventDoc: CosmosDoc) => OperationInput[] = () => [],
+  ): Promise<CosmosDoc> {
+    const [eventDoc] = await commitEventsAtNextSlots([body], (docs) => extraOps(docs[0]));
+    return eventDoc;
+  }
+
   /** Parse a committed event document into the contract Event. */
   function toEvent(eventDoc: CosmosDoc, resolveData: EventsResolveData): Event {
-    return stripEventDataRefs(EventSchema.parse(compact(deserializeEvent(eventDoc))), resolveData);
+    const event = deserializeEvent(eventDoc);
+    // A scrubbed event lost its payload fields on purpose, so the full
+    // schema (which requires them) no longer applies.
+    if (eventDoc.purged === true) {
+      return stripEventDataRefs(event, resolveData);
+    }
+    return stripEventDataRefs(EventSchema.parse(compact(event)), resolveData);
   }
 
   /**
@@ -469,6 +571,12 @@ export function createStorage(config: CosmosStorageConfig): Storage {
     specVersion: number,
     now: Date,
   ): CosmosDoc {
+    if (data.dynamicWorkflowCodeRef !== undefined) {
+      throw new WorkflowWorldError(
+        'dynamicWorkflowCodeRef is not supported: this world stores dynamic workflow code inline',
+        { status: 400 },
+      );
+    }
     validateAttributeChanges(
       Object.entries(data.attributes ?? {}).map(([key, value]) => ({ key, value })),
       { allowReservedAttributes: data.allowReservedAttributes === true },
@@ -487,6 +595,10 @@ export function createStorage(config: CosmosStorageConfig): Storage {
       ...(data.encryptionPublicKey !== undefined && {
         encryptionPublicKey: data.encryptionPublicKey,
       }),
+      ...(data.dynamicWorkflowCode !== undefined && {
+        dynamicWorkflowCode: encodeCbor(data.dynamicWorkflowCode),
+      }),
+      ...(data.startHook !== undefined && { startHook: encodeCbor(data.startHook) }),
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
     };
@@ -615,9 +727,28 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         }
       }
 
+      // Zero retention: the terminal write itself drops the run's payloads and
+      // scrubs its own event; the rest of the run's data is purged right after.
+      const purges =
+        isTerminalWorkflowRunStatus(doc.status as string) &&
+        purgesUserDataOnFinish(doc.attributes as Record<string, string> | undefined);
+      if (purges) {
+        purgeRunDocPayloads(doc, now);
+        doc.purgePending = true;
+      }
+      const commitBody: EventBody = purges
+        ? {
+            ...body,
+            ...(body.eventData !== undefined && {
+              eventData: encodeCbor(scrubEventData(eventType, eventData)),
+            }),
+            purged: true,
+          }
+        : body;
+
       let eventDoc: CosmosDoc;
       try {
-        eventDoc = await commitEventAtNextSlot(body, () => [
+        eventDoc = await commitEventAtNextSlot(commitBody, () => [
           {
             operationType: BulkOperationType.Replace,
             id: doc.id as string,
@@ -644,6 +775,9 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         eventType === 'run_cancelled'
       ) {
         await cleanupRunScopedEntities(runId);
+      }
+      if (purges) {
+        await purgeRunData(runId);
       }
 
       return { run: deserializeRun(doc), eventDoc };
@@ -703,6 +837,83 @@ export function createStorage(config: CosmosStorageConfig): Storage {
   }
 
   /**
+   * Lazy step start: one batch carries the synthetic step_created, the
+   * step_started, the step document (already running) and a no-op replace of
+   * the run document that fences a racing terminal write. The step Create is
+   * the exactly-once claim: a second starter gets EntityConflictError.
+   */
+  async function startStepLazily(
+    runId: string,
+    stepId: string,
+    eventData: Record<string, unknown>,
+    specVersion: number,
+    startedBody: EventBody,
+    initialRunDoc: CosmosDoc | undefined,
+  ): Promise<{ step: Step; eventDoc: CosmosDoc }> {
+    const { input, ...startedData } = eventData;
+    const stepName = eventData.stepName as string;
+    const createdBody: EventBody = {
+      ...startedBody,
+      eventType: 'step_created',
+      eventData: encodeCbor({ stepName, input }),
+    };
+    const startedAt = new Date(startedBody.createdAt).toISOString();
+    const step: CosmosDoc = {
+      id: `step:${runId}:${stepId}`,
+      type: 'step' as DocType,
+      runId,
+      stepId,
+      stepName,
+      status: 'running',
+      input: encodeCbor(input),
+      attempt: 1,
+      specVersion,
+      startedAt,
+      createdAt: startedAt,
+      updatedAt: startedAt,
+    };
+    let lastError: unknown;
+    for (let attempt = 0; attempt < MAX_TRANSITION_ATTEMPTS; attempt++) {
+      const runDoc = attempt === 0 ? initialRunDoc : await getRunDoc(runId);
+      if (!runDoc) throw new WorkflowRunNotFoundError(runId);
+      if (isTerminalWorkflowRunStatus(runDoc.status as string)) {
+        throw new RunExpiredError(`Cannot start step on run in terminal state "${runDoc.status}"`);
+      }
+      try {
+        const [, eventDoc] = await commitEventsAtNextSlots(
+          [createdBody, { ...startedBody, eventData: encodeCbor(startedData) }],
+          () => [
+            { operationType: BulkOperationType.Create, resourceBody: toResourceBody(step) },
+            {
+              operationType: BulkOperationType.Replace,
+              id: runDoc.id as string,
+              ...(typeof runDoc._etag === 'string' && { ifMatch: runDoc._etag }),
+              resourceBody: toResourceBody(runDoc),
+            },
+          ],
+        );
+        return { step: deserializeStep(step), eventDoc };
+      } catch (error: unknown) {
+        if (error instanceof BatchOperationError && error.index === 2 && error.code === 409) {
+          throw new EntityConflictError(`Step "${stepId}" already created`);
+        }
+        if (isWrappedBatchError(error) || isPreconditionFailedError(error)) {
+          if (await getStepDoc(runId, stepId)) {
+            throw new EntityConflictError(`Step "${stepId}" already created`);
+          }
+          lastError = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw (
+      lastError ??
+      new WorkflowWorldError(`Concurrent update contention on run "${runId}"`, { status: 500 })
+    );
+  }
+
+  /**
    * Internal: transition a step entity (called from events.create for
    * step_started/step_completed/step_failed/step_retrying).
    *
@@ -726,6 +937,9 @@ export function createStorage(config: CosmosStorageConfig): Storage {
       if (isTerminalStepStatus(status)) {
         throw new EntityConflictError(`Cannot modify step in terminal state "${status}"`);
       }
+
+      // A step that settles after its run purged must not restore the data.
+      const purged = runDataPurged(await getRunDoc(runId));
 
       // Retried steps may be scheduled for later; defer early deliveries.
       // Re-checked inside the retry loop so a concurrent step_retrying
@@ -759,7 +973,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         case 'step_completed': {
           doc.status = 'completed';
           doc.completedAt = now.toISOString();
-          if (eventData?.result !== undefined) {
+          if (eventData?.result !== undefined && !purged) {
             doc.output = encodeCbor(eventData.result);
           }
           break;
@@ -767,14 +981,14 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         case 'step_failed': {
           doc.status = 'failed';
           doc.completedAt = now.toISOString();
-          if (eventData?.error !== undefined) {
+          if (eventData?.error !== undefined && !purged) {
             doc.error = encodeCbor(eventData.error);
           }
           break;
         }
         case 'step_retrying': {
           doc.status = 'pending';
-          if (eventData?.error !== undefined) {
+          if (eventData?.error !== undefined && !purged) {
             doc.error = encodeCbor(eventData.error);
           }
           if (eventData?.retryAfter !== undefined) {
@@ -784,9 +998,20 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         }
       }
 
+      if (purged) doc.purged = true;
+      const commitBody: EventBody = purged
+        ? {
+            ...body,
+            ...(body.eventData !== undefined && {
+              eventData: encodeCbor(scrubEventData(eventType, eventData)),
+            }),
+            purged: true,
+          }
+        : body;
+
       let eventDoc: CosmosDoc;
       try {
-        eventDoc = await commitEventAtNextSlot(body, () => [
+        eventDoc = await commitEventAtNextSlot(commitBody, () => [
           {
             operationType: BulkOperationType.Replace,
             id: doc.id as string,
@@ -1032,10 +1257,10 @@ export function createStorage(config: CosmosStorageConfig): Storage {
   async function createHookFromEvent(
     runId: string,
     hookId: string,
-    data: { token: string; metadata?: unknown; isWebhook?: boolean },
+    data: { token: string; metadata?: unknown; isWebhook?: boolean; isSystem?: boolean },
     specVersion: number,
     body: EventBody,
-  ): Promise<{ hook?: Hook; conflictEventDoc?: CosmosDoc; eventDoc?: CosmosDoc }> {
+  ): Promise<HookCreateResult> {
     const now = new Date(body.createdAt);
 
     const hookDoc: CosmosDoc = {
@@ -1051,6 +1276,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
       createdAt: now.toISOString(),
       metadata: encodeCbor(data.metadata),
       isWebhook: data.isWebhook,
+      ...(data.isSystem !== undefined && { isSystem: data.isSystem }),
     };
 
     const tokenDoc: CosmosDoc = {
@@ -1065,15 +1291,14 @@ export function createStorage(config: CosmosStorageConfig): Storage {
       createdAt: now.toISOString(),
       metadata: encodeCbor(data.metadata),
       isWebhook: data.isWebhook,
+      ...(data.isSystem !== undefined && { isSystem: data.isSystem }),
     };
 
     /**
      * The token is already claimed: classify as same-entity duplicate,
      * crash-orphaned partial write, or cross-run conflict.
      */
-    async function handleClaimedToken(
-      claim: Record<string, unknown>,
-    ): Promise<{ hook?: Hook; conflictEventDoc?: CosmosDoc; eventDoc?: CosmosDoc }> {
+    async function handleClaimedToken(claim: Record<string, unknown>): Promise<HookCreateResult> {
       if (claim.runId === runId && claim.hookId === hookId) {
         if (await hasHookCreatedEvent(runId, hookId)) {
           // Real duplicate: the entity and its event are both committed.
@@ -1089,6 +1314,15 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         }
         const eventDoc = await commitEventAtNextSlot(body);
         return { hook: deserializeHook(claim), eventDoc };
+      }
+
+      // A claim owned by a terminal run is stale (its post-commit release
+      // may have crashed): drop it and claim the token afresh.
+      if (!reclaimed && (await releaseStaleClaim(claim))) {
+        reclaimed = true;
+        const outcome = await claimToken();
+        if (outcome) return outcome;
+        return completeHookWrite();
       }
 
       // Cross-run conflict: a different (runId, hookId) holds this token.
@@ -1107,53 +1341,109 @@ export function createStorage(config: CosmosStorageConfig): Storage {
       return { conflictEventDoc };
     }
 
-    const existingClaim = await readHookTokenDoc(data.token);
-    if (existingClaim) {
-      return handleClaimedToken(existingClaim);
-    }
+    let reclaimed = false;
 
-    // Claim the token first; it is the uniqueness anchor. A 409 here means a
-    // concurrent writer won the race; re-read and classify.
-    // Note: Can't use upsert() due to emulator bug - it throws 409 instead of upserting
-    try {
-      await withCosmosRetry(() => hooksByTokenContainer.items.create(tokenDoc));
-    } catch (error: unknown) {
-      if (isConflictError(error)) {
-        const racedClaim = await readHookTokenDoc(data.token);
-        if (racedClaim) {
-          return handleClaimedToken(racedClaim);
+    async function releaseStaleClaim(claim: Record<string, unknown>): Promise<boolean> {
+      const ownerRunId = claim.runId as string;
+      const ownerRun = await getRunDoc(ownerRunId);
+      if (!ownerRun || !isTerminalWorkflowRunStatus(ownerRun.status as string)) return false;
+      const ownerHookId = claim.hookId as string;
+      for (const remove of [
+        () => container.item(`hook:${ownerRunId}:${ownerHookId}`, ownerRunId).delete(),
+        () => hooksByTokenContainer.item(data.token, data.token).delete(),
+      ]) {
+        try {
+          await withCosmosRetry(remove);
+        } catch (error: unknown) {
+          if (!isNotFoundError(error)) throw error;
         }
       }
-      throw error;
+      return true;
     }
 
-    // The main hook doc may already exist from a prior partial write with
-    // identical content.
-    try {
-      await withCosmosRetry(() => container.items.create(hookDoc));
-    } catch (error: unknown) {
-      if (!isConflictError(error)) throw error;
+    /**
+     * Claim the token first; it is the uniqueness anchor. A 409 means a
+     * concurrent writer won the race; re-read and classify.
+     * Note: Can't use upsert() due to emulator bug - it throws 409 instead of upserting
+     */
+    async function claimToken(): Promise<HookCreateResult | null> {
+      const existingClaim = await readHookTokenDoc(data.token);
+      if (existingClaim) {
+        return handleClaimedToken(existingClaim);
+      }
+      try {
+        await withCosmosRetry(() => hooksByTokenContainer.items.create(tokenDoc));
+      } catch (error: unknown) {
+        if (isConflictError(error)) {
+          const racedClaim = await readHookTokenDoc(data.token);
+          if (racedClaim) {
+            return handleClaimedToken(racedClaim);
+          }
+        }
+        throw error;
+      }
+      return null;
     }
 
-    // Commit the hook_created event last so a crash above leaves orphaned hook
-    // docs that the recovery path can complete instead of an event without entity.
-    const eventDoc = await commitEventAtNextSlot(body);
+    async function completeHookWrite(): Promise<HookCreateResult> {
+      // The main hook doc may already exist from a prior partial write with
+      // identical content.
+      try {
+        await withCosmosRetry(() => container.items.create(hookDoc));
+      } catch (error: unknown) {
+        if (!isConflictError(error)) throw error;
+      }
 
-    const parsed = HookSchema.parse(
-      compact({
-        runId,
-        hookId,
-        token: data.token,
-        ownerId: '',
-        projectId: '',
-        environment: '',
-        specVersion,
-        createdAt: now,
-        metadata: data.metadata,
-        isWebhook: data.isWebhook,
-      }),
-    );
-    return { hook: parsed, eventDoc };
+      // Commit the hook_created event last so a crash above leaves orphaned hook
+      // docs that the recovery path can complete instead of an event without entity.
+      const eventDoc = await commitEventAtNextSlot(body);
+
+      const parsed = HookSchema.parse(
+        compact({
+          runId,
+          hookId,
+          token: data.token,
+          ownerId: '',
+          projectId: '',
+          environment: '',
+          specVersion,
+          createdAt: now,
+          metadata: data.metadata,
+          isWebhook: data.isWebhook,
+          isSystem: data.isSystem,
+        }),
+      );
+      return { hook: parsed, eventDoc };
+    }
+
+    const claimOutcome = await claimToken();
+    if (claimOutcome) return claimOutcome;
+    return completeHookWrite();
+  }
+
+  /**
+   * The committed hook_received for a (runId, resumeId), if any. A reused
+   * resumeId aimed at another hook or carrying another payload is a conflict.
+   */
+  async function readCommittedResume(
+    runId: string,
+    resumeId: string,
+    hookId: string,
+    digest: string | undefined,
+  ): Promise<CosmosDoc | undefined> {
+    const claim = await readRunPartitionDoc(runId, `resume:${runId}:${resumeId}`);
+    if (!claim) return undefined;
+    if (claim.hookId !== hookId) {
+      throw new EntityConflictError(
+        `hook_received resumeId "${resumeId}" already recorded for a different hook`,
+      );
+    }
+    if (digest !== undefined && typeof claim.digest === 'string' && claim.digest !== digest) {
+      throw new EntityConflictError(
+        `hook_received resumeId "${resumeId}" already recorded with a different payload`,
+      );
+    }
+    return readRunPartitionDoc(runId, `event:${runId}:${claim.eventId as string}`);
   }
 
   /**
@@ -1191,6 +1481,141 @@ export function createStorage(config: CosmosStorageConfig): Storage {
     await Promise.all(deleteOps);
   }
 
+  const PURGE_PAGE_SIZE = 50;
+
+  /**
+   * Scrub the user payloads of a purged run's steps and events in small
+   * same-partition batches. Each document is replaced behind its etag and
+   * marked `purged`, so the pass is idempotent and resumable; a concurrent
+   * late step write loses its etag and re-reads the purged run. The run
+   * document's `purgePending` flag marks an unfinished pass for the sweep.
+   */
+  async function purgeRunData(runId: string): Promise<void> {
+    for (const type of ['step', 'event'] as const) {
+      let stalls = 0;
+      for (;;) {
+        const { resources } = await withCosmosRetry(() =>
+          container.items
+            .query<CosmosDoc>(
+              {
+                query:
+                  `SELECT TOP ${PURGE_PAGE_SIZE} * FROM c WHERE c.type = @type ` +
+                  'AND c.runId = @runId AND NOT IS_DEFINED(c.purged)',
+                parameters: [
+                  { name: '@type', value: type },
+                  { name: '@runId', value: runId },
+                ],
+              },
+              { partitionKey: runId },
+            )
+            .fetchAll(),
+        );
+        if (resources.length === 0) break;
+        const operations: OperationInput[] = resources.map((doc) => {
+          const scrubbed: CosmosDoc = { ...doc, purged: true };
+          if (type === 'step') {
+            delete scrubbed.input;
+            delete scrubbed.output;
+            delete scrubbed.error;
+          } else if (doc.eventData !== undefined) {
+            const eventData = decodeStored(doc.eventData) as Record<string, unknown> | undefined;
+            scrubbed.eventData = encodeCbor(scrubEventData(doc.eventType as string, eventData));
+          }
+          return {
+            operationType: BulkOperationType.Replace,
+            id: doc.id as string,
+            ...(typeof doc._etag === 'string' && { ifMatch: doc._etag }),
+            resourceBody: toResourceBody(scrubbed),
+          };
+        });
+        try {
+          await commitBatch(operations, runId);
+          stalls = 0;
+        } catch (error: unknown) {
+          if (!(isWrappedBatchError(error) || isPreconditionFailedError(error))) throw error;
+          if (++stalls >= MAX_TRANSITION_ATTEMPTS) throw error;
+        }
+      }
+    }
+    await config.purgeStreams?.(runId);
+    for (let attempt = 0; attempt < MAX_TRANSITION_ATTEMPTS; attempt++) {
+      const doc = await getRunDoc(runId);
+      if (!doc || doc.purgePending !== true) return;
+      delete doc.purgePending;
+      try {
+        await commitBatch(
+          [
+            {
+              operationType: BulkOperationType.Replace,
+              id: doc.id as string,
+              ...(typeof doc._etag === 'string' && { ifMatch: doc._etag }),
+              resourceBody: toResourceBody(doc),
+            },
+          ],
+          runId,
+        );
+        return;
+      } catch (error: unknown) {
+        if (!(isWrappedBatchError(error) || isPreconditionFailedError(error))) throw error;
+      }
+    }
+  }
+
+  /** Finish purges a crash left half-done. Safe to run from any process. */
+  async function resumePendingPurges(): Promise<number> {
+    const { resources } = await withCosmosRetry(() =>
+      container.items
+        .query<{ runId: string }>({
+          query: 'SELECT c.runId FROM c WHERE c.type = "run" AND c.purgePending = true',
+        })
+        .fetchAll(),
+    );
+    for (const { runId } of resources) {
+      await cleanupRunScopedEntities(runId);
+      await purgeRunData(runId);
+    }
+    return resources.length;
+  }
+
+  async function deleteRunData(runId: string): Promise<DeleteRunDataResult> {
+    const doc = await getRunDoc(runId);
+    if (!doc) return { runId, outcome: 'not_found' };
+    const status = doc.status as WorkflowRun['status'];
+    if (!isTerminalWorkflowRunStatus(status)) {
+      return { runId, outcome: 'skipped', reason: 'run_not_terminal', status };
+    }
+    const expiredAt = fromCosmosTimestamp(doc.expiredAt);
+    const alreadyDeleted = expiredAt !== undefined && expiredAt.getTime() <= Date.now();
+    if (!alreadyDeleted) {
+      for (let attempt = 0; ; attempt++) {
+        const current = attempt === 0 ? doc : await getRunDoc(runId);
+        if (!current) return { runId, outcome: 'not_found' };
+        purgeRunDocPayloads(current, new Date());
+        current.purgePending = true;
+        try {
+          await commitBatch(
+            [
+              {
+                operationType: BulkOperationType.Replace,
+                id: current.id as string,
+                ...(typeof current._etag === 'string' && { ifMatch: current._etag }),
+                resourceBody: toResourceBody(current),
+              },
+            ],
+            runId,
+          );
+          break;
+        } catch (error: unknown) {
+          if (!(isWrappedBatchError(error) || isPreconditionFailedError(error))) throw error;
+          if (attempt + 1 >= MAX_TRANSITION_ATTEMPTS) throw error;
+        }
+      }
+    }
+    await cleanupRunScopedEntities(runId);
+    await purgeRunData(runId);
+    return { runId, outcome: alreadyDeleted ? 'already_deleted' : 'deleted' };
+  }
+
   /** Load a run's full event log for the run_started preload, in slot order. */
   async function preloadAllEvents(
     runId: string,
@@ -1210,7 +1635,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
   }
 
   /** Read one page of a run's event log, `events.list` semantics. */
-  async function listEventsImpl(params: ListEventsParams): Promise<PaginatedResponse<Event>> {
+  async function listEventsImpl(params: ListEventsParams): Promise<EventListResponse> {
     const { runId } = params;
     const resolveData = params?.resolveData ?? 'all';
     const limit = params?.pagination?.limit ?? 100;
@@ -1237,7 +1662,12 @@ export function createStorage(config: CosmosStorageConfig): Storage {
     };
 
     const { resources } = await withCosmosRetry(() =>
-      container.items.query(querySpec, { partitionKey: runId }).fetchAll(),
+      container.items
+        .query(querySpec, {
+          partitionKey: runId,
+          ...(params.signal && { abortSignal: params.signal }),
+        })
+        .fetchAll(),
     );
 
     const values = resources.slice(0, limit);
@@ -1252,6 +1682,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
           ? ((values[values.length - 1] as Record<string, unknown>).eventId as string)
           : null,
       hasMore,
+      maxEvents: maxEventsPerRun,
     };
   }
 
@@ -1411,8 +1842,12 @@ export function createStorage(config: CosmosStorageConfig): Storage {
       specVersion: effectiveSpecVersion,
       createdAt: now.toISOString(),
       ...(correlationId !== undefined && { correlationId }),
+      ...(data.eventType === 'hook_received' &&
+        params?.resumeId !== undefined && { resumeId: params.resumeId }),
       // run_started stores no eventData (its payload only bootstraps the run).
-      ...(data.eventType !== 'run_started' && { eventData: encodeCbor(eventData ?? {}) }),
+      ...(data.eventType !== 'run_started' && {
+        eventData: encodeCbor(withoutDynamicCode(eventData ?? {})),
+      }),
     };
 
     // Entity creation: run_created writes the run and its creation event in
@@ -1464,6 +1899,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
               ...(runInputData.encryptionPublicKey !== undefined && {
                 encryptionPublicKey: runInputData.encryptionPublicKey,
               }),
+              ...(runInputData.startHook !== undefined && { startHook: runInputData.startHook }),
             }),
           });
         } catch (error: unknown) {
@@ -1569,12 +2005,26 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         if (isTerminalStepStatus(stepStatus)) {
           throw new EntityConflictError(`Cannot modify step in terminal state "${stepStatus}"`);
         }
-        if (runIsTerminal && stepStatus !== 'running') {
+        // On a terminal run only a running step may still finish; no step may
+        // start, not even a redelivered start of one that reads running.
+        if (runIsTerminal && (stepStatus !== 'running' || data.eventType === 'step_started')) {
           throw new RunExpiredError(
-            `Cannot modify non-running step on run in terminal state "${runStatus}"`,
+            `Cannot ${data.eventType === 'step_started' ? 'start' : 'modify non-running'} step on run in terminal state "${runStatus}"`,
           );
         }
       }
+    }
+
+    // A resume already committed answers with its event, whatever happened to
+    // the hook or run since.
+    if (data.eventType === 'hook_received' && params?.resumeId && correlationId) {
+      const committed = await readCommittedResume(
+        effectiveRunId,
+        params.resumeId,
+        correlationId,
+        params.resumePayloadDigest,
+      );
+      if (committed) return { event: toEvent(committed, resolveData) };
     }
 
     // Event ordering: hook_received/hook_disposed require an existing hook.
@@ -1608,6 +2058,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
           token: string;
           metadata?: unknown;
           isWebhook?: boolean;
+          isSystem?: boolean;
         };
 
         if (!correlationId) {
@@ -1665,6 +2116,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         // the event. A workflow-writer attr_set with a correlationId carries
         // a claim document in the same batch, so a replayed event cannot
         // apply (or log) twice.
+        validateAttributeEventDataSize(data.eventData);
         const changes = data.eventData.changes;
         const needsClaim = data.eventData.writer.type === 'workflow' && correlationId !== undefined;
         let lastError: unknown;
@@ -1789,27 +2241,16 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         };
       }
       case 'step_started': {
-        let stepCreatedLazily = false;
         if (lazyStepStart && !validatedStepDoc) {
-          // The lazy path creates the step (the batch Create is the
-          // exactly-once ownership claim) plus a synthetic step_created
-          // event at the prior slot.
-          const lazyData = data.eventData as { stepName: string; input: unknown };
-          await createStepFromEvent(
+          const { step, eventDoc } = await startStepLazily(
             effectiveRunId,
             correlationId as string,
-            lazyData,
+            data.eventData as Record<string, unknown>,
             effectiveSpecVersion,
-            {
-              runId: effectiveRunId,
-              eventType: 'step_created',
-              correlationId: correlationId as string,
-              specVersion: effectiveSpecVersion,
-              createdAt: now.toISOString(),
-              eventData: encodeCbor({ stepName: lazyData.stepName, input: lazyData.input }),
-            },
+            body,
+            runDoc,
           );
-          stepCreatedLazily = true;
+          return { event: toEvent(eventDoc, resolveData), step, stepCreated: true as const };
         }
         const { step, eventDoc } = await updateStepFromEvent(
           effectiveRunId,
@@ -1818,11 +2259,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
           eventData,
           body,
         );
-        return {
-          event: toEvent(eventDoc, resolveData),
-          step,
-          ...(stepCreatedLazily ? { stepCreated: true as const } : {}),
-        };
+        return { event: toEvent(eventDoc, resolveData), step };
       }
       case 'step_completed':
       case 'step_failed':
@@ -1853,16 +2290,47 @@ export function createStorage(config: CosmosStorageConfig): Storage {
             );
           }
           try {
-            const eventDoc = await commitEventAtNextSlot(body, () => [
+            const resumeId = params?.resumeId;
+            const eventDoc = await commitEventAtNextSlot(body, (slot) => [
               {
                 operationType: BulkOperationType.Replace,
                 id: doc.id as string,
                 ...(typeof doc._etag === 'string' && { ifMatch: doc._etag }),
                 resourceBody: toResourceBody(doc),
               },
+              ...(resumeId !== undefined
+                ? [
+                    {
+                      operationType: BulkOperationType.Create,
+                      resourceBody: toResourceBody({
+                        id: `resume:${effectiveRunId}:${resumeId}`,
+                        type: 'resume' as DocType,
+                        runId: effectiveRunId,
+                        hookId: correlationId,
+                        eventId: slot.eventId,
+                        digest: params?.resumePayloadDigest,
+                      }),
+                    },
+                  ]
+                : []),
             ]);
             return { event: toEvent(eventDoc, resolveData) };
           } catch (error: unknown) {
+            if (
+              params?.resumeId !== undefined &&
+              error instanceof BatchOperationError &&
+              error.index === 2 &&
+              error.code === 409
+            ) {
+              // A concurrent delivery of the same resume won the claim.
+              const committed = await readCommittedResume(
+                effectiveRunId,
+                params.resumeId,
+                correlationId as string,
+                params.resumePayloadDigest,
+              );
+              if (committed) return { event: toEvent(committed, resolveData) };
+            }
             if (isWrappedBatchError(error) || isPreconditionFailedError(error)) {
               lastError = error;
               continue;
@@ -1920,6 +2388,33 @@ export function createStorage(config: CosmosStorageConfig): Storage {
       async get(runId: string, params?: GetWorkflowRunParams) {
         const run = await getRun(runId);
         return filterRunData(run, params?.resolveData);
+      },
+
+      async deleteDataMany(request: DeleteRunsDataRequest): Promise<DeleteRunsDataResult> {
+        const { runIds } = DeleteRunsDataRequestSchema.parse(request);
+        const results: DeleteRunDataResult[] = [];
+        for (const runId of runIds) {
+          try {
+            results.push(await deleteRunData(runId));
+          } catch (error: unknown) {
+            console.error(`[world-azure] Failed to delete the data of run "${runId}":`, error);
+            results.push({ runId, outcome: 'failed', code: 'internal_error', retryable: true });
+          }
+        }
+        const count = (outcome: DeleteRunDataResult['outcome']) =>
+          results.filter((result) => result.outcome === outcome).length;
+        return {
+          summary: {
+            requested: runIds.length,
+            deleted: count('deleted'),
+            alreadyDeleted: count('already_deleted'),
+            skipped: count('skipped'),
+            notCreated: count('not_created'),
+            notFound: count('not_found'),
+            failed: count('failed'),
+          },
+          results,
+        };
       },
 
       async list(
@@ -2038,6 +2533,8 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         );
       },
     } as Storage['runs'],
+
+    resumePendingPurges,
 
     events: {
       create,

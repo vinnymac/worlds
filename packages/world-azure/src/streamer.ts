@@ -6,7 +6,7 @@ import type {
   Streamer,
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
-import { debug, withCosmosRetry } from './util.js';
+import { debug, isConflictError, isNotFoundError, withCosmosRetry } from './util.js';
 
 interface StreamerConfig {
   /** Container for stream chunks (partition key: /streamId) */
@@ -63,7 +63,13 @@ function decodeChunkData(doc: ChunkDoc): Uint8Array {
   return new Uint8Array(Buffer.from(doc.chunkData, 'base64'));
 }
 
-export function createStreamer(config: StreamerConfig): Streamer {
+/** Sorts before every real chunk id, so readers stop at it and see no data. */
+const PURGE_MARKER_ID = 'chnk_00000000000000000000000000';
+
+export function createStreamer(config: StreamerConfig): Streamer & {
+  /** Drop every chunk of a run's streams, leaving an end marker that serves nothing. */
+  purgeRun(runId: string): Promise<void>;
+} {
   const { streamsContainer } = config;
   const ulid = monotonicFactory();
 
@@ -108,7 +114,47 @@ export function createStreamer(config: StreamerConfig): Streamer {
     return resources;
   }
 
+  async function purgeRun(runId: string): Promise<void> {
+    const { resources: streamIds } = await withCosmosRetry(() =>
+      streamsContainer.items
+        .query<string>({
+          query: 'SELECT DISTINCT VALUE c.streamId FROM c WHERE c.runId = @runId',
+          parameters: [{ name: '@runId', value: runId }],
+        })
+        .fetchAll(),
+    );
+    for (const streamId of streamIds) {
+      const { resources: ids } = await withCosmosRetry(() =>
+        streamsContainer.items
+          .query<string>(
+            {
+              query: 'SELECT VALUE c.id FROM c WHERE c.streamId = @streamId AND c.id != @marker',
+              parameters: [
+                { name: '@streamId', value: streamId },
+                { name: '@marker', value: PURGE_MARKER_ID },
+              ],
+            },
+            { partitionKey: streamId },
+          )
+          .fetchAll(),
+      );
+      for (const id of ids) {
+        try {
+          await withCosmosRetry(() => streamsContainer.item(id, streamId).delete());
+        } catch (error: unknown) {
+          if (!isNotFoundError(error)) throw error;
+        }
+      }
+      try {
+        await insertChunk(streamId, runId, PURGE_MARKER_ID, Buffer.from([]), true);
+      } catch (error: unknown) {
+        if (!isConflictError(error)) throw error;
+      }
+    }
+  }
+
   return {
+    purgeRun,
     streams: {
       async write(runId: string, name: string, chunk: string | Uint8Array) {
         const chunkId = `chnk_${ulid()}` as `chnk_${string}`;

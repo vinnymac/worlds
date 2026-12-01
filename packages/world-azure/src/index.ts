@@ -3,7 +3,7 @@ import { CosmosClient as CosmosClientClass } from '@azure/cosmos';
 import type { ServiceBusClient } from '@azure/service-bus';
 import { ServiceBusClient as ServiceBusClientClass } from '@azure/service-bus';
 import type { World } from '@workflow/world';
-import { SPEC_VERSION_CURRENT } from '@workflow/world';
+import { mintedSpecVersion } from '@workflow/world';
 import { createQueue } from './queue.js';
 import { createStorage } from './storage.js';
 import { createStreamer } from './streamer.js';
@@ -176,7 +176,13 @@ export function createAzureWorld(
     // Event ids are slot-numbered and allocated at the commit (the batch
     // Create of the slot-keyed document), so this World is current-spec
     // compliant by construction: no pre-assigned positions, no noop sealing.
-    specVersion: SPEC_VERSION_CURRENT,
+    specVersion: mintedSpecVersion(),
+
+    // Not declared: hookForceClaim (the token claim and the run log live in
+    // different containers, so no single batch makes the takeover atomic),
+    // hookRetention, atomicStartHook, inBandFence, rateLimits and
+    // dynamicWorkflowCode (the production queue route is not authenticated).
+    capabilities: { hookResumeDedup: true },
 
     get runs() {
       if (!storageInstance) {
@@ -220,16 +226,22 @@ export function createAzureWorld(
     async start() {
       const db = await getDatabase();
 
-      storageInstance = createStorage({
+      const streamer = createStreamer({
+        streamsContainer: db.container(CONTAINER_WORKFLOW_STREAMS),
+      });
+      streamerInstance = streamer;
+
+      const storage = createStorage({
         container: db.container(CONTAINER_WORKFLOW_RUNS),
         hooksByTokenContainer: db.container(CONTAINER_HOOKS_BY_TOKEN),
         deploymentId,
         maxEventsPerRun: config.maxEventsPerRun,
+        purgeStreams: (runId) => streamer.purgeRun(runId),
       });
+      storageInstance = storage;
 
-      streamerInstance = createStreamer({
-        streamsContainer: db.container(CONTAINER_WORKFLOW_STREAMS),
-      });
+      // Finish any retention purge a crashed process left half-done.
+      await storage.resumePendingPurges();
 
       // Start the queue (embedded world in test mode)
       if (queue.start) {
