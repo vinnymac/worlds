@@ -24,7 +24,7 @@ import type { MySql2Database } from 'drizzle-orm/mysql2';
 import mysql from 'mysql2/promise';
 import type { RowDataPacket } from 'mysql2/promise';
 import { monotonicFactory } from 'ulid';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, test, vi } from 'vitest';
 import * as schema from '../src/schema.js';
 import { createEventsStorage, createHooksStorage, createRunsStorage } from '../src/storage.js';
 import { applyMigrations } from '../src/migrate.js';
@@ -71,6 +71,7 @@ describe('Audit: adversarial v5 migration probes', () => {
   }
 
   beforeAll(async () => {
+    vi.stubEnv('WORKFLOW_SPEC_VERSION', '8');
     container = await new MySqlContainer('mysql:8.0')
       .withDatabase('main')
       .withUsername('testuser')
@@ -90,6 +91,7 @@ describe('Audit: adversarial v5 migration probes', () => {
   beforeEach(truncateTables);
 
   afterAll(async () => {
+    vi.unstubAllEnvs();
     await pool?.end();
     await connection?.end();
     await container?.stop();

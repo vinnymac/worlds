@@ -4,5 +4,6 @@ export const capabilities = {
   hookRetention: { active: true },
   hookForceClaim: true,
   dynamicWorkflowCode: true,
+  inBandFence: true,
   atomicStartHook: { active: true },
 } satisfies WorldCapabilities;
