@@ -11,7 +11,7 @@ import { stringifyWithUint8Array } from '../src/util.js';
 interface ReceivedMessage {
   body: QueuePayload;
   attempt: number;
-  deliveryCount: number;
+  deliveryCount?: number;
   messageId: string;
   start: number;
   end: number;
@@ -227,19 +227,19 @@ describe('Queue (Redis integration)', () => {
     await q.queue(queueName, {
       runId: 'wrun_counted',
       runSpecVersion: 9,
-    } as unknown as QueuePayload);
+    } as QueuePayload);
     await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
     expect(received[0]).toMatchObject({ attempt: 2, deliveryCount: 3 });
   }, 30_000);
 
   it('maxConcurrency: one spec 9 run gets one orchestrator delivery at a time, steps never wait', async () => {
     holdMs = 300;
-    const run = { runId: 'wrun_serial', runSpecVersion: 9 } as unknown as QueuePayload;
+    const run = { runId: 'wrun_serial', runSpecVersion: 9 } as QueuePayload;
     const step = {
       runId: 'wrun_serial',
       stepId: 'step_1',
       runSpecVersion: 9,
-    } as unknown as QueuePayload;
+    } as QueuePayload;
     const q = makeQueue({ queueConcurrency: 4 });
     await q.start();
     const orchestrator = await Promise.all([
