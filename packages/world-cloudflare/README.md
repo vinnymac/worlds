@@ -19,7 +19,7 @@ The example exports a queue consumer. It injects the world with `setWorld`, pass
 
 ## Local verification
 
-`pnpm test` runs unit tests, Durable Object tests in workerd, and a Wrangler integration that executes a step, a sleep and a resumed hook through local Queues. The upstream Node conformance suite loads a bundled World backed by mock bindings. New runs use the spec 9 in-band fence. Set `WORKFLOW_SPEC_VERSION=8` to mint spec 8 runs during rollout. Hosted deployment has not been verified.
+`pnpm test` runs unit tests, Durable Object tests in workerd, and a Wrangler integration that executes a step, a sleep and a resumed hook through local Queues. The upstream Node conformance suite loads a bundled World backed by mock bindings. New runs default to spec 10. The run object enforces the in-band fence, the token coordinator handles start hooks and forced takeovers, and a Durable Object per rate key serializes reservations across runs. Set `WORKFLOW_SPEC_VERSION=8` to mint spec 8 runs during rollout. Hosted deployment has not been verified.
 
 ## Storage and transport limits
 
