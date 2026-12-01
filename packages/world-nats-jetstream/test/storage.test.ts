@@ -1,3 +1,4 @@
+import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
 import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
 import { GenericContainer, type StartedTestContainer } from 'testcontainers';
 import type { WorkflowRun, Step } from '@workflow/world';
@@ -39,6 +40,100 @@ describe('Storage (NATS JetStream integration)', () => {
   let natsUrl: string;
 
   let peer: ReturnType<typeof createWorld>;
+  atomicStartHookConformance({
+    name: 'JetStream',
+    storage: () => world,
+    secondEvents: () => peer.events,
+    capabilities: () => world.capabilities,
+    newRunId: () => 'wrun_' + ulid(),
+    retentionReadsAdvanceClock: true,
+    advanceClock(ms) {
+      if (!ms) vi.useRealTimers();
+      else {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(Date.now() + ms);
+      }
+    },
+    async stageUnacknowledgedClaim(runId, token) {
+      const write = Bucket.prototype.create;
+      const fault = vi.spyOn(Bucket.prototype, 'create').mockImplementation(async function (
+        this: Bucket,
+        key,
+        ...args
+      ) {
+        const result = await write.call(this, key, ...args);
+        if (args[0] === '$' + runId) throw new Error('lost start claim reply');
+        return result;
+      });
+      try {
+        await expect(
+          world.events.create(runId, {
+            eventType: 'run_created',
+            eventData: {
+              workflowName: 'fault',
+              deploymentId: 'd',
+              input: [],
+              startHook: { token },
+            },
+          }),
+        ).rejects.toThrow('lost start claim reply');
+      } finally {
+        fault.mockRestore();
+      }
+    },
+  });
+  it('ordinary and start-hook creators agree on slot one', async () => {
+    for (let index = 0; index < 12; index++) {
+      const id = 'wrun_' + ulid();
+      const token = 'race:' + id;
+      const ordinary = {
+        eventType: 'run_created' as const,
+        eventData: { workflowName: 'race', deploymentId: 'd', input: [] },
+      };
+      const start = { ...ordinary, eventData: { ...ordinary.eventData, startHook: { token } } };
+      await Promise.allSettled([world.events.create(id, ordinary), peer.events.create(id, start)]);
+      const run = await world.runs.get(id);
+      if (run.startHook) {
+        expect((await peer.hooks.getByToken(token)).runId).toBe(id);
+        expect((await world.events.create(id, start)).run?.startHook?.token).toBe(token);
+      } else
+        await expect(world.events.create(id, start)).rejects.toMatchObject({
+          reason: 'ordinary_run',
+        });
+      expect((await peer.events.list({ runId: id })).data).toHaveLength(1);
+    }
+  });
+  it('recovers admission after each acknowledged KV write loses its reply', async () => {
+    const put = Bucket.prototype._put;
+    for (let faultAt = 1; ; faultAt++) {
+      const id = 'wrun_' + ulid();
+      const token = 'fault:' + id;
+      const request = {
+        eventType: 'run_created' as const,
+        eventData: { workflowName: 'fault', deploymentId: 'd', input: [], startHook: { token } },
+      };
+      let writes = 0;
+      const fault = vi.spyOn(Bucket.prototype, '_put').mockImplementation(async function (
+        this: Bucket,
+        ...args
+      ) {
+        const revision = await put.call(this, ...args);
+        if (++writes === faultAt) throw new Error('lost KV reply');
+        return revision;
+      });
+      try {
+        await world.events.create(id, request);
+      } catch (error) {
+        expect(error).toMatchObject({ message: 'lost KV reply' });
+      } finally {
+        fault.mockRestore();
+      }
+      expect((await peer.events.create(id, request)).run?.startHook?.token).toBe(token);
+      expect((await peer.events.list({ runId: id })).data).toHaveLength(1);
+      expect((await peer.hooks.getByToken(token)).runId).toBe(id);
+      if (writes < faultAt) break;
+    }
+  });
   inBandFenceConformance({
     name: 'JetStream',
     events: () => world.events,
