@@ -2,6 +2,7 @@
  * Stable v5 contract behaviours on the Firestore emulator: status filters,
  * lazy step start, resume dedup, token reclaim, retention purge, deleteDataMany.
  */
+import { describeStorageContract } from '@fantasticfour/testing';
 import { Firestore } from '@google-cloud/firestore';
 import type { StartedFirestoreEmulatorContainer } from '@testcontainers/gcloud';
 import { FirestoreEmulatorContainer } from '@testcontainers/gcloud';
@@ -47,6 +48,8 @@ describe('stable v5 contract (Firestore integration)', () => {
   beforeEach(() => {
     seq += 1;
   });
+
+  describeStorageContract(() => storage);
 
   async function createRun(retention?: string, workflowName = `wf-${seq}`): Promise<WorkflowRun> {
     const result = await storage.events.create(null, {

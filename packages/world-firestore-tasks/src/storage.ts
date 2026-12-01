@@ -649,6 +649,19 @@ export function createStorage(
     return { runId, outcome: alreadyDeleted ? 'already_deleted' : 'deleted' };
   }
 
+  /** Event-log pages: 'skip-step-inputs' drops step inputs, which 5.4.1's helper treats as 'all'. */
+  function resolvePageEvent(event: Event, mode: EventsResolveData): Event {
+    if (
+      mode === 'skip-step-inputs' &&
+      (event.eventType === 'step_created' || event.eventType === 'step_started') &&
+      event.eventData
+    ) {
+      const { input: _input, ...eventData } = event.eventData;
+      return { ...event, eventData } as Event;
+    }
+    return stripEventDataRefs(event, mode);
+  }
+
   async function listEvents(params: ListEventsParams): Promise<EventListResponse> {
     const { runId } = params;
     params.signal?.throwIfAborted();
@@ -676,7 +689,7 @@ export function createStorage(
     const hasMore = all.length > limit;
 
     return {
-      data: values.map((doc) => stripEventDataRefs(eventFromDoc(doc.data()), resolveData)),
+      data: values.map((doc) => resolvePageEvent(eventFromDoc(doc.data()), resolveData)),
       cursor: values.at(-1)?.id ?? null,
       hasMore,
       maxEvents: maxEventsPerRun,
@@ -695,7 +708,7 @@ export function createStorage(
       .orderBy('eventId', 'asc')
       .get();
     const events = snapshot.docs.map((doc) =>
-      stripEventDataRefs(eventFromDoc(doc.data()), resolveData),
+      resolvePageEvent(eventFromDoc(doc.data()), resolveData),
     );
     return { events, cursor: events.at(-1)?.eventId ?? null, hasMore: false };
   }
@@ -728,7 +741,7 @@ export function createStorage(
       .endAt(slotToEventId(committedSlot - 1))
       .get();
     const events = snapshot.docs.map((doc) =>
-      stripEventDataRefs(eventFromDoc(doc.data()), resolveData),
+      resolvePageEvent(eventFromDoc(doc.data()), resolveData),
     );
     return { ...result, events, cursor: null, hasMore: events.length < span };
   }
@@ -2114,7 +2127,7 @@ export function createStorage(
         const lastEventId = values.at(-1)?.data().eventId;
 
         return {
-          data: values.map((doc) => stripEventDataRefs(eventFromDoc(doc.data()), resolveData)),
+          data: values.map((doc) => resolvePageEvent(eventFromDoc(doc.data()), resolveData)),
           cursor: typeof lastEventId === 'string' ? lastEventId : null,
           hasMore,
         };
