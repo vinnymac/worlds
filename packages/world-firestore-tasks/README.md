@@ -103,11 +103,20 @@ Declared capabilities:
   it passes, the hook is hidden from reads and the token can be claimed. A
   `hook_disposed` frees the token at once.
 
+- `atomicStartHook`: `run_created` and a resilient `run_started` carrying
+  `startHook` decide the candidate in one transaction. It claims the token,
+  writes the start hook (`hookId` from `startHookId(runId)`) and records an
+  immutable decision in `start_hook_decisions`, together with the run. A refused
+  candidate writes only its decision and throws `HookConflictError`; repeats
+  return the same answer. A candidate older than 24 hours, a token mismatch, a
+  run made without a start hook or a retention over the limit is a
+  `START_HOOK_ADMISSION_REJECTED`. The orphan-staging conformance cases are
+  skipped: admission and the run are one commit, so no rowless state exists.
+
 Not declared:
 
 | Capability                  | Why                                |
 | --------------------------- | ---------------------------------- |
-| `atomicStartHook`           | Not implemented.                   |
 | `inBandFence`, `rateLimits` | Spec 9 and 10 are not implemented. |
 
 ### Queue authentication

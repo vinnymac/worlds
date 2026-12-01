@@ -120,6 +120,7 @@ export function createWorld(
       hookResumeDedup: true,
       hookForceClaim: true,
       hookRetention: { active: true },
+      atomicStartHook: { active: true },
       dynamicWorkflowCode: true,
     },
 
