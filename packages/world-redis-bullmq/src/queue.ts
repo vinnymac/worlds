@@ -7,6 +7,8 @@ import {
   type QueueOptions,
   type QueuePayload,
   QueuePayloadSchema,
+  isSingleOrchestratorMessage,
+  singleOrchestratorRunIdOf,
   type ValidQueueName,
 } from '@workflow/world';
 import {
@@ -24,7 +26,7 @@ import {
   UnrecoverableError,
   Worker,
 } from 'bullmq';
-import type { Redis } from 'ioredis';
+import { Redis } from 'ioredis';
 import { monotonicFactory } from 'ulid';
 import type { RedisWorldConfig } from './config.js';
 import { createQueueAuthKeyStore } from './queue-auth.js';
@@ -35,6 +37,44 @@ import { debug } from './util.js';
 const MAX_QUEUE_AUTH_REFUSALS = 5;
 /** Immediate retries after a refusal that a freshly reloaded key fixes. */
 const MAX_UNCOUNTED_KEY_ROTATIONS = 16;
+/** How long a run's orchestrator lease outlives its holder's last renewal. */
+const RUN_LEASE_MS = 30_000;
+/** How often a delivery renews its run's lease. */
+const RUN_LEASE_RENEW_MS = 10_000;
+/** When a job parked behind its run's lease retries if no release wakes it. */
+const RUN_LEASE_BACKSTOP_MS = 5_000;
+
+/** Takes the run's lease when it is free or already this job's (a stalled
+ * job re-run keeps its id). */
+const LUA_TAKE_RUN_LEASE = `
+  local holder = redis.call('GET', KEYS[1])
+  if holder and holder ~= ARGV[1] then return 0 end
+  redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
+  return 1
+`;
+
+/** Registers a parked job with the run's holder, or reports the lease free. */
+const LUA_PARK_ON_RUN_LEASE = `
+  if not redis.call('GET', KEYS[1]) then return 1 end
+  redis.call('SADD', KEYS[2], ARGV[1])
+  redis.call('PEXPIRE', KEYS[2], tonumber(ARGV[2]))
+  return 0
+`;
+
+const LUA_RENEW_RUN_LEASE = `
+  if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+  return redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]))
+`;
+
+/** Frees the run's lease and returns the jobs parked behind it. */
+const LUA_RELEASE_RUN_LEASE = `
+  if redis.call('GET', KEYS[1]) ~= ARGV[1] then return {} end
+  redis.call('DEL', KEYS[1])
+  local parked = redis.call('SMEMBERS', KEYS[2])
+  redis.call('DEL', KEYS[2])
+  return parked
+`;
+
 /** Headers only the worker sets; a caller cannot supply them. */
 const RESERVED_HEADERS = new Set([
   QUEUE_AUTH_HEADER,
@@ -84,6 +124,15 @@ interface QueueJobData {
   headers?: Record<string, string>;
   /** consecutive queue auth refusals with no new key to retry with */
   authRefusals?: number;
+  /** The single-orchestrator run whose deliveries this job is serialized with. */
+  orchestratorRunId?: string;
+  /** A message of a spec 9+ run, where `{ timeoutSeconds }` results are queue control. */
+  singleOrchestrator?: true;
+  /** Moves to active spent parked behind the run's lease, never delivered. */
+  leaseDeferrals?: number;
+  /** `{ timeoutSeconds > 0 }` redeliveries of a single-orchestrator message,
+   * each one an attempt. */
+  countedDeferrals?: number;
 }
 
 /**
@@ -182,7 +231,10 @@ export function createQueue(
     maxRetriesPerRequest: null,
   } as ConnectionOptions;
 
-  const bullQueue = new Queue<QueueJobData>(queueName, { connection: connectionOptions });
+  // The producer side runs on a client this module owns, so close() can drop
+  // it: BullMQ QUITs connections it owns, which never settles mid-reconnect.
+  const producerRedis = new Redis({ ...redisOptions, maxRetriesPerRequest: null });
+  const bullQueue = new Queue<QueueJobData>(queueName, { connection: producerRedis });
   let worker: Worker<QueueJobData> | undefined;
 
   // One key per job prefix, shared through Redis so every process accepts
@@ -196,6 +248,7 @@ export function createQueue(
   function jobFor(name: ValidQueueName, message: QueuePayload, opts: QueueOptions | undefined) {
     const messageId = MessageId.parse(`msg_${generateMessageId()}`);
     const delayMs = opts?.delaySeconds ? Math.max(0, opts.delaySeconds * 1000) : undefined;
+    const orchestratorRunId = singleOrchestratorRunIdOf(message);
     return {
       messageId,
       name,
@@ -203,6 +256,8 @@ export function createQueue(
         queueName: name,
         message: serializeQueueMessage(message),
         headers: callerHeaders(opts?.headers),
+        ...(orchestratorRunId !== undefined && { orchestratorRunId }),
+        ...(isSingleOrchestratorMessage(message) && { singleOrchestrator: true as const }),
       },
       opts: {
         jobId: messageId,
@@ -252,7 +307,88 @@ export function createQueue(
     );
   };
 
+  const runLeaseKey = (runId: string) => `${prefix}run-lease:${runId}`;
+  const parkedKey = (runId: string) => `${prefix}run-lease:${runId}:parked`;
+
+  /** Wakes jobs parked behind a released lease. A job no longer delayed was
+   * woken already (its backstop fired or it found the lease free). */
+  async function wakeParked(jobIds: readonly string[]) {
+    for (const id of jobIds) {
+      const parked = await bullQueue.getJob(id);
+      if (!parked) continue;
+      try {
+        await parked.promote();
+      } catch (error) {
+        if (await parked.isDelayed()) {
+          console.error(
+            `[world-redis-bullmq worker] could not wake ${id}; its backstop will`,
+            error,
+          );
+        }
+      }
+    }
+  }
+
+  /**
+   * Delivers a single-orchestrator run's orchestrator messages one at a time
+   * (`maxConcurrency`): a job that finds its run's lease held parks in the
+   * delayed set, undelivered, until the holder's release wakes it.
+   */
   async function processJob(job: Job<QueueJobData>, token?: string): Promise<void> {
+    const runId = job.data.orchestratorRunId;
+    const jobId = job.id;
+    if (runId === undefined || jobId === undefined) return deliverJob(job, token);
+
+    const leaseKey = runLeaseKey(runId);
+    const taken = await redis.eval(LUA_TAKE_RUN_LEASE, 1, leaseKey, jobId, RUN_LEASE_MS);
+    if (taken !== 1) {
+      await job.updateData({ ...job.data, leaseDeferrals: (job.data.leaseDeferrals ?? 0) + 1 });
+      await job.moveToDelayed(Date.now() + RUN_LEASE_BACKSTOP_MS, token);
+      // Registered only once delayed, so a release can always promote it;
+      // a lease freed in between is taken by the job's immediate retry.
+      const free = await redis.eval(
+        LUA_PARK_ON_RUN_LEASE,
+        2,
+        leaseKey,
+        parkedKey(runId),
+        jobId,
+        RUN_LEASE_MS * 2,
+      );
+      if (free === 1) await job.promote();
+      throw new DelayedError();
+    }
+
+    const renew = setInterval(() => {
+      redis
+        .eval(LUA_RENEW_RUN_LEASE, 1, leaseKey, jobId, RUN_LEASE_MS)
+        .catch((error: unknown) =>
+          console.error(`[world-redis-bullmq worker] could not renew ${leaseKey}`, error),
+        );
+    }, RUN_LEASE_RENEW_MS);
+    try {
+      return await deliverJob(job, token);
+    } finally {
+      clearInterval(renew);
+      await releaseRunLease(runId, jobId);
+    }
+  }
+
+  /** The delivery's outcome stands either way: an unreleased lease lapses and
+   * parked jobs retry at their backstop. */
+  async function releaseRunLease(runId: string, jobId: string): Promise<void> {
+    const leaseKey = runLeaseKey(runId);
+    try {
+      const parked = await redis.eval(LUA_RELEASE_RUN_LEASE, 2, leaseKey, parkedKey(runId), jobId);
+      if (!Array.isArray(parked) || !parked.every((id) => typeof id === 'string')) {
+        throw new Error(`Unexpected run lease release reply: ${String(parked)}`);
+      }
+      await wakeParked(parked);
+    } catch (error) {
+      console.error(`[world-redis-bullmq worker] could not release ${leaseKey}`, error);
+    }
+  }
+
+  async function deliverJob(job: Job<QueueJobData>, token?: string): Promise<void> {
     const baseUrl = resolveBaseUrl(config);
     const url = createWorkflowUrl(baseUrl, { type: 'flow' });
     const messageId = job.id ?? `msg_${generateMessageId()}`;
@@ -267,9 +403,12 @@ export function createQueue(
           [QUEUE_AUTH_HEADER]: sentKey,
           'x-vqs-queue-name': job.data.queueName,
           'x-vqs-message-id': messageId,
-          'x-vqs-message-attempt': String(job.attemptsMade + 1),
-          // BullMQ counts every move to active, stalls and deferrals included.
-          'x-vqs-message-delivery-count': String(Math.max(job.attemptsStarted, 1)),
+          'x-vqs-message-attempt': String(job.attemptsMade + 1 + (job.data.countedDeferrals ?? 0)),
+          // BullMQ counts every move to active, stalls and deferrals included;
+          // a move that parked behind the run's lease delivered nothing.
+          'x-vqs-message-delivery-count': String(
+            Math.max(job.attemptsStarted - (job.data.leaseDeferrals ?? 0), 1),
+          ),
           'x-vqs-message-created-at': new Date(job.timestamp).toISOString(),
         },
         body: job.data.message,
@@ -328,7 +467,15 @@ export function createQueue(
         // fall through to generic failure
       }
       if (timeoutSeconds !== undefined) {
-        const delayMs = timeoutSeconds * 1000;
+        const delayMs = Math.max(0, timeoutSeconds) * 1000;
+        // On a single-orchestrator run a delayed redelivery is an attempt and
+        // `{ timeoutSeconds: 0 }` (a handoff) is not.
+        if (delayMs > 0 && job.data.singleOrchestrator === true) {
+          await job.updateData({
+            ...job.data,
+            countedDeferrals: (job.data.countedDeferrals ?? 0) + 1,
+          });
+        }
         await job.moveToDelayed(Date.now() + delayMs, token);
         throw new DelayedError();
       }
@@ -446,10 +593,14 @@ export function createQueue(
     async close() {
       setQueueAuthKeySource(authSourceId, undefined);
       if (worker) {
-        await worker.close();
+        // A graceful close QUITs, which ioredis never settles while it is
+        // reconnecting; with the server unreachable there is nothing to flush.
+        const force = redis.status !== 'ready';
+        await worker.close(force);
         worker = undefined;
       }
       await bullQueue.close();
+      producerRedis.disconnect();
     },
   };
 }
