@@ -1,5 +1,5 @@
 import type { Firestore, Query, Transaction } from '@google-cloud/firestore';
-import { FieldValue } from '@google-cloud/firestore';
+import { FieldPath, FieldValue } from '@google-cloud/firestore';
 import {
   EntityConflictError,
   HookNotFoundError,
@@ -11,6 +11,9 @@ import {
 } from '@workflow/errors';
 import type {
   CreateEventParams,
+  DeleteRunDataResult,
+  DeleteRunsDataRequest,
+  DeleteRunsDataResult,
   CreateEventRequest,
   Event,
   EventResult,
@@ -25,7 +28,8 @@ import type {
   ListWorkflowRunStepsParams,
   ListWorkflowRunsParams,
   PaginatedResponse,
-  ResolveData,
+  EventListResponse,
+  EventsResolveData,
   RunCreatedEventRequest,
   Step,
   StepWithoutData,
@@ -36,18 +40,23 @@ import type {
 } from '@workflow/world';
 import {
   applyAttributeChanges,
+  DeleteRunsDataRequestSchema,
   EventSchema,
   eventIdToSlot,
   FIRST_EVENT_SLOT,
+  getEventDataRefFields,
   HookSchema,
   isChildEntityCreationEvent,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   slotToEventId,
+  entityResolveData,
   stripEventDataRefs,
   validateAttributeChanges,
+  validateAttributeEventDataSize,
   validateUlidTimestamp,
   WaitSchema,
 } from '@workflow/world';
@@ -60,6 +69,8 @@ interface FirestoreStorageConfig {
   /** Per-run event ceiling reported as `EventResult.maxEvents`. Defaults to
    * `WORKFLOW_MAX_EVENTS` or {@link DEFAULT_MAX_EVENTS_PER_RUN}. */
   maxEventsPerRun?: number;
+  /** Clears a purged run's stream chunks. */
+  purgeStreams?: (runId: string) => Promise<void>;
 }
 
 /** Default per-run event ceiling. Mirrors `@workflow/world-local`. */
@@ -300,10 +311,10 @@ function deserializeEventData(eventData: unknown): unknown {
  */
 function filterData<T extends object>(
   data: T,
-  resolveData: ResolveData | undefined,
+  resolveData: EventsResolveData | undefined,
   keysToStrip: (keyof T)[],
 ): T {
-  if (resolveData === 'none') {
+  if (entityResolveData(resolveData) === 'none') {
     const newData = { ...data };
     for (const key of keysToStrip) {
       if (key in newData) {
@@ -315,11 +326,18 @@ function filterData<T extends object>(
   return data;
 }
 
+function filterRunData<T extends WorkflowRun>(
+  run: T,
+  resolveData: EventsResolveData | undefined,
+): T {
+  return filterData(run, resolveData, ['input', 'output', 'dynamicWorkflowCode']);
+}
+
 /**
  * Filter hook data based on resolveData parameter
  */
-function filterHookData(hook: Hook, resolveData: ResolveData): Hook {
-  if (resolveData === 'none' && 'metadata' in hook) {
+function filterHookData(hook: Hook, resolveData: EventsResolveData | undefined): Hook {
+  if (entityResolveData(resolveData) === 'none' && 'metadata' in hook) {
     const { metadata: _, ...rest } = hook;
     return { metadata: undefined, ...rest };
   }
@@ -329,23 +347,28 @@ function filterHookData(hook: Hook, resolveData: ResolveData): Hook {
 /** Deserialize a run entity from a Firestore document. The `error` payload is
  * opaque serialized data and round-trips verbatim. */
 function runFromDoc(data: FirebaseFirestore.DocumentData): WorkflowRun {
+  const { purgePending: _purgePending, ...rest } = data;
   return {
-    ...data,
+    ...rest,
     attributes: (data.attributes ?? {}) as Record<string, string>,
     input: deserializeNestedArrays(data.input),
     output: deserializeNestedArrays(data.output),
     error: deserializeNestedArrays(data.error) ?? undefined,
+    dynamicWorkflowCode: deserializeNestedArrays(data.dynamicWorkflowCode),
+    startHook: deserializeNestedArrays(data.startHook),
     createdAt: fromFirestoreTimestamp(data.createdAt),
     updatedAt: fromFirestoreTimestamp(data.updatedAt),
     startedAt: fromFirestoreTimestamp(data.startedAt),
     completedAt: fromFirestoreTimestamp(data.completedAt),
+    expiredAt: fromFirestoreTimestamp(data.expiredAt),
   } as WorkflowRun;
 }
 
 /** Deserialize a step entity from a Firestore document. */
 function stepFromDoc(data: FirebaseFirestore.DocumentData): Step {
+  const { purged: _purged, ...rest } = data;
   return {
-    ...data,
+    ...rest,
     input: deserializeNestedArrays(data.input),
     output: deserializeNestedArrays(data.output),
     error: deserializeNestedArrays(data.error) ?? undefined,
@@ -393,8 +416,9 @@ function waitFromDoc(data: FirebaseFirestore.DocumentData): Wait {
 
 /** Deserialize an event from a Firestore document. */
 function eventFromDoc(data: FirebaseFirestore.DocumentData): Event {
+  const { purged: _purged, ...rest } = data;
   return {
-    ...data,
+    ...rest,
     eventData: deserializeEventData(data.eventData),
     createdAt: fromFirestoreTimestamp(data.createdAt),
   } as Event;
@@ -402,14 +426,72 @@ function eventFromDoc(data: FirebaseFirestore.DocumentData): Event {
 
 /** Parse a stored event record back to the spec shape for responses. */
 function parseEventRecord(record: Record<string, unknown>): Event {
-  return EventSchema.parse(
-    record.eventData !== undefined
-      ? { ...record, eventData: deserializeEventData(record.eventData) }
-      : record,
-  );
+  const { purged, ...rest } = record;
+  const event =
+    rest.eventData !== undefined
+      ? { ...rest, eventData: deserializeEventData(rest.eventData) }
+      : rest;
+  // A scrubbed event lost its payload fields on purpose, so the full schema
+  // (which requires them) no longer applies.
+  return purged === true ? (event as Event) : EventSchema.parse(event);
 }
 
-export function createStorage(config: FirestoreStorageConfig): Storage {
+/** Dynamic workflow code lives on the run document, never in the event log. */
+function withoutDynamicCode(eventData: Record<string, unknown>): Record<string, unknown> {
+  const { dynamicWorkflowCode: _code, dynamicWorkflowCodeRef: _ref, ...rest } = eventData;
+  return rest;
+}
+
+/** A terminal run whose user data is gone, so a late write must not restore it.
+ * A future `expiredAt` is a retention deadline, not a deletion. */
+function runDataPurged(run: WorkflowRun | undefined): boolean {
+  if (!run || !isTerminalWorkflowRunStatus(run.status)) return false;
+  if (purgesUserDataOnFinish(run.attributes)) return true;
+  return run.expiredAt !== undefined && run.expiredAt.getTime() <= Date.now();
+}
+
+/** Drop the user payloads an event carries; the envelope stays parseable. */
+function scrubEventData(
+  eventType: string,
+  eventData: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (eventData === undefined) return undefined;
+  const scrubbed = { ...eventData };
+  for (const field of getEventDataRefFields(eventType)) {
+    delete scrubbed[field];
+  }
+  if (eventType === 'run_created' || eventType === 'run_started') {
+    delete scrubbed.dynamicWorkflowCode;
+    delete scrubbed.dynamicWorkflowCodeRef;
+    const { startHook } = scrubbed;
+    if (typeof startHook === 'object' && startHook !== null) {
+      const { metadata: _metadata, ...rest } = startHook as Record<string, unknown>;
+      scrubbed.startHook = rest;
+    }
+  }
+  return scrubbed;
+}
+
+/** Field updates that remove a run document's own user payloads. */
+function runPurgeUpdates(startHook: unknown, purgedAt: Date): Record<string, unknown> {
+  const updates: Record<string, unknown> = {
+    input: FieldValue.delete(),
+    output: FieldValue.delete(),
+    error: FieldValue.delete(),
+    dynamicWorkflowCode: FieldValue.delete(),
+    expiredAt: purgedAt,
+    purgePending: true,
+  };
+  if (typeof startHook === 'object' && startHook !== null) {
+    const { metadata: _metadata, ...rest } = startHook as Record<string, unknown>;
+    updates.startHook = serializeNestedArrays(rest);
+  }
+  return updates;
+}
+
+export function createStorage(
+  config: FirestoreStorageConfig,
+): Storage & { resumePendingPurges(): Promise<number> } {
   const { firestore } = config;
   const ulid = monotonicFactory();
   const maxEventsPerRun = resolveMaxEventsPerRun(config.maxEventsPerRun);
@@ -485,8 +567,91 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
     }
   }
 
-  async function listEvents(params: ListEventsParams): Promise<PaginatedResponse<Event>> {
+  const PURGE_PAGE_SIZE = 200;
+
+  /**
+   * Scrub the user payloads of a purged run's steps and events, then its
+   * streams, in pages under the batch limit. Every document is marked
+   * `purged`, so the pass is idempotent and resumable; the run document's
+   * `purgePending` flag marks an unfinished pass for the startup sweep.
+   * A late step write reads the already purged run inside its transaction,
+   * so it cannot restore what this pass removes.
+   */
+  async function purgeRunData(runId: string): Promise<void> {
+    const runRef = firestore.collection('workflow_runs').doc(runId);
+    for (const name of ['steps', 'events'] as const) {
+      let last: FirebaseFirestore.QueryDocumentSnapshot | undefined;
+      for (;;) {
+        let query = runRef.collection(name).orderBy(FieldPath.documentId()).limit(PURGE_PAGE_SIZE);
+        if (last) query = query.startAfter(last);
+        const page = await query.get();
+        if (page.empty) break;
+        const batch = firestore.batch();
+        let writes = 0;
+        for (const doc of page.docs) {
+          const stored = doc.data();
+          if (stored.purged === true) continue;
+          if (name === 'steps') {
+            batch.update(doc.ref, {
+              input: FieldValue.delete(),
+              output: FieldValue.delete(),
+              error: FieldValue.delete(),
+              purged: true,
+            });
+          } else {
+            const scrubbed = scrubEventData(
+              stored.eventType as string,
+              deserializeEventData(stored.eventData) as Record<string, unknown> | undefined,
+            );
+            batch.update(doc.ref, {
+              ...(scrubbed !== undefined && { eventData: serializeEventData(scrubbed) }),
+              purged: true,
+            });
+          }
+          writes += 1;
+        }
+        if (writes > 0) await batch.commit();
+        last = page.docs.at(-1);
+        if (page.size < PURGE_PAGE_SIZE) break;
+      }
+    }
+    await config.purgeStreams?.(runId);
+    await runRef.update({ purgePending: FieldValue.delete() });
+  }
+
+  /** Finish purges a crash left half-done. Safe to run from any process. */
+  async function resumePendingPurges(): Promise<number> {
+    const pending = await firestore
+      .collection('workflow_runs')
+      .where('purgePending', '==', true)
+      .get();
+    for (const doc of pending.docs) {
+      await cleanupHooksAndWaits(doc.id);
+      await purgeRunData(doc.id);
+    }
+    return pending.size;
+  }
+
+  async function deleteRunData(runId: string): Promise<DeleteRunDataResult> {
+    const runRef = firestore.collection('workflow_runs').doc(runId);
+    const snap = await runRef.get();
+    if (!snap.exists) return { runId, outcome: 'not_found' };
+    const run = runFromDoc(snap.data() as FirebaseFirestore.DocumentData);
+    if (!isTerminalWorkflowRunStatus(run.status)) {
+      return { runId, outcome: 'skipped', reason: 'run_not_terminal', status: run.status };
+    }
+    const alreadyDeleted = run.expiredAt !== undefined && run.expiredAt.getTime() <= Date.now();
+    if (!alreadyDeleted) {
+      await runRef.update({ ...runPurgeUpdates(run.startHook, new Date()), updatedAt: new Date() });
+    }
+    await cleanupHooksAndWaits(runId);
+    await purgeRunData(runId);
+    return { runId, outcome: alreadyDeleted ? 'already_deleted' : 'deleted' };
+  }
+
+  async function listEvents(params: ListEventsParams): Promise<EventListResponse> {
     const { runId } = params;
+    params.signal?.throwIfAborted();
     const limit = params?.pagination?.limit ?? 100;
     const sortOrder = params.pagination?.sortOrder || 'asc';
     const resolveData = params?.resolveData ?? 'all';
@@ -505,6 +670,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
     }
 
     const snapshot = await query.get();
+    params.signal?.throwIfAborted();
     const all = snapshot.docs;
     const values = all.slice(0, limit);
     const hasMore = all.length > limit;
@@ -513,13 +679,14 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
       data: values.map((doc) => stripEventDataRefs(eventFromDoc(doc.data()), resolveData)),
       cursor: values.at(-1)?.id ?? null,
       hasMore,
+      maxEvents: maxEventsPerRun,
     };
   }
 
   /** Load a run's full event log for the run_started preload. */
   async function preloadAllEvents(
     runId: string,
-    resolveData: ResolveData,
+    resolveData: EventsResolveData,
   ): Promise<{ events: Event[]; cursor: string | null; hasMore: false }> {
     const snapshot = await firestore
       .collection('workflow_runs')
@@ -542,7 +709,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
   async function reportSkippedSlots(
     result: EventResult,
     askedFor: number,
-    resolveData: ResolveData,
+    resolveData: EventsResolveData,
   ): Promise<EventResult> {
     if (!result.event) {
       return result;
@@ -732,6 +899,11 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
       // ============================================================
       case 'run_created': {
         const runData = eventData as RunCreatedEventRequest['eventData'];
+        if (runData.dynamicWorkflowCodeRef !== undefined) {
+          throw new WorkflowWorldError('dynamicWorkflowCodeRef is not supported by this world', {
+            status: 400,
+          });
+        }
         const attributes = runData.attributes ?? {};
         validateAttributeChanges(
           Object.entries(attributes).map(([key, value]) => ({ key, value })),
@@ -749,7 +921,9 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             throw new EntityConflictError(`Workflow run "${effectiveRunId}" already exists`);
           }
           const now = new Date();
-          const { eventRef, record } = allocator.allocate();
+          const { eventRef, record } = allocator.allocate({
+            eventData: withoutDynamicCode(eventData ?? {}),
+          });
           const runDoc: Record<string, unknown> = {
             runId: effectiveRunId,
             workflowName: runData.workflowName,
@@ -761,6 +935,12 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             attributes,
             ...(runData.encryptionPublicKey !== undefined
               ? { encryptionPublicKey: runData.encryptionPublicKey }
+              : {}),
+            ...(runData.dynamicWorkflowCode !== undefined
+              ? { dynamicWorkflowCode: serializeNestedArrays(runData.dynamicWorkflowCode) }
+              : {}),
+            ...(runData.startHook !== undefined
+              ? { startHook: serializeNestedArrays(runData.startHook) }
               : {}),
             createdAt: now,
             updatedAt: now,
@@ -778,6 +958,8 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             deploymentId: runData.deploymentId,
             attributes,
             encryptionPublicKey: runData.encryptionPublicKey,
+            dynamicWorkflowCode: runData.dynamicWorkflowCode,
+            startHook: runData.startHook,
             createdAt: now,
             updatedAt: now,
           };
@@ -806,6 +988,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             allocator,
           ): Promise<{
             record: Record<string, unknown> | null;
+            purged?: boolean;
             bootstrappedRun?: WorkflowRun;
             unchangedRun?: WorkflowRun;
           }> => {
@@ -825,6 +1008,9 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
                     executionContext?: Record<string, unknown>;
                     attributes?: Record<string, string>;
                     encryptionPublicKey?: string;
+                    dynamicWorkflowCode?: WorkflowRun['dynamicWorkflowCode'];
+                    dynamicWorkflowCodeRef?: string;
+                    startHook?: WorkflowRun['startHook'];
                   }
                 | undefined;
               if (
@@ -833,6 +1019,12 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
                 runInput.workflowName &&
                 runInput.input !== undefined
               ) {
+                if (runInput.dynamicWorkflowCodeRef !== undefined) {
+                  throw new WorkflowWorldError(
+                    'dynamicWorkflowCodeRef is not supported by this world',
+                    { status: 400 },
+                  );
+                }
                 const now = new Date();
                 // Synthetic run_created is allocated BEFORE run_started so
                 // the journal replays in causal order.
@@ -843,6 +1035,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
                     workflowName: runInput.workflowName,
                     input: runInput.input,
                     executionContext: runInput.executionContext,
+                    ...(runInput.startHook !== undefined && { startHook: runInput.startHook }),
                   },
                 });
                 const started = allocator.allocate();
@@ -858,6 +1051,12 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
                   attributes,
                   ...(runInput.encryptionPublicKey !== undefined
                     ? { encryptionPublicKey: runInput.encryptionPublicKey }
+                    : {}),
+                  ...(runInput.dynamicWorkflowCode !== undefined
+                    ? { dynamicWorkflowCode: serializeNestedArrays(runInput.dynamicWorkflowCode) }
+                    : {}),
+                  ...(runInput.startHook !== undefined
+                    ? { startHook: serializeNestedArrays(runInput.startHook) }
                     : {}),
                   startedAt: now,
                   createdAt: now,
@@ -876,6 +1075,8 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
                   deploymentId: runInput.deploymentId,
                   attributes,
                   encryptionPublicKey: runInput.encryptionPublicKey,
+                  dynamicWorkflowCode: runInput.dynamicWorkflowCode,
+                  startHook: runInput.startHook,
                   startedAt: now,
                   createdAt: now,
                   updatedAt: now,
@@ -976,16 +1177,25 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
               }
             }
 
-            const { eventRef, record } = allocator.allocate();
+            // A retention-none run drops its user data in the terminal commit
+            // itself, so the event keeps only its envelope.
+            const purge = isRunTerminalEvent && purgesUserDataOnFinish(currentRun.attributes);
+            if (purge) {
+              Object.assign(updates, runPurgeUpdates(currentRun.startHook, now));
+            }
+            const { eventRef, record } = allocator.allocate(
+              purge ? { purged: true, eventData: scrubEventData(eventType, eventData) ?? {} } : {},
+            );
             tx.create(eventRef, record);
             tx.update(runRef, updates);
-            return { record };
+            return { record, purged: purge };
           },
         );
 
         // Cleanup hooks and waits when run reaches terminal state
         if (isRunTerminalEvent && !txResult.unchangedRun) {
           await cleanupHooksAndWaits(effectiveRunId);
+          if (txResult.purged) await purgeRunData(effectiveRunId);
         }
 
         if (txResult.record === null) {
@@ -1013,6 +1223,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
           writer: { type: 'workflow' } | { type: 'step'; stepId: string; attempt: number };
           allowReservedAttributes?: boolean;
         };
+        validateAttributeEventDataSize(data.eventData);
         const claimRef =
           correlationId !== undefined && attrData.writer.type === 'workflow'
             ? runRef.collection('attr_claims').doc(correlationId)
@@ -1154,8 +1365,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             tx,
             allocator,
           ): Promise<{ record: Record<string, unknown>; stepCreated?: true }> => {
-            const refs = eventType === 'step_started' ? [stepRef, runRef] : [stepRef];
-            const [stepSnap, runSnap] = await tx.getAll(...refs);
+            const [stepSnap, runSnap] = await tx.getAll(stepRef, runRef);
 
             if (!stepSnap.exists) {
               if (!lazyStepStart) {
@@ -1180,7 +1390,10 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
                 eventType: 'step_created',
                 eventData: { stepName: lazyData.stepName, input: lazyData.input },
               });
-              const started = allocator.allocate();
+              // The input belongs on the synthetic step_created; the start
+              // keeps only the step name for replay's name check.
+              const { input: _input, ...startedData } = eventData ?? {};
+              const started = allocator.allocate({ eventData: startedData });
               const stepDoc: Record<string, unknown> = {
                 runId: effectiveRunId,
                 stepId: correlationId,
@@ -1234,15 +1447,29 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
               // On terminal runs, only steps that are already running may
               // proceed (to record their completion); new work must not
               // start on a cancelled run.
+              // A redelivered start of a step that reads running is refused
+              // too: nothing may begin on a finished run.
               if (runSnap?.exists) {
                 const runStatus = String((runSnap.data() as FirebaseFirestore.DocumentData).status);
-                if (isTerminalWorkflowRunStatus(runStatus) && currentStep.status !== 'running') {
+                if (isTerminalWorkflowRunStatus(runStatus)) {
                   throw new RunExpiredError(
-                    `Cannot modify non-running step on run in terminal state "${runStatus}"`,
+                    `Cannot start step on run in terminal state "${runStatus}"`,
                   );
                 }
               }
+            } else if (runSnap?.exists) {
+              const runStatus = String((runSnap.data() as FirebaseFirestore.DocumentData).status);
+              if (isTerminalWorkflowRunStatus(runStatus) && currentStep.status !== 'running') {
+                throw new RunExpiredError(
+                  `Cannot modify non-running step on run in terminal state "${runStatus}"`,
+                );
+              }
             }
+
+            // A purged run must not get its user data back from a late write.
+            const purged =
+              runSnap?.exists === true &&
+              runDataPurged(runFromDoc(runSnap.data() as FirebaseFirestore.DocumentData));
 
             const now = new Date();
             const updates: Record<string, unknown> = { updatedAt: now };
@@ -1261,7 +1488,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
               case 'step_completed': {
                 updates.status = 'completed';
                 updates.completedAt = now;
-                if (eventData?.result !== undefined) {
+                if (eventData?.result !== undefined && !purged) {
                   updates.output = serializeNestedArrays(eventData.result);
                 }
                 break;
@@ -1270,14 +1497,14 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
                 updates.status = 'failed';
                 updates.completedAt = now;
                 // Opaque serialized error, stored verbatim.
-                if (eventData?.error !== undefined) {
+                if (eventData?.error !== undefined && !purged) {
                   updates.error = serializeNestedArrays(eventData.error);
                 }
                 break;
               }
               case 'step_retrying': {
                 updates.status = 'pending';
-                if (eventData?.error !== undefined) {
+                if (eventData?.error !== undefined && !purged) {
                   updates.error = serializeNestedArrays(eventData.error);
                 }
                 if (eventData?.retryAfter !== undefined) {
@@ -1287,7 +1514,9 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
               }
             }
 
-            const { eventRef, record } = allocator.allocate();
+            const { eventRef, record } = allocator.allocate(
+              purged ? { purged: true, eventData: scrubEventData(eventType, eventData) ?? {} } : {},
+            );
             tx.create(eventRef, record);
             tx.update(stepRef, updates);
             return { record };
@@ -1349,7 +1578,24 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             );
           }
 
+          // A claim whose owning run already finished is a crash leftover
+          // (cleanup runs after the terminal commit), so it is reclaimable.
+          let staleOwnerHook: FirebaseFirestore.DocumentReference | undefined;
           if (tokenSnap.exists) {
+            const owner = tokenSnap.data() as FirebaseFirestore.DocumentData;
+            if (owner.runId !== effectiveRunId) {
+              const ownerRunRef = firestore.collection('workflow_runs').doc(String(owner.runId));
+              const ownerSnap = await tx.get(ownerRunRef);
+              const ownerStatus = ownerSnap.exists
+                ? String((ownerSnap.data() as FirebaseFirestore.DocumentData).status)
+                : undefined;
+              if (ownerStatus !== undefined && isTerminalWorkflowRunStatus(ownerStatus)) {
+                staleOwnerHook = ownerRunRef.collection('hooks').doc(String(owner.hookId));
+              }
+            }
+          }
+
+          if (tokenSnap.exists && staleOwnerHook === undefined) {
             const existing = tokenSnap.data() as FirebaseFirestore.DocumentData;
 
             if (existing.runId === effectiveRunId && existing.hookId === correlationId) {
@@ -1401,6 +1647,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             ...(hookData.isSystem !== undefined ? { isSystem: hookData.isSystem } : {}),
           };
           tx.create(eventRef, record);
+          if (staleOwnerHook) tx.delete(staleOwnerHook);
           tx.set(hookRef, hookDoc);
           tx.set(tokenRef, hookDoc);
 
@@ -1456,7 +1703,40 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
             status: 400,
           });
         }
+        const resumeId = params?.resumeId;
+        const resumeRef =
+          resumeId !== undefined ? runRef.collection('resumes').doc(resumeId) : undefined;
         result = await runEventTransaction(async (tx, allocator) => {
+          // A resume already committed answers with its event, whatever
+          // happened to the hook or run since.
+          if (resumeRef) {
+            const claim = await tx.get(resumeRef);
+            if (claim.exists) {
+              const committed = claim.data() as FirebaseFirestore.DocumentData;
+              if (committed.hookId !== correlationId) {
+                throw new EntityConflictError(
+                  `hook_received resumeId "${resumeId}" already recorded for a different hook`,
+                );
+              }
+              const digest = params?.resumePayloadDigest;
+              if (
+                digest !== undefined &&
+                typeof committed.digest === 'string' &&
+                committed.digest !== digest
+              ) {
+                throw new EntityConflictError(
+                  `hook_received resumeId "${resumeId}" already recorded with a different payload`,
+                );
+              }
+              const committedEvent = await tx.get(eventsCol.doc(String(committed.eventId)));
+              return {
+                event: stripEventDataRefs(
+                  eventFromDoc(committedEvent.data() as FirebaseFirestore.DocumentData),
+                  resolveData,
+                ),
+              };
+            }
+          }
           // Hooks live in per-run subcollections; match postgres semantics
           // (global lookup by hookId) with a collection-group query.
           const hookQuery = await tx.get(
@@ -1468,8 +1748,19 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
           assertSpecSupported(
             (hookQuery.docs[0].data() as FirebaseFirestore.DocumentData).specVersion,
           );
-          const { eventRef, record } = allocator.allocate();
+          const { eventRef, record, eventId } = allocator.allocate(
+            resumeId !== undefined ? { resumeId } : {},
+          );
           tx.create(eventRef, record);
+          if (resumeRef) {
+            tx.create(resumeRef, {
+              hookId: correlationId,
+              eventId,
+              ...(params?.resumePayloadDigest !== undefined && {
+                digest: params.resumePayloadDigest,
+              }),
+            });
+          }
           return { event: stripEventDataRefs(parseEventRecord(record), resolveData) };
         });
         break;
@@ -1683,10 +1974,41 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
   };
 
   return {
+    resumePendingPurges,
     runs: {
       async get(runId: string, params?: GetWorkflowRunParams) {
         const run = await getRun(runId);
-        return filterData(run, params?.resolveData, ['input', 'output']);
+        return filterRunData(run, params?.resolveData);
+      },
+
+      async deleteDataMany(request: DeleteRunsDataRequest): Promise<DeleteRunsDataResult> {
+        const { runIds } = DeleteRunsDataRequestSchema.parse(request);
+        const results: DeleteRunDataResult[] = [];
+        for (const runId of runIds) {
+          try {
+            results.push(await deleteRunData(runId));
+          } catch (error: unknown) {
+            console.error(
+              `[world-firestore-tasks] Failed to delete the data of run "${runId}":`,
+              error,
+            );
+            results.push({ runId, outcome: 'failed', code: 'internal_error', retryable: true });
+          }
+        }
+        const count = (outcome: DeleteRunDataResult['outcome']) =>
+          results.filter((result) => result.outcome === outcome).length;
+        return {
+          summary: {
+            requested: runIds.length,
+            deleted: count('deleted'),
+            alreadyDeleted: count('already_deleted'),
+            skipped: count('skipped'),
+            notCreated: count('not_created'),
+            notFound: count('not_found'),
+            failed: count('failed'),
+          },
+          results,
+        };
       },
 
       async list(
@@ -1699,7 +2021,13 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
           query = query.where('workflowName', '==', params.workflowName);
         }
 
-        if (params?.status) {
+        if (Array.isArray(params?.status)) {
+          // An empty filter matches nothing.
+          if (params.status.length === 0) {
+            return { data: [], cursor: null, hasMore: false };
+          }
+          query = query.where('status', 'in', params.status);
+        } else if (params?.status) {
           query = query.where('status', '==', params.status);
         }
 
@@ -1723,7 +2051,7 @@ export function createStorage(config: FirestoreStorageConfig): Storage {
         return {
           data: values.map((doc) => {
             const run = runFromDoc(doc.data());
-            return filterData(run, params?.resolveData, ['input', 'output']);
+            return filterRunData(run, params?.resolveData);
           }),
           cursor: values.at(-1)?.id ?? null,
           hasMore,
