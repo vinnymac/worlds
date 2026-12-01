@@ -400,6 +400,8 @@ Apache-2.0
 
 New runs default to spec 10. Set `WORKFLOW_SPEC_VERSION=8` to mint spec 8 runs during rollout. The committed event slot records the in-band counter. A writer replays outstanding slots before admitting its next event, and a token lookup can complete an interrupted ordinary hook reservation. Rate reservations share a revision-checked clock per key across runs.
 
+Drain writers from earlier package versions before enabling atomic start hooks or forced takeovers. The admission key arbitrates slot one for ordinary and start-hook runs. Each force transfer records both run positions in one journal entry that either run or the token can discover and finish after a disconnect.
+
 The HTTP flow route uses `queueAuthMode: 'loopback'`. Each consumer dispatches to its configured application URL with the SDK queue key. For a separate consumer process, set the same secret `WORKFLOW_NATS_QUEUE_AUTH_KEY` in the consumer and receiving app. Generate it with `generateQueueAuthKey()` from `@workflow/utils`. Co-located consumers use the process-local key. Keep the existing JetStream consumer acknowledgement deadline during rolling deployments.
 
 A terminal run with `$retention: "0"` keeps its metadata and event positions. Purging uses JetStream subject rollups to discard retained KV revisions and removes the run's stream messages. Deployment credentials need publish access to the world KV subjects and permission to purge its streams. `runs.deleteDataMany` also purges terminal runs on demand. Drain ULID-numbered runs on the v4 deployment before switching consumers to v5.

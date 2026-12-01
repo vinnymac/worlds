@@ -134,6 +134,174 @@ describe('Storage (NATS JetStream integration)', () => {
       if (writes < faultAt) break;
     }
   });
+  it('finishes a force transfer after every KV mutation loses its reply', async () => {
+    const put = Bucket.prototype._put;
+    const del = Bucket.prototype._deleteOrPurge;
+    for (let faultAt = 1; ; faultAt++) {
+      const victim = (await createRun()).runId;
+      const winner = (await createRun()).runId;
+      const token = 'transfer:' + victim;
+      const oldId = 'hook_' + ulid();
+      const newId = 'hook_' + ulid();
+      await world.events.create(victim, {
+        eventType: 'hook_created',
+        correlationId: oldId,
+        eventData: { token },
+      });
+      const request = {
+        eventType: 'hook_created' as const,
+        correlationId: newId,
+        eventData: { force: true, token },
+      };
+      let writes = 0;
+      let journalWritten = false;
+      const interrupt = () => {
+        if (++writes === faultAt) throw new Error('lost transfer reply');
+      };
+      const puts = vi.spyOn(Bucket.prototype, '_put').mockImplementation(async function (
+        this: Bucket,
+        ...args
+      ) {
+        const result = await put.call(this, ...args);
+        if (this.bucket === 'test_transfers') journalWritten = true;
+        interrupt();
+        return result;
+      });
+      const deletes = vi
+        .spyOn(Bucket.prototype, '_deleteOrPurge')
+        .mockImplementation(async function (this: Bucket, ...args) {
+          await del.call(this, ...args);
+          interrupt();
+        });
+      try {
+        await world.events.create(winner, request);
+      } catch (error) {
+        expect(error).toMatchObject({ message: 'lost transfer reply' });
+      } finally {
+        puts.mockRestore();
+        deletes.mockRestore();
+      }
+      if (journalWritten) {
+        if (faultAt % 3 === 0) await peer.events.list({ runId: victim });
+        if (faultAt % 3 === 1) await peer.events.list({ runId: winner });
+        expect((await peer.hooks.getByToken(token)).hookId).toBe(newId);
+      }
+      expect((await peer.events.create(winner, request)).hook?.claimedFrom?.runId).toBe(victim);
+      expect((await peer.hooks.getByToken(token)).hookId).toBe(newId);
+      await expect(
+        peer.events.create(victim, {
+          eventType: 'hook_received',
+          correlationId: oldId,
+          eventData: { payload: [] },
+        }),
+      ).rejects.toMatchObject({ name: 'HookForceClaimedError', claimedByRunId: winner });
+      expect(
+        (await peer.events.list({ runId: victim })).data.filter(
+          (e) => e.eventType === 'hook_disposed',
+        ),
+      ).toHaveLength(1);
+      expect(
+        (await peer.events.list({ runId: winner })).data.filter(
+          (e) => e.eventType === 'hook_created',
+        ),
+      ).toHaveLength(1);
+      if (writes < faultAt) break;
+    }
+  }, 60000);
+  it('never disposes the victim when a terminal writer wins the destination slot', async () => {
+    for (let iteration = 0; iteration < 10; iteration++) {
+      const victim = (await createRun()).runId;
+      const winner = (await createRun()).runId;
+      const token = 'race:' + winner;
+      await world.events.create(victim, {
+        eventType: 'hook_created',
+        correlationId: 'hook_' + ulid(),
+        eventData: { token },
+      });
+      await Promise.allSettled([
+        world.events.create(winner, {
+          eventType: 'hook_created',
+          correlationId: 'hook_' + ulid(),
+          eventData: { token, force: true },
+        }),
+        peer.events.create(winner, { eventType: 'run_cancelled' }),
+      ]);
+      const events = (await peer.events.list({ runId: winner })).data;
+      const terminal = events.findIndex((e) => e.eventType === 'run_cancelled');
+      expect(terminal).toBeGreaterThan(-1);
+      const creation = events.findIndex((e) => e.eventType === 'hook_created');
+      expect(creation).toBeLessThan(terminal);
+      const disposed = (await peer.events.list({ runId: victim })).data.filter(
+        (e) => e.eventType === 'hook_disposed',
+      );
+      expect(disposed).toHaveLength(creation < 0 ? 0 : 1);
+      if (creation < 0) expect((await peer.hooks.getByToken(token)).runId).toBe(victim);
+    }
+  });
+  it('finishes the winner creation before cancellation when the victim disposal reply stalls', async () => {
+    const victim = (await createRun()).runId;
+    const winner = (await createRun()).runId;
+    const token = 'boundary:' + victim;
+    const oldId = 'hook_' + ulid(),
+      newId = 'hook_' + ulid();
+    await world.events.create(victim, {
+      eventType: 'hook_created',
+      correlationId: oldId,
+      eventData: { token },
+    });
+    let pause = true;
+    let announce!: () => void;
+    let resume!: () => void;
+    const reached = new Promise<void>((resolve) => {
+      announce = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const put = Bucket.prototype._put;
+    const fault = vi.spyOn(Bucket.prototype, '_put').mockImplementation(async function (
+      this: Bucket,
+      key,
+      value,
+      ...args
+    ) {
+      const result = await put.call(this, key, value, ...args);
+      if (
+        pause &&
+        key.startsWith(victim + '.evnt_') &&
+        typeof value === 'string' &&
+        parse<StoredEventShape>(value).eventType === 'hook_disposed'
+      ) {
+        pause = false;
+        announce();
+        await released;
+      }
+      return result;
+    });
+    const transfer = world.events
+      .create(winner, {
+        eventType: 'hook_created',
+        correlationId: newId,
+        eventData: { token, force: true },
+      })
+      .catch((error) => error);
+    try {
+      await reached;
+      await peer.events.create(winner, { eventType: 'run_cancelled' });
+      const page = await peer.events.list({ runId: winner, pagination: { sortOrder: 'asc' } });
+      expect(page.data.slice(-2).map((e) => e.eventType)).toEqual([
+        'hook_created',
+        'run_cancelled',
+      ]);
+      await expect(peer.hooks.getByToken(token)).rejects.toMatchObject({
+        name: 'HookNotFoundError',
+      });
+    } finally {
+      resume();
+      await transfer;
+      fault.mockRestore();
+    }
+  });
   inBandFenceConformance({
     name: 'JetStream',
     events: () => world.events,
