@@ -121,10 +121,10 @@ export const events = schema.table(
     eventDataJson: jsonb('payload'),
     eventData: Cbor<unknown>()('payload_cbor'),
     specVersion: integer('spec_version'),
-    // `resumeId` is omitted deliberately: this world does not advertise lazy
-    // hook-resume dedup, so it never persists the resume idempotency key.
+    resumeId: varchar('resume_id'),
+    resumePayloadDigest: varchar('resume_payload_digest'),
   } satisfies DrizzlishOfType<
-    Cborized<Omit<Event, 'resumeId'> & { eventData?: undefined }, 'eventData'>
+    Cborized<Event & { eventData?: undefined }, 'eventData'> & { resumePayloadDigest?: string }
   >,
   (tb) => [
     // Event ids are per-run slot positions, so `evnt_...0001` exists once per
@@ -132,6 +132,7 @@ export const events = schema.table(
     // globally-unique ULIDs, which this key also admits. The key leads with
     // run_id, so every by-run lookup and range scan is served by it.
     primaryKey({ columns: [tb.runId, tb.eventId] }),
+    uniqueIndex('workflow_events_resume_unique').on(tb.runId, tb.resumeId),
     index().on(tb.correlationId),
     // A redelivered creation event must conflict (surfaced as
     // EntityConflictError) instead of appending a second row. Partial so
