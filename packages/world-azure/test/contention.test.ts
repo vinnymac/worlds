@@ -5,6 +5,7 @@
  */
 import { CosmosClient } from '@azure/cosmos';
 import type { Container } from '@azure/cosmos';
+import { describeStorageContract } from '@fantasticfour/testing';
 import { EntityConflictError, HookNotFoundError, RunExpiredError } from '@workflow/errors';
 import { eventIdToSlot, slotToEventId } from '@workflow/world';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -61,6 +62,8 @@ describe.skipIf(IS_WINDOWS)('Contention (real Cosmos DB emulator)', () => {
     client?.dispose();
     if (emulator) await emulator.stop();
   });
+
+  describeStorageContract(() => storage);
 
   async function createRun(workflowName: string) {
     const result = await storage.events.create(null, {

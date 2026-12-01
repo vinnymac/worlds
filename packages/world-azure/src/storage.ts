@@ -91,9 +91,14 @@ type CosmosDoc = Record<string, unknown>;
  */
 const MAX_TRANSITION_ATTEMPTS = 5;
 
-/** Maximum retries for a contended event slot. Each retry re-reads the log's
- * tail, so this only trips under sustained same-run write pressure. */
-const MAX_SLOT_ATTEMPTS = 16;
+/** Maximum retries for a contended event slot. A lost attempt means another
+ * writer committed, so N concurrent writers need at most N-1 retries; the
+ * bound covers a fan-out of that size and only trips under sustained same-run
+ * write pressure. */
+const MAX_SLOT_ATTEMPTS = 64;
+
+/** Jitter ceiling in ms per lost slot attempt, so a large fan-out spreads out. */
+const SLOT_RETRY_JITTER_MS = 4;
 
 /** Default per-run event ceiling. Mirrors `@workflow/world-local`. */
 const DEFAULT_MAX_EVENTS_PER_RUN = 25_000;
@@ -452,6 +457,11 @@ export function createStorage(
   ): Promise<CosmosDoc[]> {
     const runId = bodies[0].runId;
     for (let attempt = 0; attempt < MAX_SLOT_ATTEMPTS; attempt++) {
+      if (attempt > 2) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.random() * SLOT_RETRY_JITTER_MS * attempt),
+        );
+      }
       const first = await nextEventSlot(runId);
       const eventDocs = bodies.map((body, i) => eventDocAt(body, slotToEventId(first + i)));
       try {
@@ -497,6 +507,19 @@ export function createStorage(
   ): Promise<CosmosDoc> {
     const [eventDoc] = await commitEventsAtNextSlots([body], (docs) => extraOps(docs[0]));
     return eventDoc;
+  }
+
+  /** Event-log pages: 'skip-step-inputs' drops step inputs, which 5.4.1's helper treats as 'all'. */
+  function resolvePageEvent(event: Event, mode: EventsResolveData): Event {
+    if (
+      mode === 'skip-step-inputs' &&
+      (event.eventType === 'step_created' || event.eventType === 'step_started') &&
+      event.eventData
+    ) {
+      const { input: _input, ...eventData } = event.eventData;
+      return { ...event, eventData } as Event;
+    }
+    return stripEventDataRefs(event, mode);
   }
 
   /** Parse a committed event document into the contract Event. */
@@ -1629,7 +1652,7 @@ export function createStorage(
       container.items.query(eventsQuery, { partitionKey: runId }).fetchAll(),
     );
     const events = resources.map((doc: Record<string, unknown>) =>
-      stripEventDataRefs(deserializeEvent(doc), resolveData),
+      resolvePageEvent(deserializeEvent(doc), resolveData),
     );
     return { events, cursor: events.at(-1)?.eventId ?? null, hasMore: false };
   }
@@ -1675,7 +1698,7 @@ export function createStorage(
 
     return {
       data: values.map((doc: Record<string, unknown>) =>
-        stripEventDataRefs(deserializeEvent(doc), resolveData),
+        resolvePageEvent(deserializeEvent(doc), resolveData),
       ),
       cursor:
         values.length > 0
@@ -1723,7 +1746,7 @@ export function createStorage(
       container.items.query(querySpec, { partitionKey: runId }).fetchAll(),
     );
     const events = resources.map((doc: Record<string, unknown>) =>
-      stripEventDataRefs(deserializeEvent(doc), resolveData),
+      resolvePageEvent(deserializeEvent(doc), resolveData),
     );
     return {
       ...result,
@@ -2597,7 +2620,7 @@ export function createStorage(
 
         return {
           data: values.map((doc: Record<string, unknown>) =>
-            stripEventDataRefs(deserializeEvent(doc), resolveData),
+            resolvePageEvent(deserializeEvent(doc), resolveData),
           ),
           cursor:
             values.length > 0
