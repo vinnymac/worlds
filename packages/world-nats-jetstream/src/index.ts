@@ -21,10 +21,12 @@ function createStorage(
   maxEventsPerRun?: number,
   purgeStreams?: (id: string) => Promise<void>,
 ): Storage {
-  const config = { getJetStream, keyPrefix, terminalRunTTLMs, maxEventsPerRun, purgeStreams };
+  const base = { getJetStream, keyPrefix, terminalRunTTLMs, maxEventsPerRun, purgeStreams };
+  const { recoverRun, recoverToken, ...events } = createEventsStorage(base);
+  const config = { ...base, recoverRun, recoverToken };
   const storage: Storage = {
     runs: createRunsStorage(config),
-    events: createEventsStorage(config),
+    events,
     hooks: createHooksStorage(config),
     steps: createStepsStorage(config),
     experimental_snapshots: createSnapshotsStorage(config),
