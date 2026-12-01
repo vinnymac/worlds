@@ -575,6 +575,153 @@ describe('Storage (Upstash Redis integration)', () => {
       });
     });
 
+    it('transfers a forced token and refuses a resume to the old owner', async () => {
+      const victim = await createRun();
+      const winner = await createRun({ workflowName: 'winner' });
+      await events.create(victim.runId, {
+        eventType: 'hook_created',
+        correlationId: 'victim-hook',
+        eventData: { token: 'forced-token' },
+      });
+      const claimed = await events.create(winner.runId, {
+        eventType: 'hook_created',
+        correlationId: 'winner-hook',
+        eventData: { token: 'forced-token', force: true },
+      });
+
+      const from = {
+        runId: victim.runId,
+        hookId: 'victim-hook',
+        workflowName: 'test-workflow',
+        deploymentId: 'deployment-123',
+      };
+      expect(claimed.hook?.claimedFrom).toMatchObject(from);
+      expect(claimed.event).toMatchObject({
+        eventType: 'hook_created',
+        eventData: { force: true, forceClaimedFrom: from },
+      });
+      expect(await hooks.getByToken('forced-token')).toMatchObject({
+        runId: winner.runId,
+        hookId: 'winner-hook',
+        claimedFrom: from,
+      });
+      const victimLog = await events.list({ runId: victim.runId });
+      expect(victimLog.data.at(-1)).toMatchObject({
+        eventType: 'hook_disposed',
+        correlationId: 'victim-hook',
+        eventData: {
+          token: 'forced-token',
+          forceClaimedBy: { runId: winner.runId, hookId: 'winner-hook' },
+        },
+      });
+      await expect(
+        events.create(victim.runId, {
+          eventType: 'hook_received',
+          correlationId: 'victim-hook',
+          eventData: { token: 'forced-token', payload: ['late'] },
+        }),
+      ).rejects.toMatchObject({
+        name: 'HookForceClaimedError',
+        claimedByRunId: winner.runId,
+        claimedByHookId: 'winner-hook',
+      });
+    });
+
+    it("takes a finished owner's retained token without a disposal", async () => {
+      const victim = await createRun();
+      const winner = await createRun();
+      await events.create(victim.runId, {
+        eventType: 'hook_created',
+        correlationId: 'done-hook',
+        eventData: { token: 'done-token' },
+      });
+      // Simulate a retained hook on a finished run.
+      const runJson = await redis.get<Record<string, unknown>>(`${keyPrefix}run:${victim.runId}`);
+      await redis.set(
+        `${keyPrefix}run:${victim.runId}`,
+        JSON.stringify({ ...runJson, status: 'completed' }),
+      );
+      const claimed = await events.create(winner.runId, {
+        eventType: 'hook_created',
+        correlationId: 'fresh-hook',
+        eventData: { token: 'done-token', force: true },
+      });
+      expect(claimed.hook?.claimedFrom).toMatchObject({ runId: victim.runId, hookId: 'done-hook' });
+      const victimLog = await events.list({ runId: victim.runId });
+      expect(victimLog.data.map((e) => e.eventType)).toEqual(['run_created', 'hook_created']);
+    });
+
+    it('refuses a force claim against a live owner on spec seven', async () => {
+      const { run: victim } = await events.create(null, {
+        eventType: 'run_created',
+        specVersion: 7,
+        eventData: { deploymentId: 'old', workflowName: 'old-owner', input: [] },
+      });
+      if (!victim) throw new Error('Expected a run');
+      const contender = await createRun();
+      await events.create(victim.runId, {
+        eventType: 'hook_created',
+        correlationId: 'older-hook',
+        specVersion: 7,
+        eventData: { token: 'older-token' },
+      });
+      const result = await events.create(contender.runId, {
+        eventType: 'hook_created',
+        correlationId: 'newer-hook',
+        eventData: { token: 'older-token', force: true },
+      });
+      expect(result.hook).toBeUndefined();
+      expect(result.event).toMatchObject({
+        eventType: 'hook_conflict',
+        eventData: {
+          token: 'older-token',
+          conflictingRunId: victim.runId,
+          forceRefusedReason: 'victim-spec-version',
+        },
+      });
+      expect(await hooks.getByToken('older-token')).toHaveProperty('runId', victim.runId);
+      const victimLog = await events.list({ runId: victim.runId });
+      expect(victimLog.data.map((e) => e.eventType)).toEqual(['run_created', 'hook_created']);
+    });
+
+    it('refuses a delivery that loses the race to a disposal', async () => {
+      const run = await createRun();
+      await events.create(run.runId, {
+        eventType: 'hook_created',
+        correlationId: 'raced-hook',
+        eventData: { token: 'raced-token' },
+      });
+      // The delivery's existence read passes, then the hook goes away before
+      // its commit: the commit itself must refuse.
+      const hookKey = `${keyPrefix}hook:raced-hook`;
+      let raced = false;
+      const racing = new Proxy(redis, {
+        get(target, prop, receiver) {
+          if (prop !== 'eval') return Reflect.get(target, prop, receiver);
+          return async (script: string, keys: string[], args: unknown[]) => {
+            if (!raced && keys.includes(hookKey)) {
+              raced = true;
+              await target.del(hookKey);
+            }
+            return target.eval(script, keys, args);
+          };
+        },
+      });
+      const racingEvents = createEventsStorage({ redis: racing, keyPrefix });
+      await expect(
+        racingEvents.create(run.runId, {
+          eventType: 'hook_received',
+          correlationId: 'raced-hook',
+          eventData: { token: 'raced-token', payload: ['late'] },
+        }),
+      ).rejects.toMatchObject({ name: 'HookNotFoundError' });
+      const log = await events.listByCorrelationId({
+        correlationId: 'raced-hook',
+        runId: run.runId,
+      });
+      expect(log.data.map((e) => e.eventType)).toEqual(['hook_created']);
+    });
+
     it('persists isWebhook on the hook entity (default false)', async () => {
       const run = await createRun();
       await events.create(run.runId, {
