@@ -457,6 +457,7 @@ describe('adversarial v5 surfaces (Redis integration)', () => {
       // Poison every CAS attempt: after each runKey GET inside attr_set,
       // touch the run so the digest never matches.
       let poison = false;
+      let touches = 0;
       const proxy = new Proxy(redis, {
         get(t, p) {
           if (p === 'get') {
@@ -464,7 +465,7 @@ describe('adversarial v5 surfaces (Redis integration)', () => {
               const v = await t.get(key);
               if (poison && key === runKeyOf(runId) && v) {
                 const run = JSON.parse(v);
-                run.updatedAt = new Date(Date.now() + Math.random() * 1000).toISOString();
+                run.updatedAt = new Date(Date.now() + ++touches).toISOString();
                 await t.set(runKeyOf(runId), JSON.stringify(run));
               }
               return v;

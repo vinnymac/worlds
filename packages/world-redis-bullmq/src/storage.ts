@@ -31,6 +31,7 @@ import type {
   ListWorkflowRunsParams,
   PaginatedResponse,
   EventsResolveData,
+  EventsSubscribeOptions,
   EventLogSnapshot,
   ResolveData,
   RunCreatedEventRequest,
@@ -76,6 +77,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Redis } from 'ioredis';
 import { decodeTime, monotonicFactory } from 'ulid';
+import type { EventFeed } from './event-feed.js';
 import { parseStoredEvents, resolveEventData } from './stored-event.js';
 import { compact, debug, parseWithUint8Array, stringifyWithUint8Array } from './util.js';
 
@@ -87,11 +89,16 @@ interface RedisStorageConfig {
   /** The version this World stamps on writes that carry none; defaults to
    * `mintedSpecVersion()`. */
   specVersion?: number;
+  /** Enables `events.subscribe`; the World owns and closes it. */
+  feed?: EventFeed;
 }
 
 /** Max retries for status-transition CAS loops. Statuses only move forward
  * (pending -> running -> terminal), so these settle in a few iterations. */
 const MAX_CAS_ATTEMPTS = 5;
+
+/** Slot events read per `events.subscribe` round trip. */
+const SUBSCRIBE_PAGE = 100;
 
 /** Attribute merges contend arbitrarily: every parallel writer is allowed to
  * win eventually, so an 8-way fan-out can starve a 5-attempt loop. Those
@@ -360,6 +367,8 @@ const LUA_APPEND_EVENT_FN = `
     local json = string.gsub(eventJson, placeholder, eventId)
     redis.call('SET', eventKeyPrefix .. eventId, json)
     redis.call('ZADD', byRunKey, slot, eventId)
+    -- Wakes events.subscribe callers; the channel is the index key's name.
+    redis.call('PUBLISH', byRunKey, slot)
     if byCorrKey ~= '' then
       redis.call('ZADD', byCorrKey, slot, eventId)
     end
@@ -3479,8 +3488,111 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     return result;
   }) as Storage['events']['create'];
 
+  /** Up to SUBSCRIBE_PAGE slot events after `slot`, in slot order. */
+  async function readAfterSlot(runId: string, slot: number): Promise<Event[]> {
+    const ids = await redis.zrangebyscore(
+      eventsIndexKey(runId),
+      `(${slot}`,
+      '+inf',
+      'LIMIT',
+      0,
+      SUBSCRIBE_PAGE,
+    );
+    if (ids.length === 0) return [];
+    const bodies = await redis.mget(ids.map((id) => eventKey(runId, id)));
+    const values = bodies.map((body, i) => {
+      if (body === null)
+        throw new Error(`Event "${ids[i]}" of run "${runId}" is indexed but missing`);
+      return parseWithUint8Array<Record<string, unknown>>(body);
+    });
+    return (await parseRunEvents(runId, values)).map((event) => resolveEventData(event, 'all'));
+  }
+
+  function subscribe(
+    feed: EventFeed,
+    runId: string,
+    afterSlot: number,
+    onEvent: (event: Event) => void,
+    options?: EventsSubscribeOptions,
+  ): () => void {
+    let active = true;
+    let ready = false;
+    let reading = false;
+    let pending = false;
+    let slot = afterSlot;
+
+    const fail = (error: unknown) => {
+      if (!active) return;
+      unsubscribe();
+      options?.onError?.(error);
+    };
+
+    async function drain() {
+      reading = true;
+      try {
+        do {
+          pending = false;
+          let page: Event[];
+          do {
+            page = await readAfterSlot(runId, slot);
+            for (const event of page) {
+              if (!active) return;
+              if (eventIdToSlot(event.eventId) !== slot + 1) {
+                throw new Error(
+                  `Nonconsecutive slot ${event.eventId} after ${slot} on run "${runId}"`,
+                );
+              }
+              slot++;
+              onEvent(event);
+            }
+          } while (active && page.length === SUBSCRIBE_PAGE);
+        } while (active && pending);
+      } catch (error) {
+        fail(error);
+      } finally {
+        reading = false;
+      }
+    }
+
+    function wake() {
+      pending = true;
+      if (ready && !reading) void drain();
+    }
+
+    let listening: { ready: Promise<void>; stop(): void } | undefined;
+    function unsubscribe() {
+      active = false;
+      listening?.stop();
+    }
+
+    try {
+      listening = feed.listen(eventsIndexKey(runId), { onMessage: wake, onLost: fail });
+    } catch (error) {
+      queueMicrotask(() => fail(error));
+      return unsubscribe;
+    }
+    // Read once SUBSCRIBE is acknowledged, so a commit between the caller's
+    // read and the subscription is not missed.
+    listening.ready.then(() => {
+      ready = true;
+      if (active) void drain();
+    }, fail);
+    return unsubscribe;
+  }
+
+  const { feed } = config;
   return {
     create,
+    ...(feed
+      ? {
+          subscribe: (
+            runId: string,
+            afterSlot: number,
+            onEvent: (event: Event) => void,
+            options?: EventsSubscribeOptions,
+          ) => subscribe(feed, runId, afterSlot, onEvent, options),
+        }
+      : {}),
 
     async get(runId: string, eventId: string, params?: GetEventParams): Promise<Event> {
       const data = await redis.get(eventKey(runId, eventId));

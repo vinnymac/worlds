@@ -14,6 +14,7 @@ import {
   createStepsStorage,
 } from '../src/storage.js';
 import { capabilities } from '../src/capabilities.js';
+import { createEventFeed, type EventFeed } from '../src/event-feed.js';
 import { createStreamer } from '../src/streamer.js';
 
 describe('stable v5 contract (Redis integration)', () => {
@@ -189,6 +190,73 @@ describe('stable v5 contract (Redis integration)', () => {
           eventData: { deploymentId: 'd', workflowName: 'wf', input: bytes(1) },
         }),
       ).rejects.toBeInstanceOf(RunNotSupportedError);
+    });
+  });
+
+  describe('events.subscribe', () => {
+    let feed: EventFeed;
+    let subscribing: ReturnType<typeof createEventsStorage>;
+
+    beforeAll(() => {
+      feed = createEventFeed(redis);
+      subscribing = createEventsStorage({ redis, keyPrefix, feed });
+    });
+    afterAll(() => feed.close());
+
+    function collect(runId: string, afterSlot: number) {
+      const seen: Event[] = [];
+      const errors: unknown[] = [];
+      const subscribe = subscribing.subscribe;
+      if (!subscribe) throw new Error('events.subscribe is not offered');
+      const stop = subscribe(runId, afterSlot, (event) => seen.push(event), {
+        onError: (error) => errors.push(error),
+      });
+      return { seen, errors, stop };
+    }
+
+    it('is offered only with a feed', () => {
+      expect(events.subscribe).toBeUndefined();
+      expect(subscribing.subscribe).toBeTypeOf('function');
+    });
+
+    it('delivers committed and later slots in order with full data', async () => {
+      const run = await startedRun();
+      const sub = collect(run.runId, 1);
+      await vi.waitFor(() => expect(sub.seen).toHaveLength(1));
+      await runningStep(run.runId, 'step_feed');
+      await vi.waitFor(() => expect(sub.seen).toHaveLength(3));
+      sub.stop();
+      expect(sub.seen.map((e) => e.eventId)).toEqual(
+        (await allEvents(run.runId)).slice(1).map((e) => e.eventId),
+      );
+      expect(sub.seen[1]?.eventData).toMatchObject({ input: bytes(2) });
+      expect(sub.errors).toEqual([]);
+    });
+
+    it('calls nothing after unsubscribe returns', async () => {
+      const run = await startedRun();
+      const sub = collect(run.runId, 2);
+      sub.stop();
+      sub.stop();
+      await runningStep(run.runId, 'step_after_stop');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(sub.seen).toEqual([]);
+    });
+
+    it('reports a dropped connection through onError', async () => {
+      const run = await startedRun();
+      const sub = collect(run.runId, 2);
+      await vi.waitFor(async () =>
+        expect(await redis.pubsub('NUMSUB', `${keyPrefix}events:by_run:${run.runId}`)).toEqual([
+          `${keyPrefix}events:by_run:${run.runId}`,
+          1,
+        ]),
+      );
+      await redis.call('CLIENT', 'KILL', 'TYPE', 'pubsub');
+      await vi.waitFor(() => expect(sub.errors).toHaveLength(1));
+      await runningStep(run.runId, 'step_after_drop');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(sub.seen).toEqual([]);
     });
   });
 
