@@ -17,8 +17,9 @@ function createStorage(
   keyPrefix: string,
   terminalRunTTLMs?: number,
   maxEventsPerRun?: number,
+  purgeStreams?: (id: string) => Promise<void>,
 ): Storage {
-  const config = { getJetStream, keyPrefix, terminalRunTTLMs, maxEventsPerRun };
+  const config = { getJetStream, keyPrefix, terminalRunTTLMs, maxEventsPerRun, purgeStreams };
   return {
     runs: createRunsStorage(config),
     events: createEventsStorage(config),
@@ -65,13 +66,14 @@ export function createWorld(
 
   const keyPrefix = config.keyPrefix || 'workflow_';
 
+  const streamer = createStreamer({ getJetStream, keyPrefix });
   const storage = createStorage(
     getJetStream,
     keyPrefix,
     config.terminalRunTTLMs,
     config.maxEventsPerRun,
+    streamer.purgeStreams,
   );
-  const streamer = createStreamer({ getJetStream, keyPrefix });
   const queue = createQueue(getJetStream, config);
 
   return {
@@ -80,7 +82,7 @@ export function createWorld(
     // construction (no pre-assigned positions, no noop sealing needed).
     specVersion: mintedSpecVersion(),
     ...storage,
-    ...streamer,
+    streams: streamer.streams,
     ...queue,
     async start() {
       // Ensure connection is established
