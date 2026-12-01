@@ -1,174 +1,22 @@
 # @fantasticfour/world-cloudflare
 
-Edge-native workflow backend using Cloudflare Durable Objects with SQLite storage and global sub-10ms latency. Deploy workflows to Cloudflare's global network for maximum performance.
+Workflow SDK v5 storage and queue implementation for Cloudflare Workers. A SQLite-backed Durable Object stores each run and its event log. Workers KV indexes runs. Stream readers poll stream Durable Objects.
 
-## Why Use This Package
+## Worker setup
 
-- **Edge-First**: Runs globally on Cloudflare's network
-- **Low Latency**: Sub-10ms response times worldwide
-- **SQLite Storage**: SQL queries within each Durable Object
-- **Auto-Scaling**: Automatic geographic distribution
-- **Real-Time**: WebSocket-based streaming
-- **Vendor Integration**: Native Cloudflare Workers ecosystem
+Install the world and the application runtime with matching QuickJS binaries.
 
-Best for applications requiring global low-latency workflow execution, especially those already on Cloudflare infrastructure.
-
-## Installation
-
-```bash
-pnpm add @fantasticfour/world-cloudflare
-```
-
-## Prerequisites
-
-- **Cloudflare Account**: Workers paid plan required for Durable Objects
-- **Wrangler CLI**: For deployment (`pnpm add -D wrangler`)
-
-## Usage
-
-The world talks to its Durable Objects over RPC through the `WORKFLOW_DB` and
-`WORKFLOW_STREAMS` bindings, so it cannot register those classes for you: only
-your Worker's entrypoint can. Re-export them from your entrypoint or `wrangler
-deploy` fails with `Your Worker depends on the following Durable Objects, which
-are not exported in your entrypoint file`.
-
-```typescript
-import { createWorld } from '@fantasticfour/world-cloudflare';
-
-// Required: wrangler binds these to the classes named in wrangler.toml.
-export { StreamDO, WorkflowRunDO } from '@fantasticfour/world-cloudflare/worker';
-
-// In your Cloudflare Worker
-export default {
-  async fetch(request, env) {
-    const world = createWorld({ env });
-
-    // Create a workflow run via the event-sourced API
-    const { run } = await world.events.create(null, {
-      eventType: 'run_created',
-      eventData: {
-        deploymentId: 'production',
-        workflowName: 'my-workflow',
-        input: ['arg1', 'arg2'],
-      },
-    });
-
-    return new Response(JSON.stringify(run));
-  },
-};
-```
-
-## Architecture
-
-- **Storage**: Durable Objects with SQLite (per-workflow-run isolation)
-- **Queue**: Cloudflare Queues with automatic retries
-- **Streaming**: WebSocket-based real-time events via Durable Objects
-- **Indexing**: Workers KV for global workflow lookups
-- **IDs**: slot-numbered event ids (`evnt_` + zero-padded position); ULID run ids
-
-## Configuration
-
-Configure in `wrangler.toml`:
-
-All four bindings are required, and the binding names are fixed: `createWorld`
-reads them off `env` by name.
-
-```toml
-name = "my-workflow-app"
-main = "src/index.ts" # the entrypoint that re-exports StreamDO and WorkflowRunDO
-compatibility_date = "2024-11-27"
-compatibility_flags = ["nodejs_compat"]
-
-[[durable_objects.bindings]]
-name = "WORKFLOW_DB"
-class_name = "WorkflowRunDO"
-
-[[durable_objects.bindings]]
-name = "WORKFLOW_STREAMS"
-class_name = "StreamDO"
-
-# Both classes use DO SQLite storage, so they must be introduced as
-# new_sqlite_classes. Without this migration the bindings resolve but every
-# storage call fails at runtime.
-[[migrations]]
-tag = "v1"
-new_sqlite_classes = ["WorkflowRunDO", "StreamDO"]
-
-[[queues.producers]]
-queue = "workflow-queue"
-binding = "WORKFLOW_QUEUE"
-
-[[kv_namespaces]]
-binding = "WORKFLOW_INDEX"
-id = "your-kv-namespace-id"
-```
-
-## Test Coverage
-
-This package includes comprehensive tests:
-
-- **storage.test.ts**: CRUD operations, Durable Object integration, status transitions
-- **spec.test.ts**: @workflow/world interface compliance
-- **durable-objects.test.ts**: DO isolation, state persistence, KV indexing, concurrent updates
-
-Total: ~1,350 lines of test coverage ensuring production reliability.
-
-## Cost Estimate
-
-**Cloudflare Pricing:**
-
-- Durable Objects: $0.15/million requests
-- Queues: $0.40/million operations
-- Workers KV: $0.50/million reads
-- Workers: Included with paid plan ($5/month)
-
-**Estimated Monthly Cost:**
-
-- **Low usage** (100K workflows/month): $5-10
-- **Medium usage** (1M workflows/month): $10-20
-- **High usage** (10M workflows/month): $50-100
-
-Note: Requires Workers paid plan ($5/month minimum).
-
-## Local Development
-
-Use Wrangler for local development:
-
-```bash
-# Install wrangler
+```sh
+pnpm add @fantasticfour/world-cloudflare workflow@5.8.1 @workflow/core@5.8.1 quickjs-wasi@3.7.0
 pnpm add -D wrangler
-
-# Run locally with Miniflare
-pnpm wrangler dev
-
-# Deploy to Cloudflare
-pnpm wrangler deploy
 ```
 
-## When to Choose This Package
+Copy the package's `example/` directory into the application. The entry expects your workflow build to export its VM source string from `compiled-workflows.mjs` and register the corresponding host step functions from `compiled-steps.mjs`. Both artifacts must describe the same build. Use the example's Wrangler configuration, create the queue and dead-letter queue, and replace the placeholder KV namespace ID.
 
-**Use world-cloudflare when:**
+Workerd needs `WORKFLOW_VM=quickjs`. The helper imports the WASM runtime and its four native extensions as compiled modules and calls core's `setPrecompiledQuickJSModules` before creating the flow handler. The Wrangler rules cover both file extensions. The config selects gzip for payload compression and supplies Workers version metadata for the deployment ID. A deployment ID identifies the build. Operators must keep queue consumers compatible with the runs they receive.
 
-- Global sub-10ms latency required
-- Already using Cloudflare Workers
-- Edge computing benefits needed
-- WebSocket streaming important
-- Vendor lock-in acceptable
+The example exports a queue consumer. It injects the world with `setWorld`, passes each message to the flow handler and acknowledges successful responses. Failed deliveries retry individually. This entry sets `queueAuthMode` to `skip` because only the platform queue binding invokes the handler. Keep the flow handler private. In an application fetch handler, call `worker.initialize(env)` before using `start` or `resumeHook` and authenticate those application routes.
 
-**Consider alternatives when:**
+## Local verification
 
-- Multi-cloud strategy required -> use @fantasticfour/world-upstash
-- Traditional infrastructure preferred -> use @fantasticfour/world-postgres-redis
-- Cost optimization priority -> use @fantasticfour/world-redis
-- AWS ecosystem -> use @fantasticfour/world-dynamodb-sqs
-
-## Performance Characteristics
-
-- **Latency**: <10ms globally (edge deployment)
-- **Cold Starts**: Minimal (~1-5ms for Durable Objects)
-- **Throughput**: Scales automatically with traffic
-- **Geographic Distribution**: Automatic via Cloudflare network
-
-## License
-
-Apache License
+`pnpm test` runs unit tests, Durable Object tests in workerd, and a Wrangler integration that executes a step, a sleep and a resumed hook through local Queues. The upstream Node conformance harness cannot inject Worker bindings. Hosted deployment has not been verified.
