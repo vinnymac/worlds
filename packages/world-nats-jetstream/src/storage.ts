@@ -43,6 +43,8 @@ import {
   entityResolveData,
   validateAttributeEventDataSize,
   EventSchema,
+  encodeSnapshotEnvelope,
+  decodeSnapshotEnvelope,
   type EventListResponse,
   eventIdToSlot,
   FIRST_EVENT_SLOT,
@@ -423,6 +425,7 @@ async function purgeData(config: NatsStorageConfig, runId: string): Promise<Dele
       }
     }
   }
+  await createSnapshotsStorage(config).delete(runId);
   await config.purgeStreams?.(runId);
   for (;;) {
     const entry = await getLiveEntry(runs, runId);
@@ -437,6 +440,47 @@ async function purgeData(config: NatsStorageConfig, runId: string): Promise<Dele
     }
   }
   return { runId, outcome };
+}
+
+export function createSnapshotsStorage(
+  config: NatsStorageConfig,
+): NonNullable<Storage['experimental_snapshots']> {
+  let snapshots: Promise<KV> | undefined;
+  const bucket = () =>
+    (snapshots ??= config
+      .getJetStream()
+      .then((js) => new Kvm(js).create(config.keyPrefix + 'snapshots', { history: 1 })));
+  return {
+    async save(runId, data, metadata) {
+      const target = await bucket();
+      const runs = await new Kvm(await config.getJetStream()).open(config.keyPrefix + 'runs');
+      const bytes = encodeSnapshotEnvelope(metadata, data);
+      for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+        const prior = await target.get(runId);
+        const entry = await getLiveEntry(runs, runId);
+        if (!entry) throw new WorkflowRunNotFoundError(runId);
+        if (isTerminalWorkflowRunStatus(parse<WorkflowRun>(entry.string()).status))
+          throw new RunExpiredError('Cannot snapshot a terminal run');
+        try {
+          await target.put(runId, bytes, { previousSeq: prior?.revision ?? 0 });
+          return;
+        } catch (error) {
+          if (!isWrongLastSequence(error)) throw error;
+        }
+      }
+      throw new WorkflowWorldError('Snapshot write contention', { status: 503 });
+    },
+    async load(runId) {
+      const entry = await getLiveEntry(await bucket(), runId);
+      if (!entry) return null;
+      const bytes = entry.value;
+      if (typeof bytes === 'string') throw new Error('Invalid snapshot encoding');
+      return decodeSnapshotEnvelope(new Uint8Array(bytes));
+    },
+    async delete(runId) {
+      await (await bucket()).purge(runId);
+    },
+  };
 }
 
 export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
@@ -3030,6 +3074,7 @@ export async function compactTerminalRuns(config: NatsStorageConfig): Promise<nu
           /* noop */
         }
 
+        await createSnapshotsStorage(config).delete(runId);
         // Delete the run itself and its index entry
         try {
           await runsBucket.delete(runId);
