@@ -8,6 +8,7 @@ import {
   InBandSupersededError,
   RunExpiredError,
   RunNotSupportedError,
+  START_HOOK_CANDIDATE_CANCELLED,
   TooEarlyError,
   WorkflowRunNotFoundError,
   WorkflowWorldError,
@@ -854,6 +855,7 @@ export function createStorage(
 
   /** A decided candidate answers the same way every time, whichever copy asks. */
   function settleStartDecision(decision: CosmosDoc, token: string): StartAdmission {
+    if (decision.cancelled === true) throw candidateCancelled(String(decision.runId));
     if (decision.token !== token) {
       throw rejectStartHook(
         `Start hook candidate "${decision.runId as string}" was already decided under another token`,
@@ -862,6 +864,55 @@ export function createStorage(
     }
     if (decision.accepted === true) return { kind: 'replay' };
     throw new HookConflictError(token, String(decision.conflictingRunId), { kind: 'start' });
+  }
+
+  function candidateCancelled(runId: string): WorkflowWorldError {
+    return new WorkflowWorldError(`Start hook candidate "${runId}" was cancelled before it ran`, {
+      status: 409,
+      code: START_HOOK_CANDIDATE_CANCELLED,
+    });
+  }
+
+  /**
+   * A cancel that reaches a candidate holding a token claim but no run fences
+   * it: the decision doc stops every copy from creating the run, and the claim
+   * is freed. Returns when there is nothing to fence (no claim, or the run won).
+   */
+  async function fenceStartCandidate(runId: string): Promise<void> {
+    const decisionId = `startdecision:${runId}`;
+    let decision = await readRunPartitionDoc(runId, decisionId);
+    if (!decision) {
+      const { resources } = await withCosmosRetry(() =>
+        hooksByTokenContainer.items
+          .query<{ id: string; hookId: string }>({
+            query: 'SELECT c.id, c.hookId FROM c WHERE c.runId = @runId AND c.startClaim = true',
+            parameters: [{ name: '@runId', value: runId }],
+          })
+          .fetchAll(),
+      );
+      const claim = resources[0];
+      if (!claim) return;
+      const fence: CosmosDoc = {
+        id: decisionId,
+        type: 'startdecision' as DocType,
+        runId,
+        token: claim.id,
+        accepted: false,
+        cancelled: true,
+        createdAt: new Date().toISOString(),
+      };
+      try {
+        await withCosmosRetry(() => container.items.create(fence));
+        decision = fence;
+      } catch (error: unknown) {
+        if (!isConflictError(error)) throw error;
+        decision = await readRunPartitionDoc(runId, decisionId);
+      }
+      if (decision?.cancelled === true) {
+        await releaseTokenClaim(claim.id, runId, claim.hookId);
+      }
+    }
+    if (decision?.cancelled === true) throw candidateCancelled(runId);
   }
 
   /** Record a refusal; a decision another copy wrote first stands instead. */
@@ -2900,6 +2951,8 @@ export function createStorage(
         runDoc = await getRunDoc(effectiveRunId);
       }
     }
+
+    if (!runDoc && data.eventType === 'run_cancelled') await fenceStartCandidate(effectiveRunId);
 
     // Match the first-party worlds: these events reject on a non-existent run
     // rather than persisting an orphan event.
