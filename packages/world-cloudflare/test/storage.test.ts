@@ -8,7 +8,7 @@ import {
   WorkflowRunNotFoundError,
   WorkflowWorldError,
 } from '@workflow/errors';
-import { asEventRequest, expectEventType } from '@fantasticfour/testing';
+import { asEventRequest, describeStorageContract, expectEventType } from '@fantasticfour/testing';
 import {
   AttributeValidationError,
   eventIdToSlot,
@@ -22,6 +22,8 @@ import { clearMockData, createMockEnv } from '../src/test-mocks.js';
 describe('Storage (Cloudflare Durable Objects integration)', () => {
   let storage: ReturnType<typeof createStorage>;
   let mockEnv: any;
+
+  describeStorageContract(() => storage);
 
   beforeAll(() => {
     mockEnv = createMockEnv();
