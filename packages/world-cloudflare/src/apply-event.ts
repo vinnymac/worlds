@@ -127,6 +127,8 @@ export interface ApplyEventRequest {
    * decided to write. A committed slot above `eventCount + 1` triggers the
    * report half of bump-and-report. */
   cancelIfActive?: boolean;
+  resumeId?: string;
+  resumePayloadDigest?: string;
   inBand?: boolean;
   expectedSeqInBand?: number;
   occurredAt?: Date;
@@ -379,6 +381,22 @@ export async function applyEvent(
       message: 'Hook transfer pending',
     };
   if (ctx.data.eventType === 'hook_received') {
+    if (ctx.resumeId) {
+      const claim = await store.get<{ eventId: string; digest?: string }>('resume:' + ctx.resumeId);
+      if (claim) {
+        const event = await store.get<Event>(EVENT_KEY_PREFIX + claim.eventId);
+        if (!event) throw new Error('Missing committed hook resume event');
+        if (
+          event.correlationId !== ctx.data.correlationId ||
+          (claim.digest && ctx.resumePayloadDigest && claim.digest !== ctx.resumePayloadDigest)
+        )
+          return failure(
+            'ENTITY_CONFLICT',
+            'Resume identity already used for a different delivery',
+          );
+        return { ok: true, event, releasedHooks: [] };
+      }
+    }
     const successor = await store.get<{ token: string; runId: string; hookId: string }>(
       'redirect:' + ctx.data.correlationId,
     );
@@ -1263,6 +1281,31 @@ async function applyEventCore(
     case 'wait_completed': {
       const waitKey = `${WAIT_KEY_PREFIX}${data.correlationId}`;
       const existing = await store.get<Wait>(waitKey);
+      if (
+        !existing &&
+        specVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR &&
+        currentRun &&
+        isTerminalWorkflowRunStatus(currentRun.status)
+      ) {
+        let startAfter: string | undefined;
+        let created = false;
+        for (;;) {
+          const page = await store.list<Event>({ prefix: EVENT_KEY_PREFIX, startAfter, limit: 64 });
+          for (const [key, prior] of page) {
+            startAfter = key;
+            if (prior.correlationId !== data.correlationId) continue;
+            if (prior.eventType === 'wait_completed')
+              return failure('ENTITY_CONFLICT', 'Wait already completed');
+            if (prior.eventType === 'wait_created') created = true;
+          }
+          if (page.size < 64) break;
+        }
+        if (created) {
+          const event = buildEvent({ ...data });
+          await putEvent(event);
+          return { ok: true, event, releasedHooks: [] };
+        }
+      }
       if (!existing) {
         return failure('WAIT_NOT_FOUND', `Wait "${data.correlationId}" not found`);
       }
@@ -1283,9 +1326,18 @@ async function applyEventCore(
       return { ok: true, event, wait, releasedHooks: [] };
     }
 
-    // hook_received and hook_conflict are event-only at the storage level for
-    // this world. `noop` never reaches here: slots are allocated at the
-    // commit, so this world has no holes to seal.
+    case 'hook_received': {
+      const event = buildEvent({ ...data, resumeId: ctx.resumeId });
+      await putEvent(event);
+      if (ctx.resumeId)
+        await store.put('resume:' + ctx.resumeId, {
+          eventId: event.eventId,
+          digest: ctx.resumePayloadDigest,
+        });
+      return { ok: true, event, releasedHooks: [] };
+    }
+
+    // hook_conflict has no entity projection.
     default: {
       const event = buildEvent({ ...data });
       await putEvent(event);

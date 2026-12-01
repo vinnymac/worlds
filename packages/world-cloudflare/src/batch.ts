@@ -26,6 +26,7 @@ const statuses: Partial<Record<ApplyEventFailure['code'], number>> = {
   RATE_INVALID: 400,
   STEP_NOT_FOUND: 404,
   WAIT_NOT_FOUND: 404,
+  WAIT_OUT_OF_BAND: 409,
   RUN_EXPIRED: 410,
 };
 
@@ -141,7 +142,12 @@ export async function runBatch(
           refused.add(target);
           result.results.push({
             status,
-            error: status === 409 ? 'conflict' : outcome.code.toLowerCase(),
+            error:
+              outcome.code === 'WAIT_OUT_OF_BAND'
+                ? 'wait-completion-in-band-only'
+                : status === 409
+                  ? 'conflict'
+                  : outcome.code.toLowerCase(),
             message: outcome.message,
           });
         } else {

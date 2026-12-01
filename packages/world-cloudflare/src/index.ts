@@ -78,6 +78,14 @@ export function createWorld(config?: CloudflareWorldConfig): World {
     // storage transaction, so this world is current-spec compliant by
     // construction (no pre-assigned positions, no noop sealing needed).
     capabilities: {
+      dynamicWorkflowCode: true,
+      hookRetention: { active: true },
+      hookResumeDedup: true,
+      // maxConcurrency: Cloudflare Queue claims are keyed by message identity.
+      // invoke: the queue has no exclusive active runner for request/response.
+      // experimental_queueHold: queue publication has no sender claim.
+      // resolvedHookResume: cached hook delivery has no endpoint capability check.
+      // deploymentAffinity: the queue does not route to deployment-specific workers.
       inBandFence: true,
       rateLimits: true,
       rateEventsInBatch: true,

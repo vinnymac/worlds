@@ -594,6 +594,8 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         const request = {
           runId: effectiveRunId,
           data,
+          resumeId: params?.resumeId,
+          resumePayloadDigest: params?.resumePayloadDigest,
           cancelIfActive: params?.cancelIfActive,
           inBand: params?.inBand,
           expectedSeqInBand: params?.expectedSeqInBand,
