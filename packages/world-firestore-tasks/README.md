@@ -148,16 +148,16 @@ Declared capabilities:
 - Bulk and read APIs: `runs.getMany` (input order, `null` for a missing run),
   `runs.waitForTerminalStatus` (re-reads every 250 ms, returns the latest
   snapshot when the budget ends) and `queueBatch` (Cloud Tasks has no batch send,
-  so it runs the single sends 10 at a time and reports each entry). There is no
-  `runs.cancelMany`: the runtime's fast path skips the orchestrator wake that
-  its per-run cancel sends, and a loop of single cancels has the same store cost.
+  so it runs the single sends 10 at a time and reports each entry).
 
-- Bulk and read APIs: `runs.getMany` (input order, `null` for a missing id),
-  `runs.waitForTerminalStatus` (re-reads every 250 ms, returns the latest
-  snapshot at the deadline) and `queue.queueBatch` (bounded fan-out of single
-  sends, one result per message). `runs.cancelMany` is deliberately absent: the
-  runtime's bulk path skips the wake-up that a single cancel sends to a spec 9
-  run, so the per-run loop is the correct one here.
+- Not declared: `runs.cancelMany`, `events.createBatch` and `rateEventsInBatch`.
+  `@workflow/world-postgres` 5.5.1 has no `cancelMany`, and the runtime's bulk
+  cancel (`@workflow/core` 5.8.1 `cancelRuns`) skips the wake that its single
+  `cancelRun` sends to a spec 9 run, so the per-run loop is the correct one.
+  `createBatch` must commit all items at consecutive slots or none; each event
+  type here is its own read-then-commit handler (a Firestore transaction cannot read after its first write), so a batch would need
+  every handler rewritten as a pure planner. The runtime writes the events one
+  by one instead, and `rateEventsInBatch` needs `createBatch`.
 
 - `experimental_snapshots`: a VM snapshot is stored as chunk documents of up to
   900 KB under the run, written first, then published by one transaction that
