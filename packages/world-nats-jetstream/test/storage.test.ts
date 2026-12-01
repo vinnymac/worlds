@@ -80,6 +80,14 @@ describe('Storage (NATS JetStream integration)', () => {
     await container?.stop();
   });
 
+  it('returns ordered bulk snapshots including repeated and missing ids', async () => {
+    const run = await createRun();
+    const rows = await world.runs.getMany!([run.runId, 'missing', run.runId], {
+      resolveData: 'none',
+    });
+    expect(rows.map((row) => row?.runId ?? null)).toEqual([run.runId, null, run.runId]);
+    expect(rows[0]?.input).toBeUndefined();
+  });
   it('wakes a terminal status reader and respects an empty timeout', async () => {
     const run = await createRun();
     expect((await world.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 0 })).status).toBe(
