@@ -1477,6 +1477,24 @@ describe('Storage (NATS JetStream integration)', () => {
       expect(await collectStream(await world.streams.get(run.runId, name, -1))).toEqual(['c']);
     });
 
+    it('recovers writer-local sequences across sessions and preserves a concurrent writer', async () => {
+      const run = await createRun();
+      const first = world.streams.createWriteSession!(run.runId, 'groups', { writerId: 'wrtr_A' });
+      const other = world.streams.createWriteSession!(run.runId, 'groups', { writerId: 'wrtr_B' });
+      await Promise.all([first.write(0, ['a']), other.write(0, ['b'])]);
+      const resumed = world.streams.createWriteSession!(run.runId, 'groups', {
+        writerId: 'wrtr_A',
+      });
+      await resumed.write(0, ['a', 'c']);
+      await resumed.close();
+      await expect(other.write(1, ['x'])).rejects.toThrow('closed');
+      const page = await world.streams.getChunks(run.runId, 'groups');
+      expect(page.data.map((c) => new TextDecoder().decode(c.data)).sort()).toEqual([
+        'a',
+        'b',
+        'c',
+      ]);
+    });
     it('implements streams.getInfo, streams.getChunks, and streams.list', async () => {
       const run = await createRun();
       const name = `contract-${Date.now()}`;
