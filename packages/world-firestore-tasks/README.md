@@ -70,6 +70,61 @@ const run = await world.runs.create({
 - **Indexes**: Composite indexes for efficient querying
 - **IDs**: slot-numbered event ids (`evnt_` + zero-padded position); ULID run ids
 
+## Workflow SDK 5 contract
+
+The spec version is minted with `mintedSpecVersion()`, so runs are created at
+spec 8 unless `WORKFLOW_SPEC_VERSION` selects 6 to 8. A value of 9 or 10 is
+ignored with a warning, because this world has no in-band fence or rate-limit
+slots.
+
+Declared capabilities:
+
+- `hookResumeDedup`: a `hook_received` carrying a `resumeId` commits at most
+  once per `(runId, resumeId)`. A `resumes` document is written in the same
+  transaction as the event, so a redelivery returns the first event. A reused
+  `resumeId` with a different hook or payload digest is an `EntityConflictError`.
+
+Not declared:
+
+| Capability                         | Why                                                                                                                                                    |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `hookForceClaim`                   | Feasible in one transaction (token and run log share the 500-write limit), not built.                                                                  |
+| `hookRetention`, `atomicStartHook` | Not implemented.                                                                                                                                       |
+| `dynamicWorkflowCode`              | Storage round-trips it, but the production queue route is not authenticated (see below), and a dynamic start must not run on an unauthenticated route. |
+| `inBandFence`, `rateLimits`        | Spec 9 and 10 are not implemented.                                                                                                                     |
+
+### Queue authentication
+
+Under test (the embedded pump) the world declares `queueAuthMode: 'loopback'`
+and the pump sends the app's queue key. In production Cloud Tasks pushes from
+outside the process and cannot carry the key, so the world declares `'skip'`.
+Restrict the flow route to Cloud Tasks with OIDC or private ingress.
+
+### Run retention
+
+A run with the `$retention` attribute set to zero has its user data purged when
+it finishes. The terminal transaction commits the run without input, output,
+error, dynamic workflow code or start hook metadata, sets `expiredAt`, flags
+`purgePending`, and writes the terminal event already scrubbed. The purge then
+scrubs the run's step and event documents (in pages of 200, under the
+500-write transaction limit), clears its stream chunks, and clears the flag.
+Every step is idempotent: a crash leaves `purgePending` set and `start()`
+finishes the purge. A step that completes late on a purged run stores no output
+and writes a scrubbed event. A purged stream is empty and done.
+
+`runs.deleteDataMany()` applies the same purge to terminal runs on demand and
+reports `deleted`, `already_deleted`, `skipped`, `not_found` or `failed` per run.
+
+### Other behaviour
+
+A lazy `step_started` writes the synthetic `step_created`, the `step_started`
+event and the step document in one transaction, and a start on a terminal run
+is refused with `RunExpiredError` even if the step reads `running`. A hook
+token left behind by a terminal run can be claimed by a new run. `runs.list`
+accepts a status array (`[]` matches nothing; more than 30 statuses is not
+supported by Firestore `in`). `events.list` reports `maxEvents` and honors
+`signal`; the `specVersion` hint is ignored because the log is read whole.
+
 ## Firestore Collections
 
 - `workflow_runs` - Main workflow state
