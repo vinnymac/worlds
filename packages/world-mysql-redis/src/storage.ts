@@ -2478,7 +2478,8 @@ export function createEventsStorage(
       if (report) {
         eventPage = {
           data: report.events,
-          cursor: report.events.at(-1)?.eventId ?? null,
+          // A lower bound on the skipped span, not a page read to its end.
+          cursor: null,
           hasMore: report.hasMore,
         };
       }
