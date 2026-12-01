@@ -2406,6 +2406,49 @@ export function createEventsStorage(
 
   return {
     create: create as Storage['events']['create'],
+    subscribe(runId, afterSlot, onEvent, options) {
+      let active = true;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let slot = afterSlot;
+
+      function unsubscribe() {
+        active = false;
+        clearTimeout(timer);
+      }
+
+      async function read() {
+        try {
+          let hasMore: boolean;
+          do {
+            const cursor = slot === 0 ? '' : slotToEventId(slot);
+            const page = await readEventsAfterCursor(runId, cursor, 'all');
+            for (const event of page.events) {
+              if (!active) return;
+              if (eventIdToSlot(event.eventId) !== slot + 1) {
+                throw new Error(`Nonconsecutive slot in event subscription for run "${runId}"`);
+              }
+              slot++;
+              onEvent(event);
+            }
+            hasMore = page.hasMore;
+          } while (active && hasMore);
+          if (active) {
+            timer = setTimeout(() => void read(), 150);
+            timer.unref();
+          }
+        } catch (error) {
+          if (!active) return;
+          unsubscribe();
+          options?.onError?.(error);
+        }
+      }
+
+      // Read committed slots to include writers in other processes.
+      queueMicrotask(() => {
+        if (active) void read();
+      });
+      return unsubscribe;
+    },
     async get(runId, eventId, params) {
       const [value] = await drizzle
         .select()
