@@ -225,7 +225,15 @@ export function createAzureWorld(
       return storageInstance.hooks;
     },
 
+    get experimental_snapshots() {
+      if (!storageInstance) {
+        throw new Error('Azure world not started. Call start() first.');
+      }
+      return storageInstance.experimental_snapshots;
+    },
+
     queue: queue.queue,
+    queueBatch: queue.queueBatch,
     queueAuthMode: queue.queueAuthMode,
     createQueueHandler: queue.createQueueHandler,
     getDeploymentId: queue.getDeploymentId,
