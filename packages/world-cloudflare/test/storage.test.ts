@@ -82,6 +82,38 @@ describe('Storage (Cloudflare Durable Objects integration)', () => {
     await expect(snapshots.save(run.runId, data, metadata)).rejects.toThrow();
   });
 
+  it('wakes a terminal status reader and respects an empty timeout', async () => {
+    const run = await createRun({ deploymentId: 'test', workflowName: 'watch', input: [] });
+    expect((await storage.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 0 })).status).toBe(
+      'pending',
+    );
+    const waiting = storage.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 2000 });
+    await storage.events.create(run.runId, { eventType: 'run_cancelled' });
+    expect((await waiting).status).toBe('cancelled');
+  });
+
+  it('replays the feed from a slot and stops inside the delivery callback', async () => {
+    const run = await createRun({ deploymentId: 'test', workflowName: 'feed', input: [] });
+    await storage.events.create(run.runId, { eventType: 'run_started' });
+    const slots: (number | null)[] = [];
+    const received = new Promise<void>((resolve, reject) => {
+      const stop = storage.events.subscribe!(
+        run.runId,
+        1,
+        (event) => {
+          slots.push(eventIdToSlot(event.eventId));
+          if (slots.length === 2) {
+            stop();
+            resolve();
+          }
+        },
+        { onError: reject },
+      );
+    });
+    await storage.events.create(run.runId, { eventType: 'run_cancelled' });
+    await received;
+    expect(slots).toEqual([2, 3]);
+  });
   it('purges user payloads at finish and refuses a late step result', async () => {
     const { run } = await storage.events.create(null, {
       eventType: 'run_created',

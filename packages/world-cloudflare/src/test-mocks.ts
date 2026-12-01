@@ -1,3 +1,4 @@
+import { RunChange } from './run-change.js';
 import { deleteSnapshot, loadSnapshot, saveSnapshot } from './snapshots.js';
 import { tokenCoordinator, type HookPointer } from './token.js';
 import type { CloudflareStorageConfig } from './storage.js';
@@ -13,6 +14,7 @@ import type { CloudflareStorageConfig } from './storage.js';
 import type { AttributeChange, Event, Hook, Step, WorkflowRun } from '@workflow/world';
 import {
   applyAttributeChanges,
+  isTerminalWorkflowRunStatus,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   validateAttributeChanges,
   WorkflowRunSchema,
@@ -141,8 +143,30 @@ class MockWorkflowRunDOStub {
     return this.serialize(() => purgeRunData(this.store, runId, new Date()));
   }
 
+  private changes = new RunChange();
+
+  async awaitEvents(cursor?: string) {
+    return this.changes.wait(
+      () => this.listEvents({ cursor, limit: 100 }),
+      (page) => page.data.length > 0,
+      5000,
+    );
+  }
+
+  async awaitRun(timeoutMs: number) {
+    return this.changes.wait(
+      () => this.getRun(),
+      (run) => !run || isTerminalWorkflowRunStatus(run.status),
+      timeoutMs,
+    );
+  }
+
   async applyEvent(request: ApplyEventRequest): Promise<ApplyEventOutcome> {
-    return this.serialize(() => applyEvent(this.store, { ...request, now: new Date() }));
+    const result = await this.serialize(() =>
+      applyEvent(this.store, { ...request, now: new Date() }),
+    );
+    if (result.ok && result.event) this.changes.notify();
+    return result;
   }
 
   async setAttributes(
