@@ -151,9 +151,11 @@ Declared capabilities:
 - `hookRetention`: a run's end keeps a Hook whose retention runs on; it reads
   as a Hook, refuses deliveries and holds its token until the retention
   passes. Retentions beyond 30 days are refused.
+- `atomicStartHook`: `run_created` (and the resilient `run_started`) admit the
+  start Hook in the script that creates the run.
 
-Not declared: `atomicStartHook`, `hookResumeDedup`, `inBandFence`,
-`rateLimits`, `maxConcurrency`.
+Not declared: `hookResumeDedup`, `inBandFence`, `rateLimits`,
+`maxConcurrency`.
 
 Every entity change commits in one Lua `EVAL` together with its event, so a
 run or step never changes state without the matching event in the log.

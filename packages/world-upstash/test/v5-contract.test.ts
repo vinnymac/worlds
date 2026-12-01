@@ -2,12 +2,14 @@ import { describeStorageContract } from '@fantasticfour/testing';
 import { RedisContainer } from '@testcontainers/redis';
 import { Redis } from '@upstash/redis';
 import type { Event, WorkflowRun } from '@workflow/world';
+import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
 import {
   GenericContainer,
   Network,
   type StartedNetwork,
   type StartedTestContainer,
 } from 'testcontainers';
+import { ulid } from 'ulid';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test, vi } from 'vitest';
 import {
   createEventsStorage,
@@ -15,6 +17,7 @@ import {
   createRunsStorage,
   createStepsStorage,
 } from '../src/storage.js';
+import { capabilities } from '../src/capabilities.js';
 import { createStreamer } from '../src/streamer.js';
 
 describe('stable v5 contract (Upstash Redis integration)', () => {
@@ -78,6 +81,24 @@ describe('stable v5 contract (Upstash Redis integration)', () => {
   });
 
   describeStorageContract(() => ({ events, runs, steps }));
+
+  const actualNow = Date.now;
+  atomicStartHookConformance({
+    name: 'upstash',
+    storage: () => ({ events, runs, hooks }),
+    capabilities: () => capabilities,
+    newRunId: () => `wrun_${ulid(Date.now())}`,
+    secondEvents: () => createEventsStorage({ redis, keyPrefix }),
+    // Admission and retention both read the client clock.
+    retentionReadsAdvanceClock: true,
+    advanceClock(ms) {
+      if (ms === 0) vi.useRealTimers();
+      else {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(actualNow() + ms);
+      }
+    },
+  });
 
   async function startedRun(attributes?: Record<string, string>): Promise<WorkflowRun> {
     const created = await events.create(null, {
@@ -143,18 +164,16 @@ describe('stable v5 contract (Upstash Redis integration)', () => {
       expect(JSON.stringify(runCreated)).not.toContain('export default 1');
     });
 
-    it('refuses a deferred code ref and a start hook it cannot honor', async () => {
-      const base = { deploymentId: 'd', workflowName: 'wf', input: bytes(1) };
+    it('refuses a deferred code ref it cannot resolve', async () => {
       await expect(
         events.create(null, {
           eventType: 'run_created',
-          eventData: { ...base, dynamicWorkflowCodeRef: 'ref' },
-        }),
-      ).rejects.toMatchObject({ status: 400 });
-      await expect(
-        events.create(null, {
-          eventType: 'run_created',
-          eventData: { ...base, startHook: { token: 't' } },
+          eventData: {
+            deploymentId: 'd',
+            workflowName: 'wf',
+            input: bytes(1),
+            dynamicWorkflowCodeRef: 'ref',
+          },
         }),
       ).rejects.toMatchObject({ status: 400 });
     });
