@@ -3,8 +3,8 @@ import { Firestore as FirestoreClass } from '@google-cloud/firestore';
 import type { CloudTasksClient } from '@google-cloud/tasks';
 import { CloudTasksClient as CloudTasksClientClass } from '@google-cloud/tasks';
 import type { World } from '@workflow/world';
-import { mintedSpecVersion } from '@workflow/world';
 import { createQueue } from './queue.js';
+import { resolveMintedSpecVersion } from './spec-version.js';
 import { createStorage } from './storage.js';
 import { createStreamer } from './streamer.js';
 export type { FirestoreStreamerConfig } from './streamer.js';
@@ -35,6 +35,9 @@ export interface FirestoreTasksWorldConfig {
 export function createWorld(
   config: FirestoreTasksWorldConfig = {},
 ): World & { start(): Promise<void> } {
+  // Refuses a forced spec this world cannot honour before any client is built.
+  const specVersion = resolveMintedSpecVersion({});
+
   // Use provided config or fall back to environment variables
   const projectId =
     config.project || process.env.FIRESTORE_PROJECT_ID || process.env.GCP_PROJECT || 'test-project';
@@ -105,7 +108,7 @@ export function createWorld(
     // Event ids are slot-numbered and allocated inside the committing
     // Firestore transaction, so this World is current-spec compliant by
     // construction (no pre-assigned positions, no noop sealing needed).
-    specVersion: mintedSpecVersion(),
+    specVersion,
 
     // Not declared: hookForceClaim (feasible in one transaction, not built),
     // hookRetention, atomicStartHook, inBandFence, rateLimits and
