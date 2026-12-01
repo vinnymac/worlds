@@ -1,3 +1,5 @@
+import { tokenCoordinator } from '../token.js';
+import type { CloudflareStorageConfig } from '../storage.js';
 import { DurableObject } from 'cloudflare:workers';
 import type { AttributeChange, Event, Hook, Step, WorkflowRun } from '@workflow/world';
 import {
@@ -101,7 +103,7 @@ interface InflightClaim {
  * Instances named `claim:<queueName>:<idempotencyKey>` are used purely as
  * queue-message dedup claims (see claimInflight/releaseInflight).
  */
-export class WorkflowRunDO extends DurableObject {
+export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']> {
   private schemaReady: Promise<void> | null = null;
 
   /**
@@ -121,6 +123,24 @@ export class WorkflowRunDO extends DurableObject {
    * outcomes (not thrown) because typed errors do not survive the RPC
    * boundary with their `name` intact.
    */
+  async createTokenHook(token: string, request: ApplyEventRequest) {
+    return this.ctx.blockConcurrencyWhile(() =>
+      tokenCoordinator(storeFrom(this.ctx.storage), this.env, token).create(request),
+    );
+  }
+
+  async releaseTokenHook(token: string, runId: string, hookId: string) {
+    return this.ctx.blockConcurrencyWhile(() =>
+      tokenCoordinator(storeFrom(this.ctx.storage), this.env, token).release(runId, hookId),
+    );
+  }
+
+  async getTokenHook(token: string) {
+    return this.ctx.blockConcurrencyWhile(() =>
+      tokenCoordinator(storeFrom(this.ctx.storage), this.env, token).owner(),
+    );
+  }
+
   async applyEvent(request: ApplyEventRequest): Promise<ApplyEventOutcome> {
     await this.ensureSchema();
     return await this.ctx.storage.transaction(async (txn) =>
@@ -292,8 +312,10 @@ export class WorkflowRunDO extends DurableObject {
   /**
    * Release a queue-message dedup claim after the message was fully handled.
    */
-  async releaseInflight(): Promise<void> {
-    await this.ensureSchema();
-    await this.ctx.storage.delete('claim');
+  async releaseInflight(messageId: string): Promise<void> {
+    await this.ctx.storage.transaction(async (txn) => {
+      const owner = await txn.get<InflightClaim>('claim');
+      if (owner?.messageId === messageId) await txn.delete('claim');
+    });
   }
 }

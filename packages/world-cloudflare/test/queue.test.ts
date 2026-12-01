@@ -159,6 +159,28 @@ describe('Queue (Cloudflare Queues integration)', () => {
       expect(sent[0].options).toMatchObject({ delaySeconds: 42 });
     });
 
+    it('checks the encoded size before sending', async () => {
+      await expect(
+        queue.queue('test' as ValidQueueName, asMessage({ text: 'é'.repeat(65536) })),
+      ).rejects.toThrow('128 KiB');
+      expect(sent).toHaveLength(0);
+    });
+
+    it('parks long delays across bounded queue sends', async () => {
+      const handler = vi.fn();
+      await queue.queue('workflow:test' as ValidQueueName, asMessage({}), { delaySeconds: 200000 });
+      const first = parse<{ notBefore: number }>(sent[0].body);
+      expect(sent[0].options?.delaySeconds).toBe(86400);
+      const response = await queue.createQueueHandler(
+        'workflow:',
+        handler,
+      )(new Request('http://local', { method: 'POST', body: sent[0].body }));
+      expect(response.ok).toBe(true);
+      expect(sent[1].options?.delaySeconds).toBe(86400);
+      expect(parse<{ notBefore: number }>(sent[1].body).notBefore).toBe(first.notBefore);
+      expect(handler).not.toHaveBeenCalled();
+    });
+
     it('should generate unique monotonic message IDs', async () => {
       const first = await queue.queue('test-queue' as ValidQueueName, asMessage({}));
       const second = await queue.queue('test-queue' as ValidQueueName, asMessage({}));
