@@ -504,6 +504,7 @@ describe('Adversarial audit (Postgres integration)', () => {
 
       const admitted = await levents.create(null, {
         eventType: 'run_created',
+        specVersion: 10,
         eventData: {
           workflowName: 'upgraded',
           deploymentId: 'upgrade',
@@ -512,6 +513,22 @@ describe('Adversarial audit (Postgres integration)', () => {
         },
       });
       expect(admitted.run?.startHook?.hookId).toMatch(/^hook_/);
+      if (!admitted.run) throw new Error('Expected a migrated run');
+      const reservation = await levents.create(
+        admitted.run.runId,
+        {
+          eventType: 'rate_created',
+          correlationId: 'post-migration-rate',
+          eventData: {
+            key: 'post-migration',
+            limit: 1,
+            periodMs: 1000,
+            expiresAt: new Date(Date.now() + 60_000),
+          },
+        },
+        { inBand: true, expectedSeqInBand: 1 },
+      );
+      expect(reservation.event?.eventType).toBe('rate_acquired');
 
       // Seeded legacy run is readable post-migration.
       const legacyRun = await lruns.get(legacyRunId);
