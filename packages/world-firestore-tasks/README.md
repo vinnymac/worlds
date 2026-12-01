@@ -121,8 +121,7 @@ Declared capabilities:
   `step_started` on one records creation on itself. A valid in-band
   `wait_completed` stays accepted after the run ended: it appends at the next
   slot, and a `wait_done` marker written with every completion decides
-  duplicates because terminal cleanup deletes the wait. A stale fence is still a
-  412.
+  duplicates because terminal cleanup deletes the wait. A stale fence is still a 412.
 
 - `rateLimits` (spec 10): a `rate_created` or `rate_acquired` is decided inside
   the run's event transaction, so the key's next free time, the call's record
