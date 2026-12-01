@@ -1,4 +1,10 @@
-import type { MessageId, QueuePayload, QueuePrefix, ValidQueueName } from '@workflow/world';
+import type {
+  MessageId,
+  QueueOptions,
+  QueuePayload,
+  QueuePrefix,
+  ValidQueueName,
+} from '@workflow/world';
 import { Client } from '@upstash/qstash';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse, stringify } from '../src/util.js';
@@ -149,6 +155,86 @@ describe('QStash queue', () => {
 
       const { request } = publishedRequest(publishSpy);
       expect(request.retries).toBe(10);
+    });
+  });
+
+  describe('queueBatch()', () => {
+    it('publishes in chunks of 100 in input order and reports a bad entry', async () => {
+      const client = new Client({ token: 'test-token' });
+      const batchSpy = vi
+        .spyOn(client, 'batch')
+        .mockImplementation(async (requests) =>
+          requests.map((_, i) => ({ messageId: `qstash-${i}`, url: TARGET_URL })),
+        );
+      const queue = createQueue({
+        client,
+        token: 'test-token',
+        targetUrl: TARGET_URL,
+        dangerouslyAcceptUnsignedDeliveries: true,
+      });
+      const messages: { message: QueuePayload; opts: QueueOptions }[] = Array.from(
+        { length: 150 },
+        (_, i) => ({
+          message: { runId: `wrun_${i}` } as QueuePayload,
+          opts: { idempotencyKey: `key-${i}` },
+        }),
+      );
+      messages[3] = { message: { nope: true } as unknown as QueuePayload, opts: {} };
+
+      const results = await queue.queueBatch!(QUEUE_NAME, messages);
+
+      expect(results).toHaveLength(150);
+      expect(results[3]).toEqual({
+        messageId: null,
+        error: 'Invalid queue payload',
+        retryable: false,
+      });
+      expect(batchSpy).toHaveBeenCalledTimes(2);
+      const sent = batchSpy.mock.calls.flatMap(([requests]) => requests);
+      expect(sent).toHaveLength(149);
+      expect(sent.map((request) => request.deduplicationId)).toEqual(
+        messages.flatMap((_, i) => (i === 3 ? [] : [`key-${i}`])),
+      );
+      sent.forEach((request, i) => {
+        const index = i < 3 ? i : i + 1;
+        const body = parse<PublishedBody>(String(request.body));
+        expect(body.messageId).toBe(results[index].messageId);
+        expect(body.payload).toEqual({ runId: `wrun_${index}` });
+      });
+    });
+
+    it('rejects when the batch request fails, since no outcome is known', async () => {
+      const client = new Client({ token: 'test-token' });
+      vi.spyOn(client, 'batch').mockRejectedValue(new Error('network down'));
+      const queue = createQueue({
+        client,
+        token: 'test-token',
+        targetUrl: TARGET_URL,
+        dangerouslyAcceptUnsignedDeliveries: true,
+      });
+      await expect(
+        queue.queueBatch!(QUEUE_NAME, [{ message: { runId: 'wrun_1' } as QueuePayload }]),
+      ).rejects.toThrow('network down');
+    });
+
+    it('reports an entry QStash did not accept as retryable', async () => {
+      const client = new Client({ token: 'test-token' });
+      vi.spyOn(client, 'batch').mockResolvedValue([
+        { messageId: 'qstash-0', url: TARGET_URL },
+        { error: 'quota exceeded' } as unknown as { messageId: string; url: string },
+      ]);
+      const queue = createQueue({
+        client,
+        token: 'test-token',
+        targetUrl: TARGET_URL,
+        dangerouslyAcceptUnsignedDeliveries: true,
+      });
+      const results = await queue.queueBatch!(QUEUE_NAME, [
+        { message: { runId: 'wrun_1' } as QueuePayload },
+        { message: { runId: 'wrun_2' } as QueuePayload },
+      ]);
+      expect(results[0].error).toBeUndefined();
+      expect(results[1]).toEqual({ messageId: null, error: 'quota exceeded', retryable: true });
     });
   });
 
@@ -459,6 +545,23 @@ describe('loopback queue', () => {
     await vi.advanceTimersByTimeAsync(10_000);
 
     expect(fetchMock.mock.calls.length).toBeGreaterThan(afterFirst);
+  });
+
+  it('delivers a batch through the pump and collapses a duplicate key', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockResolvedValue(new Response('OK', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const results = await loopbackQueue().queueBatch!(QUEUE_NAME, [
+      { message: { runId: 'wrun_1' } as QueuePayload, opts: { idempotencyKey: 'same' } },
+      { message: { runId: 'wrun_2' } as QueuePayload, opts: { idempotencyKey: 'same' } },
+      { message: { runId: 'wrun_3' } as QueuePayload },
+    ]);
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(results.map((result) => result.error)).toEqual([undefined, undefined, undefined]);
+    const delivered = fetchMock.mock.calls.map(([, init]) => parse<{ runId: string }>(init.body));
+    expect(delivered.map((body) => body.runId).sort()).toEqual(['wrun_1', 'wrun_3']);
   });
 
   it('still collapses a duplicate enqueue while the delivery is in flight', async () => {

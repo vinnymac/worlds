@@ -1,8 +1,10 @@
 import {
   MessageId,
   type Queue,
+  type QueueBatchResult,
   type QueueOptions,
   type QueuePayload,
+  QueuePayloadSchema,
   type QueuePrefix,
   ValidQueueName,
 } from '@workflow/world';
@@ -292,6 +294,9 @@ const MAX_SOFT_REPUBLISHES = 256;
 /** @see {@link UpstashWorldConfig.loopbackConcurrency} */
 const DEFAULT_LOOPBACK_CONCURRENCY = 10;
 
+/** Messages per QStash batch request; a larger fan-out takes several. */
+const QSTASH_BATCH_LIMIT = 100;
+
 /** Simple counting semaphore bounding concurrent loopback deliveries. */
 class Semaphore {
   private available: number;
@@ -454,19 +459,14 @@ export function createQueue(config: QStashQueueConfig): Queue & { close(): Promi
     })();
   }
 
-  async function publishBody(
-    body: QueueMessageBody,
-    opts: { delaySeconds?: number; deduplicationId?: string; headers?: Record<string, string> },
-  ): Promise<void> {
-    if (queueMode === 'loopback') {
-      if (opts.deduplicationId) {
-        if (loopbackDeliveredDedupIds.has(opts.deduplicationId)) return;
-        loopbackDeliveredDedupIds.add(opts.deduplicationId);
-      }
-      scheduleLoopbackDelivery(body, opts);
-      return;
-    }
-    await client!.publish({
+  type PublishOptions = {
+    delaySeconds?: number;
+    deduplicationId?: string;
+    headers?: Record<string, string>;
+  };
+
+  function qstashRequest(body: QueueMessageBody, opts: PublishOptions) {
+    return {
       url: targetUrl!,
       body: stringify(body),
       // Give QStash the same hard-failure redelivery budget core expects.
@@ -477,6 +477,67 @@ export function createQueue(config: QStashQueueConfig): Queue & { close(): Promi
       },
       ...(opts.delaySeconds ? { delay: opts.delaySeconds } : {}),
       ...(opts.deduplicationId ? { deduplicationId: opts.deduplicationId } : {}),
+    };
+  }
+
+  function loopbackPublish(body: QueueMessageBody, opts: PublishOptions): void {
+    if (opts.deduplicationId) {
+      if (loopbackDeliveredDedupIds.has(opts.deduplicationId)) return;
+      loopbackDeliveredDedupIds.add(opts.deduplicationId);
+    }
+    scheduleLoopbackDelivery(body, opts);
+  }
+
+  async function publishBody(body: QueueMessageBody, opts: PublishOptions): Promise<void> {
+    if (queueMode === 'loopback') return loopbackPublish(body, opts);
+    await client!.publish(qstashRequest(body, opts));
+  }
+
+  /** The body and publish options for one `queue()` message. */
+  function outgoing(queueName: ValidQueueName, message: QueuePayload, opts: QueueOptions) {
+    const messageId = `wmsg_${ulid()}` as MessageId;
+    const body: QueueMessageBody = {
+      queueName,
+      payload: message,
+      messageId,
+      createdAt: Date.now(),
+      ...(opts.headers ? { headers: opts.headers } : {}),
+    };
+    const publish: PublishOptions = {
+      delaySeconds: opts.delaySeconds,
+      headers: opts.headers,
+      // Pass core's idempotencyKey through as QStash's deduplicationId.
+      // Core re-enqueues pending step messages with idempotencyKey=stepId
+      // on every workflow replay and relies on queue-level dedup to
+      // prevent the same step from executing concurrently twice.
+      ...(enableDeduplication && opts.idempotencyKey && { deduplicationId: opts.idempotencyKey }),
+    };
+    return { messageId, body, publish };
+  }
+
+  /** One QStash batch request; a failed request fails only its own entries. */
+  async function publishQStashBatch(
+    entries: { messageId: MessageId; body: QueueMessageBody; publish: PublishOptions }[],
+  ): Promise<QueueBatchResult[]> {
+    // A failed request may have published some entries, so it rejects.
+    const responses: unknown[] = await client!.batch(
+      entries.map((e) => qstashRequest(e.body, e.publish)),
+    );
+    if (responses.length !== entries.length) {
+      throw new Error(
+        `QStash answered ${responses.length} of ${entries.length} batch messages; no entry outcome is known`,
+      );
+    }
+    return entries.map((entry, i): QueueBatchResult => {
+      const response = responses[i];
+      if (typeof response === 'object' && response !== null && 'messageId' in response) {
+        return { messageId: entry.messageId };
+      }
+      const error =
+        typeof response === 'object' && response !== null && 'error' in response
+          ? String(response.error)
+          : 'QStash did not accept the message';
+      return { messageId: null, error, retryable: true };
     });
   }
 
@@ -522,29 +583,35 @@ export function createQueue(config: QStashQueueConfig): Queue & { close(): Promi
       message: QueuePayload,
       opts: QueueOptions = {},
     ): Promise<{ messageId: MessageId | null }> {
-      const messageId = `wmsg_${ulid()}` as MessageId;
-
-      await publishBody(
-        {
-          queueName,
-          payload: message,
-          messageId,
-          createdAt: Date.now(),
-          ...(opts.headers ? { headers: opts.headers } : {}),
-        },
-        {
-          delaySeconds: opts.delaySeconds,
-          headers: opts.headers,
-          // Pass core's idempotencyKey through as QStash's deduplicationId.
-          // Core re-enqueues pending step messages with idempotencyKey=stepId
-          // on every workflow replay and relies on queue-level dedup to
-          // prevent the same step from executing concurrently twice.
-          ...(enableDeduplication &&
-            opts.idempotencyKey && { deduplicationId: opts.idempotencyKey }),
-        },
-      );
-
+      const { messageId, body, publish } = outgoing(queueName, message, opts);
+      await publishBody(body, publish);
       return { messageId };
+    },
+
+    async queueBatch(queueName, messages) {
+      const results: QueueBatchResult[] = [];
+      const valid: { index: number; entry: ReturnType<typeof outgoing> }[] = [];
+      messages.forEach(({ message, opts }, index) => {
+        if (QueuePayloadSchema.safeParse(message).success) {
+          const entry = outgoing(queueName, message, opts ?? {});
+          valid.push({ index, entry });
+          results.push({ messageId: entry.messageId });
+        } else {
+          results.push({ messageId: null, error: 'Invalid queue payload', retryable: false });
+        }
+      });
+      if (queueMode === 'loopback') {
+        for (const { entry } of valid) loopbackPublish(entry.body, entry.publish);
+        return results;
+      }
+      for (let start = 0; start < valid.length; start += QSTASH_BATCH_LIMIT) {
+        const chunk = valid.slice(start, start + QSTASH_BATCH_LIMIT);
+        const outcomes = await publishQStashBatch(chunk.map(({ entry }) => entry));
+        outcomes.forEach((outcome, i) => {
+          results[chunk[i].index] = outcome;
+        });
+      }
+      return results;
     },
 
     createQueueHandler(

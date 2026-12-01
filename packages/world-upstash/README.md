@@ -114,6 +114,14 @@ polling. `streams.get` polls the same way.
 in one request. A session refuses a chunk sequence gap and closes only after
 its earlier writes are durable.
 
+Bulk and waiting reads: `runs.getMany` reads every run in one `MGET`;
+`runs.waitForTerminalStatus` polls the run once a second and returns the live
+snapshot at its budget or on abort; `runs.cancelMany` cancels each run through
+the atomic cancel script and reports a per-run outcome; `queue.queueBatch`
+publishes up to 100 messages per QStash batch request (loopback mode hands each
+to the delivery pump) and reports a malformed entry without failing the batch.
+A failed batch request rejects, since QStash may have accepted part of it.
+
 To follow a run from your own code, poll:
 
 ```typescript
