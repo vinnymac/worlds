@@ -17,12 +17,16 @@ Workerd needs `WORKFLOW_VM=quickjs`. The helper imports the WASM runtime and its
 
 The example exports a queue consumer. It injects the world with `setWorld`, passes each message to the flow handler and acknowledges successful responses. Failed deliveries retry individually. This entry sets `queueAuthMode` to `skip` because only the platform queue binding invokes the handler. Keep the flow handler private. In an application fetch handler, call `worker.initialize(env)` before using `start` or `resumeHook` and authenticate those application routes.
 
+## Rolling upgrades
+
+Keep the example's Wrangler migration tag `v1`, which creates both SQLite classes, `WorkflowRunDO` and `StreamDO`. Token coordinators and rate keys use named instances of `WorkflowRunDO`. Deployments that already applied this tag can reuse it. Set `WORKFLOW_SPEC_VERSION=8` in the worker environment while older consumers drain, then remove the override to mint spec 10 runs. Drain every KV-only hook writer before enabling coordinator writes.
+
 ## Local verification
 
-`pnpm test` runs unit tests, Durable Object tests in workerd, and a Wrangler integration that executes a step, a sleep and a resumed hook through local Queues. The upstream Node conformance suite loads a bundled World backed by mock bindings. New runs default to spec 10. The run object enforces the in-band fence, the token coordinator handles start hooks and forced takeovers, and a Durable Object per rate key serializes reservations across runs. Set `WORKFLOW_SPEC_VERSION=8` to mint spec 8 runs during rollout. Hosted deployment has not been verified.
+`pnpm test` runs unit tests, Durable Object tests in workerd, and a Wrangler integration that executes a step, a sleep and a resumed hook through local Queues. The upstream Node conformance suite loads a bundled World backed by mock bindings. The run object enforces the in-band fence, the token coordinator handles start hooks and forced takeovers, and a Durable Object per rate key serializes reservations across runs. Hosted deployment has not been verified.
 
 ## Storage and transport limits
 
 The producer checks the UTF-8 size of the serialized queue envelope against 128 KiB. Delays beyond 24 hours carry an absolute deadline across bounded queue sends. Each event payload and stream chunk must fit a single SQLite-backed Durable Object value. Size failures reject the write. Split application streams into smaller chunks.
 
-A run with `$retention: "0"` loses its payloads, step data, event bodies and stream chunks at termination. `runs.deleteDataMany` also supports explicit deletion for terminal runs. New stream names are scoped to their run. Existing registrations retain their previous stream address. Each hook token has an authoritative Durable Object owner. Before upgrading from the KV-only token implementation, drain old writers so every new claim goes through the coordinator. Drain runs with ULID event IDs on their v4 deployment.
+A run with `$retention: "0"` loses its payloads, step data, event bodies and stream chunks at termination. `runs.deleteDataMany` also supports explicit deletion for terminal runs. New stream names are scoped to their run. Existing registrations retain their previous stream address. Each hook token has an authoritative Durable Object owner. Drain runs with ULID event IDs on their v4 deployment.
