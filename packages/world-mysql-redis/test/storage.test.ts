@@ -1,3 +1,4 @@
+import type { Event } from '@workflow/world';
 import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
 import { IN_BAND_SEQ_AT_RUN_CREATION } from '@workflow/world';
 import { capabilities } from '../src/capabilities.js';
@@ -174,6 +175,37 @@ describe('Storage (MySQL + Redis integration)', () => {
     secondEvents: () => createEventsStorage(db),
   });
 
+  it('streams new slots from a second storage instance and stops after unsubscribe', async () => {
+    const run = await createRun();
+    const sink = vi.fn<(event: Event) => void>();
+    const onError = vi.fn();
+    if (!events.subscribe) throw new Error('Event subscriptions are unavailable');
+    const stop = events.subscribe(run.runId, 1, sink, { onError });
+    const writer = createEventsStorage(db);
+    const append = (correlationId: string) =>
+      writer.create(run.runId, {
+        eventType: 'step_created',
+        correlationId,
+        eventData: { stepName: 'feed-step', input: new Uint8Array([1]) },
+      });
+    try {
+      await Promise.all([append('feed-a'), append('feed-b')]);
+      await vi.waitFor(() => expect(sink).toHaveBeenCalledTimes(2));
+      expect(sink.mock.calls.map(([event]) => event.eventId)).toEqual([
+        slotToEventId(2),
+        slotToEventId(3),
+      ]);
+      stop();
+      stop();
+      await append('feed-c');
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(sink).toHaveBeenCalledTimes(2);
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
+  });
+
   describeStorageContract(() => ({ events, runs, steps }));
 
   it('matches status arrays and strips only step inputs from create and list', async () => {
@@ -254,7 +286,6 @@ describe('Storage (MySQL + Redis integration)', () => {
 
   it('bootstraps run_started at slot one and retains the creation payload', async () => {
     const runId = `wrun_${ulid()}`;
-    const startHook = { token: 'stable-start-hook', metadata: new Uint8Array([7]) };
     const code = new Uint8Array([1, 3, 5]);
     const result = await events.create(runId, {
       eventType: 'run_started',
@@ -263,11 +294,10 @@ describe('Storage (MySQL + Redis integration)', () => {
         workflowName: 'stable-workflow',
         input: new Uint8Array([0]),
         dynamicWorkflowCode: code,
-        startHook,
       },
     });
     expect(result.event?.eventId).toBe(slotToEventId(FIRST_EVENT_SLOT));
-    expect(result.run).toMatchObject({ status: 'running', dynamicWorkflowCode: code, startHook });
+    expect(result.run).toMatchObject({ status: 'running', dynamicWorkflowCode: code });
     expect((await events.list({ runId })).data).toEqual([result.event]);
     const lean = await events.list({ runId, resolveData: 'none' });
     expect(lean.data[0]).not.toHaveProperty('eventData.dynamicWorkflowCode');
