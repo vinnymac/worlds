@@ -268,6 +268,11 @@ const bytea = customType<{ data: Buffer; notNull: false; default: false }>({
   },
 });
 
+export const snapshots = schema.table('workflow_snapshots', {
+  runId: text('run_id').primaryKey(),
+  data: bytea('data').notNull(),
+});
+
 export const streamWriteLocks = schema.table(
   'workflow_stream_write_locks',
   {
