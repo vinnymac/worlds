@@ -498,6 +498,47 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
     return filterRunData(parsed, resolveData);
   }) as Storage['runs']['get'];
 
+  function getMany(
+    ids: readonly string[],
+    params: GetWorkflowRunParams & { resolveData: 'none' },
+  ): Promise<(WorkflowRunWithoutData | null)[]>;
+  function getMany(
+    ids: readonly string[],
+    params?: GetWorkflowRunParams & { resolveData?: 'all' },
+  ): Promise<(WorkflowRun | null)[]>;
+  function getMany(
+    ids: readonly string[],
+    params?: GetWorkflowRunParams,
+  ): Promise<(WorkflowRun | WorkflowRunWithoutData | null)[]>;
+  async function getMany(ids: readonly string[], params?: GetWorkflowRunParams) {
+    if (!ids.length) return [];
+    await initBuckets();
+    const manager = await (await getJetStream()).jetstreamManager();
+    const bucket = keyPrefix + 'runs';
+    const read = async (id: string) => {
+      if (!/^[a-zA-Z0-9_=/.-]+$/.test(id)) throw new Error('Invalid run key');
+      return manager.streams.getMessage('KV_' + bucket, {
+        last_by_subj: '$KV.' + bucket + '.' + id,
+      });
+    };
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+      const rows = await Promise.all(ids.map(read));
+      const runs = await Promise.all(
+        rows.map(async (row) => {
+          if (!row || ['PURGE', 'DEL'].includes(row.header.get('KV-Operation'))) return null;
+          const run = parse<WorkflowRun & { purgeComplete?: boolean }>(
+            new TextDecoder().decode(row.data),
+          );
+          if (shouldPurge(run) && !run.purgeComplete) await purgeData(config, run.runId);
+          return filterRunData(WorkflowRunSchema.parse(compact(run)), params?.resolveData ?? 'all');
+        }),
+      );
+      const checked = await Promise.all(ids.map(read));
+      if (rows.every((row, i) => row?.seq === checked[i]?.seq)) return runs;
+    }
+    throw new WorkflowWorldError('Run snapshot changed during bulk read', { status: 503 });
+  }
+
   function waitForTerminalStatus(
     id: string,
     params: WaitForTerminalRunStatusParams & { resolveData: 'none' },
@@ -542,6 +583,7 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
   return {
     get,
     waitForTerminalStatus,
+    getMany,
 
     list: (async (params?: ListWorkflowRunsParams) => {
       await initBuckets();
