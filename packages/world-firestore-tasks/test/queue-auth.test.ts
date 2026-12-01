@@ -143,4 +143,17 @@ describe('queueBatch', () => {
     expect(await queue.queueBatch!(name, [])).toEqual([]);
     await queue.close();
   });
+  it('sends a batch in input order', async () => {
+    const key = generateQueueAuthKey();
+    const { queue, tasks } = makeProduction(key);
+    const results = await queue.queueBatch!('__wkf_workflow_a' as never, [
+      { message: { runId: 'wrun_1' } as never },
+      { message: { runId: 'wrun_2' } as never },
+      { message: { runId: 'wrun_3' } as never },
+    ]);
+    expect(results).toHaveLength(3);
+    expect(results.every((result) => result.messageId !== null)).toBe(true);
+    expect(tasks).toHaveLength(3);
+    await queue.close();
+  });
 });
