@@ -64,16 +64,58 @@ await world.start();
 | `keyPrefix`        | `string`                 | `workflow:`              | Prefix for all Redis keys               |
 | `queueConcurrency` | `number`                 | `10`                     | Number of concurrent queue workers      |
 
+## Workflow Spec Version
+
+The World mints spec version 8, the stable Workflow SDK v5 contract. It
+honours `WORKFLOW_SPEC_VERSION` from 6 to 8 and refuses to start at 9 or
+above, which need the in-band writer fence this World does not implement.
+
+Declared capabilities: `dynamicWorkflowCode` (inline code only; a deferred
+`dynamicWorkflowCodeRef` is refused with a 400). Not declared:
+`hookRetention`, `atomicStartHook`, `hookForceClaim`, `hookResumeDedup`,
+`inBandFence`, `rateLimits`, `maxConcurrency`.
+
+Every entity change commits in one Lua script together with its event, so a
+run or step never changes state without the matching event in the log.
+
+## Data Retention
+
+A run started with `retention: 0` (the `$retention` attribute set to `"0"`)
+has its user data deleted when it finishes, in the same script as the
+terminal event: run input, output, error and dynamic code; step input,
+output and error; every event's `eventData`; and stream chunk data. Run,
+step and event metadata stay, and the run gains `expiredAt`. A step write
+that lands after the purge is stored without its data. Any other
+`$retention` value keeps the data and logs a warning.
+
+`runs.deleteDataMany({ runIds })` deletes the same data from finished runs
+on demand and reports one outcome per run.
+
+## Queue Authentication
+
+Queue deliveries to the workflow route carry an `x-workflow-auth` key
+(`queueAuthMode: 'loopback'`). The key is created once per key prefix and
+shared through Redis at `{jobPrefix}queue-auth-key`, so every process that
+uses the same Redis accepts deliveries from the others.
+
+## Redis Cluster
+
+This World is not Redis Cluster safe. Its keys carry no `{runId}` hash tag
+and its Lua scripts touch keys of one run across several slots. Use a single
+Redis primary (with replicas or Sentinel) instead.
+
 ## Redis Data Structures
 
-**Hashes** - Individual records:
+**Strings** - JSON records:
 
 - `workflow:run:{runId}`
 - `workflow:step:{runId}:{stepId}`
-- `workflow:event:{eventId}`
+- `workflow:event:{runId}:{eventId}`
 - `workflow:hook:{hookId}`
+- `workflow:run_expired:{runId}` - set once a run's data is deleted
 
-**Sorted Sets** - Indexes for queries:
+**Sorted Sets** - Indexes for queries. A run's event index is scored by
+event slot, the order replay reads it in:
 
 - `workflow:runs:index`
 - `workflow:runs:by_name:{workflowName}`
@@ -81,10 +123,9 @@ await world.start();
 - `workflow:steps:by_run:{runId}`
 - `workflow:events:by_run:{runId}`
 
-**Lists** - Job queues:
+**Lists** - Job queue (`jobPrefix` defaults to `workflow_`):
 
-- `workflow:queue:flows`
-- `workflow:queue:steps`
+- `{jobPrefix}flows`
 
 **Streams** - Ordered stream chunks (base64-encoded, with an `eof` marker):
 

@@ -60,6 +60,42 @@ function compareStreamIds(a: string, b: string): number {
   return Number(aSeq) - Number(bSeq);
 }
 
+/**
+ * Append a chunk and index the stream under its run in one round trip. A
+ * data chunk on a run whose data was deleted is dropped (returns nil), so a
+ * late writer cannot restore what the purge removed; eof still lands so
+ * readers see the stream end.
+ *
+ * KEYS[1] = stream key
+ * KEYS[2] = streams by run set key
+ * KEYS[3] = run expiry marker key
+ * ARGV[1] = base64 data
+ * ARGV[2] = eof flag ("true" or "false")
+ * ARGV[3] = stream name
+ */
+const LUA_STREAM_APPEND = `
+  if ARGV[2] == 'false' and redis.call('EXISTS', KEYS[3]) == 1 then
+    return false
+  end
+  local id = redis.call('XADD', KEYS[1], '*', 'data', ARGV[1], 'eof', ARGV[2])
+  redis.call('SADD', KEYS[2], ARGV[3])
+  return id
+`;
+
+type RedisWithStreamScripts = Redis & {
+  wfStreamAppend(...args: string[]): Promise<string | null>;
+};
+
+const streamScriptClients = new WeakSet<Redis>();
+
+function withStreamScripts(redis: Redis): RedisWithStreamScripts {
+  if (!streamScriptClients.has(redis)) {
+    redis.defineCommand('wfStreamAppend', { numberOfKeys: 3, lua: LUA_STREAM_APPEND });
+    streamScriptClients.add(redis);
+  }
+  return redis as RedisWithStreamScripts;
+}
+
 interface StreamerConfig {
   redis: Redis;
   keyPrefix: string;
@@ -77,6 +113,7 @@ export function createStreamer(config: StreamerConfig): Streamer & {
   closeStreamer(): Promise<void>;
 } {
   const { redis, keyPrefix } = config;
+  const scripts = withStreamScripts(redis);
   const events = new EventEmitter<{
     [key: `strm:${string}`]: [StreamChunkEvent];
   }>();
@@ -110,6 +147,17 @@ export function createStreamer(config: StreamerConfig): Streamer & {
   // write/close so `streams.list` can enumerate a run's streams.
   const streamsByRunKey = (runId: string) => `${keyPrefix}streams:by_run:${runId}`;
   const STREAM_CHANNEL = `${keyPrefix}stream_notify`;
+  // Shared with storage, which sets it when a run's data is deleted.
+  const runExpiredKey = (runId: string) => `${keyPrefix}run_expired:${runId}`;
+  const append = (runId: string, name: string, data: string, eof: boolean) =>
+    scripts.wfStreamAppend(
+      streamKey(name),
+      streamsByRunKey(runId),
+      runExpiredKey(runId),
+      data,
+      eof ? 'true' : 'false',
+      name,
+    );
 
   // Set up pub/sub subscriber for stream notifications
   const subscriber = redis.duplicate();
@@ -221,19 +269,13 @@ export function createStreamer(config: StreamerConfig): Streamer & {
       async write(runId: string, name: string, chunk: string | Uint8Array): Promise<void> {
         const data = !Buffer.isBuffer(chunk) ? Buffer.from(chunk) : chunk;
 
-        // Add chunk to Redis Stream with auto-generated ID
-        const entryId = (await redis.xadd(
-          streamKey(name),
-          '*',
-          'data',
-          data.toString('base64'),
-          'eof',
-          'false',
-        ))!;
-
-        // Register this stream under its run so streams.list can find it.
-        // SADD is idempotent, so repeating it per chunk is safe.
-        await redis.sadd(streamsByRunKey(runId), name);
+        // Add the chunk with an auto-generated ID and register the stream
+        // under its run so streams.list can find it.
+        const entryId = await append(runId, name, data.toString('base64'), false);
+        if (entryId === null) {
+          // The run's data was deleted: the chunk is dropped, as upstream.
+          return;
+        }
 
         // CRITICAL: Wait for subscription to be ready before publishing
         // Otherwise the message might be published before anyone is subscribed
@@ -247,11 +289,12 @@ export function createStreamer(config: StreamerConfig): Streamer & {
       },
 
       async close(runId: string, name: string): Promise<void> {
-        // Add final chunk with eof=true, using auto-generated ID
-        const entryId = (await redis.xadd(streamKey(name), '*', 'data', '', 'eof', 'true'))!;
-
-        // Ensure the stream is indexed even if it closes without any data write.
-        await redis.sadd(streamsByRunKey(runId), name);
+        // Add the final chunk with eof=true and index the stream, even if it
+        // closes without any data write.
+        const entryId = await append(runId, name, '', true);
+        if (entryId === null) {
+          throw new Error(`Stream "${name}" close was not recorded`);
+        }
 
         // CRITICAL: Wait for subscription to be ready before publishing
         // Otherwise the message might be published before anyone is subscribed
