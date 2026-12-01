@@ -1,8 +1,10 @@
 import { describeStorageContract } from '@fantasticfour/testing';
 import { RedisContainer } from '@testcontainers/redis';
 import { Redis } from '@upstash/redis';
+import { InBandSupersededError, RunNotSupportedError } from '@workflow/errors';
 import type { Event, WorkflowRun } from '@workflow/world';
 import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
+import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
 import {
   GenericContainer,
   Network,
@@ -82,6 +84,15 @@ describe('stable v5 contract (Upstash Redis integration)', () => {
 
   describeStorageContract(() => ({ events, runs, steps }));
 
+  inBandFenceConformance({
+    name: 'upstash',
+    events: () => events,
+    capabilities: () => capabilities,
+    newRunId: () => `wrun_${ulid(Date.now())}`,
+    atRunCreation: 1,
+    secondEvents: () => createEventsStorage({ redis, keyPrefix }),
+  });
+
   const actualNow = Date.now;
   atomicStartHookConformance({
     name: 'upstash',
@@ -142,6 +153,70 @@ describe('stable v5 contract (Upstash Redis integration)', () => {
     const stepCreated = page.data.find((e) => e.eventType === 'step_created');
     expect(stepCreated?.eventData).toEqual({ stepName: 's' });
     expect(stepCreated?.eventData).not.toHaveProperty('input');
+  });
+
+  describe('single-orchestrator (spec 9) runs', () => {
+    async function spec9Run(): Promise<string> {
+      const created = await events.create(null, {
+        eventType: 'run_created',
+        specVersion: 9,
+        eventData: { deploymentId: 'd', workflowName: 'wf', input: bytes(1) },
+      });
+      const runId = created.run?.runId;
+      if (!runId) throw new Error('run_created returned no run');
+      await events.create(
+        runId,
+        { eventType: 'run_started' },
+        { inBand: true, expectedSeqInBand: 1 },
+      );
+      return runId;
+    }
+
+    it('logs a lazy step start as one step_started that keeps its input', async () => {
+      const runId = await spec9Run();
+      const started = await events.create(
+        runId,
+        {
+          eventType: 'step_started',
+          correlationId: 'step_lazy',
+          eventData: { stepName: 's', input: bytes(3) },
+        },
+        { inBand: true, expectedSeqInBand: 2 },
+      );
+      expect(started.stepCreated).toBe(true);
+      const log = await allEvents(runId);
+      expect(log.map((e) => e.eventType)).toEqual(['run_created', 'run_started', 'step_started']);
+      expect(log[2]?.eventData).toMatchObject({ stepName: 's', input: bytes(3) });
+      expect((await events.list({ runId })).snapshot).toEqual({ seq: 3, seqInBand: 3 });
+    });
+
+    it('refuses a stale in-band terminal transition and leaves the run running', async () => {
+      const runId = await spec9Run();
+      const stale = await events
+        .create(
+          runId,
+          { eventType: 'run_completed', eventData: { output: bytes(4) } },
+          { inBand: true, expectedSeqInBand: 1 },
+        )
+        .catch((err: unknown) => err);
+      expect(stale).toBeInstanceOf(InBandSupersededError);
+      expect(stale).toMatchObject({ seq: 2, seqInBand: 2 });
+      expect((await runs.get(runId)).status).toBe('running');
+      expect((await allEvents(runId)).map((e) => e.eventType)).toEqual([
+        'run_created',
+        'run_started',
+      ]);
+    });
+
+    it('refuses runs stamped beyond spec 9', async () => {
+      await expect(
+        events.create(null, {
+          eventType: 'run_created',
+          specVersion: 10,
+          eventData: { deploymentId: 'd', workflowName: 'wf', input: bytes(1) },
+        }),
+      ).rejects.toBeInstanceOf(RunNotSupportedError);
+    });
   });
 
   describe('dynamic workflow code', () => {

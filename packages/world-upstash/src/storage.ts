@@ -3,6 +3,7 @@ import {
   HookConflictError,
   HookForceClaimedError,
   HookNotFoundError,
+  InBandSupersededError,
   RunExpiredError,
   RunNotSupportedError,
   TooEarlyError,
@@ -16,6 +17,7 @@ import type {
   DeleteRunsDataRequest,
   DeleteRunsDataResult,
   Event,
+  EventLogSnapshot,
   EventResult,
   GetEventParams,
   GetHookParams,
@@ -47,6 +49,7 @@ import {
   eventIdToSlot,
   FIRST_EVENT_SLOT,
   HookSchema,
+  IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
   isHookEventRequiringExistence,
   isStartHookId,
@@ -56,12 +59,11 @@ import {
   isTerminalWorkflowRunStatus,
   mintedSpecVersion,
   readRunRetention,
-  requiresNewerWorld,
-  SPEC_VERSION_CURRENT,
   START_HOOK_ADMISSION_REJECTED_CODE,
   START_HOOK_CANDIDATE_MAX_AGE_MS,
   StartHookSchema,
   startHookId,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   StepSchema,
@@ -202,6 +204,9 @@ function startCandidateExpired(runId: string, nowMs: number): boolean {
  * every later attempt is refused by age instead. */
 const START_HOOK_DECISION_TTL_MS = START_HOOK_CANDIDATE_MAX_AGE_MS + 60 * 60 * 1000;
 
+/** The error a script returns for a stale in-band count. */
+const IN_BAND_SUPERSEDED_REPLY = 'IN_BAND_SUPERSEDED';
+
 // ============================================================
 // Lua Scripts for Atomic Multi-Key Writes
 // ============================================================
@@ -221,9 +226,20 @@ const START_HOOK_DECISION_TTL_MS = START_HOOK_CANDIDATE_MAX_AGE_MS + 60 * 60 * 1
  * scores would mint an `evnt_` id at a nonsense position, so the append
  * refuses instead. The guard lives here, at the commit, so it holds even
  * when a caller mis-routes.
+ *
+ * In-band fence: every script that appends passes its run's fence key as
+ * its LAST key and the expected in-band count ('' = out of band) as its
+ * LAST ARGV. A stale count writes nothing; an own-run append advances it.
  */
 const LUA_APPEND_EVENT_FN = `
-  local function appendEvent(byRunKey, byCorrKey, eventKeyPrefix, eventJson, placeholder)
+  local inBand = nil
+  if ARGV[#ARGV] ~= '' then
+    inBand = tonumber(redis.call('GET', KEYS[#KEYS]) or '${IN_BAND_SEQ_AT_RUN_CREATION}')
+    if inBand ~= tonumber(ARGV[#ARGV]) then
+      return redis.error_reply('${IN_BAND_SUPERSEDED_REPLY}')
+    end
+  end
+  local function appendEvent(byRunKey, byCorrKey, eventKeyPrefix, eventJson, placeholder, foreign)
     local top = redis.call('ZREVRANGE', byRunKey, 0, 0, 'WITHSCORES')
     local slot = 1
     if top[2] then
@@ -241,6 +257,10 @@ const LUA_APPEND_EVENT_FN = `
     redis.call('ZADD', byRunKey, slot, eventId)
     if byCorrKey ~= '' then
       redis.call('ZADD', byCorrKey, slot, eventId)
+    end
+    if inBand and not foreign then
+      inBand = inBand + 1
+      redis.call('SET', KEYS[#KEYS], inBand)
     end
     return eventId
   end
@@ -265,6 +285,10 @@ const LUA_APPEND_EVENT_FN = `
  * ARGV[6] = explicit score ('' unless explicit)
  * ARGV[7] = reject when the run is terminal ("1" or "0")
  * ARGV[8] = refuse unless KEYS[4] exists ("1" or "0")
+ * ARGV[9] = token key of the hook KEYS[4] to dispose ('' = none)
+ * ARGV[10] = hooks index key of that hook
+ * ARGV[11] = that hook's ID
+ * KEYS[5], ARGV[12] = in-band fence key and expected count
  * Returns: the committed event ID
  */
 const LUA_APPEND_EVENT = `${LUA_APPEND_EVENT_FN}
@@ -294,6 +318,17 @@ const LUA_APPEND_EVENT = `${LUA_APPEND_EVENT_FN}
       redis.call('ZADD', KEYS[2], tonumber(ARGV[6]), ARGV[5])
     end
     return ARGV[5]
+  end
+  if ARGV[9] ~= '' then
+    redis.call('DEL', KEYS[4])
+    local owner = redis.call('GET', ARGV[9])
+    if owner and string.sub(owner, 1, 1) == '{' then
+      owner = cjson.decode(owner)['hookId']
+    end
+    if owner == ARGV[11] then
+      redis.call('DEL', ARGV[9])
+    end
+    redis.call('ZREM', ARGV[10], ARGV[11])
   end
   return appendEvent(KEYS[1], ARGV[4] == '1' and KEYS[2] or '', ARGV[1], ARGV[2], ARGV[3])
 `;
@@ -578,7 +613,7 @@ const LUA_CREATE_HOOK_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_HOOK_OWNER_STATE
       error({err = 'hook create planned as ' .. ARGV[7] .. ' over ' .. state .. ' owner ' .. owner})
     end
     if state == 'live' then
-      appendEvent(KEYS[9], KEYS[10], ARGV[11], ARGV[10], ARGV[5])
+      appendEvent(KEYS[9], KEYS[10], ARGV[11], ARGV[10], ARGV[5], true)
     end
     redis.call('DEL', KEYS[6])
     redis.call('ZREM', KEYS[8], owner)
@@ -588,22 +623,6 @@ const LUA_CREATE_HOOK_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_HOOK_OWNER_STATE
   redis.call('ZADD', KEYS[3], tonumber(ARGV[3]), ARGV[2])
   local eventId = appendEvent(KEYS[4], KEYS[5], ARGV[6], ARGV[4], ARGV[5])
   return {1, '', eventId}
-`;
-
-/**
- * Atomically dispose a hook: delete hook key, token lookup, and index entry.
- *
- * KEYS[1] = hook key
- * KEYS[2] = hooks by token key
- * KEYS[3] = hooks index key
- * ARGV[1] = hook ID (correlationId)
- * Returns: 1 if deleted, 0 if not found
- */
-const LUA_DISPOSE_HOOK = `
-  local deleted = redis.call('DEL', KEYS[1])
-  redis.call('DEL', KEYS[2])
-  redis.call('ZREM', KEYS[3], ARGV[1])
-  return deleted
 `;
 
 /**
@@ -898,6 +917,18 @@ const LUA_PURGE_RUN = `${LUA_PURGE_RUN_FN}
 `;
 
 /**
+ * Read a run's log tail and in-band count in one round trip.
+ *
+ * KEYS[1] = events by run index key
+ * KEYS[2] = in-band fence key
+ * Returns: [tailEventId, tailScore, inBandCount] ('' when absent)
+ */
+const LUA_READ_SNAPSHOT = `
+  local top = redis.call('ZREVRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+  return {top[1] or '', top[2] or '', redis.call('GET', KEYS[2]) or ''}
+`;
+
+/**
  * Resolve a pagination cursor to its rank in the index. A cursor that no
  * longer resolves (bogus input, or the entity was deleted while paginating)
  * fails loudly instead of silently skipping the first item of the index.
@@ -1131,8 +1162,9 @@ export function createRunsStorage(config: UpstashStorageConfig): Storage['runs']
       }
       // Same version choke point as events.create: never mutate a run whose
       // spec this World cannot read.
-      if (requiresNewerWorld(existing.value.specVersion)) {
-        throw new RunNotSupportedError(existing.value.specVersion!, SPEC_VERSION_CURRENT);
+      const existingSpec = existing.value.specVersion ?? 0;
+      if (existingSpec > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+        throw new RunNotSupportedError(existingSpec, SPEC_VERSION_SINGLE_ORCHESTRATOR);
       }
       const currentAttributes = existing.value.attributes ?? {};
       validateAttributeChanges(changes, {
@@ -1330,6 +1362,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     ] as const;
   /** Present once a run's user data was purged; late writes check it. */
   const runExpiredKey = (runId: string) => `${keyPrefix}run_expired:${runId}`;
+  const inBandFenceKey = (runId: string) => `${keyPrefix}in_band:${runId}`;
   const streamsByRunKey = (runId: string) => `${keyPrefix}streams:by_run:${runId}`;
 
   const stepKey = (runId: string, stepId: string) => `${keyPrefix}step:${runId}:${stepId}`;
@@ -1412,6 +1445,9 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     opts?: {
       rejectIfRunTerminal?: boolean;
       requireKey?: { key: string; onMissing: () => Promise<never> };
+      /** Delete this hook in the same script. */
+      dispose?: { hookKey: string; tokenKey: string; indexKey: string; hookId: string };
+      fence?: string;
     },
   ): Promise<StoredEventShape> {
     const placeholder = eventIdPlaceholder();
@@ -1426,7 +1462,8 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             ? eventsByCorrelationKey(event.runId, event.correlationId)
             : '__unused__',
           runKey(event.runId),
-          opts?.requireKey?.key ?? '__unused__',
+          opts?.requireKey?.key ?? opts?.dispose?.hookKey ?? '__unused__',
+          inBandFenceKey(event.runId),
         ],
         [
           eventKeyPrefix(event.runId),
@@ -1437,6 +1474,10 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           '',
           opts?.rejectIfRunTerminal ? '1' : '0',
           opts?.requireKey ? '1' : '0',
+          opts?.dispose?.tokenKey ?? '',
+          opts?.dispose?.indexKey ?? '',
+          opts?.dispose?.hookId ?? '',
+          opts?.fence ?? '',
         ],
       );
     } catch (err) {
@@ -1527,6 +1568,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       admission ? hooksByTokenKey(admission.token) : '__unused__',
       admission ? hooksIndexKey(runId) : '__unused__',
       admission ? startHookRefusedKey(runId) : '__unused__',
+      inBandFenceKey(runId),
     ];
   }
 
@@ -1540,8 +1582,9 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           runKey(''),
           hooksIndexKey(''),
           String(START_HOOK_DECISION_TTL_MS),
+          '',
         ]
-      : ['', '', '', '', '', ''];
+      : ['', '', '', '', '', '', ''];
   }
 
   async function planHookCreate(
@@ -1609,6 +1652,9 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         event.correlationId
           ? eventsByCorrelationKey(event.runId, event.correlationId)
           : '__unused__',
+        '__unused__',
+        '__unused__',
+        inBandFenceKey(event.runId),
       ],
       [
         eventKeyPrefix(event.runId),
@@ -1617,6 +1663,12 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         event.correlationId ? '1' : '0',
         event.eventId,
         eventIdTime(event.eventId).toString(),
+        '0',
+        '0',
+        '',
+        '',
+        '',
+        '',
       ],
     );
   }
@@ -1664,6 +1716,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     /** Undefined records no event: a pre-slot run's ULID log takes none. */
     event: Omit<StoredEventShape, 'eventId'> | undefined;
     purged?: Record<string, unknown>;
+    fence?: string;
   }): Promise<StoredEventShape | null | undefined> {
     const { runId, now } = args;
     const placeholder = eventIdPlaceholder();
@@ -1680,6 +1733,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         runExpiredKey(runId),
         stepsIndexKey(runId),
         streamsByRunKey(runId),
+        inBandFenceKey(runId),
       ],
       [
         args.digest,
@@ -1696,6 +1750,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         waitKey(runId, ''),
         stepKey(runId, ''),
         `${keyPrefix}stream:${runId}:`,
+        args.fence ?? '',
       ],
     );
     if (status === -1) {
@@ -1722,6 +1777,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     newStatus: 'completed' | 'failed' | 'cancelled',
     now: Date,
     event: Omit<StoredEventShape, 'eventId'>,
+    fence: string,
     mutate: () => Record<string, unknown>,
   ): Promise<{ run?: WorkflowRun; event?: StoredEventShape }> {
     for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
@@ -1758,6 +1814,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         purged: purgesOnFinish(runId, existing.value.attributes)
           ? purgedRun(updatedRun, now)
           : undefined,
+        fence,
       });
       if (committed) {
         return { run: WorkflowRunSchema.parse(compact(updatedRun)), event: committed };
@@ -1781,7 +1838,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     stepId: string,
     now: Date,
     event: Omit<StoredEventShape, 'eventId'>,
-    opts: { refuseIfRunTerminal: boolean },
+    opts: { refuseIfRunTerminal: boolean; fence: string },
     build: (existing: Step) => Record<string, unknown>,
   ): Promise<{ step: Step; event: StoredEventShape }> {
     const { eventData: _eventData, ...scrubbedEvent } = event;
@@ -1807,6 +1864,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           eventsByCorrelationKey(runId, stepId),
           runExpiredKey(runId),
           ...terminalStatusKeys(),
+          inBandFenceKey(runId),
         ],
         [
           existingRead.digest,
@@ -1818,6 +1876,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           eventKeyPrefix(runId),
           runId,
           opts.refuseIfRunTerminal ? '1' : '0',
+          opts.fence,
         ],
       );
       if (status === -2) {
@@ -1918,12 +1977,52 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     }
   }
 
+  /** The run's fence counters, or undefined for a pre-slot or empty log. */
+  async function readSnapshot(runId: string): Promise<EventLogSnapshot | undefined> {
+    const [tail, score, count] = await redis.eval<string[], [unknown, unknown, unknown]>(
+      LUA_READ_SNAPSHOT,
+      [eventsIndexKey(runId), inBandFenceKey(runId)],
+      [],
+    );
+    if (typeof tail !== 'string' || !tail.startsWith('evnt_')) return undefined;
+    const seq = Number(score);
+    const seqInBand = count === '' ? IN_BAND_SEQ_AT_RUN_CREATION : Number(count);
+    if (!Number.isSafeInteger(seq) || !Number.isSafeInteger(seqInBand)) {
+      throw new Error(
+        `Run "${runId}" has unreadable fence counters (${String(score)}, ${String(count)})`,
+      );
+    }
+    return { seq, seqInBand };
+  }
+
+  /** Map a script's stale-count reply to the error that names the counters. */
+  async function rethrowSuperseded(runId: string | null, err: unknown): Promise<never> {
+    if (runId && err instanceof Error && err.message.includes(IN_BAND_SUPERSEDED_REPLY)) {
+      throw new InBandSupersededError(
+        `The in-band writer for run "${runId}" was superseded`,
+        await readSnapshot(runId),
+      );
+    }
+    throw err;
+  }
+
+  /** A no-op in-band write still answers to the fence. */
+  async function assertInBandCurrent(runId: string, fence: string): Promise<void> {
+    if (fence === '') return;
+    const current = await redis.get<string | number>(inBandFenceKey(runId));
+    if (String(current ?? IN_BAND_SEQ_AT_RUN_CREATION) !== fence) {
+      await rethrowSuperseded(runId, new Error(IN_BAND_SUPERSEDED_REPLY));
+    }
+  }
+
   /** Read one page of a run's event log, `events.list` semantics. */
   async function listEvents(params: ListEventsParams): Promise<PaginatedResponse<Event>> {
     const limit = params?.pagination?.limit ?? 100;
     const sortOrder = params.pagination?.sortOrder || 'asc';
     const fromCursor = params?.pagination?.cursor;
 
+    // Read before the page, so the counters never run ahead of it.
+    const snapshot = await readSnapshot(params.runId);
     const indexKey = eventsIndexKey(params.runId);
     const start = fromCursor ? await resolveCursorRank(redis, indexKey, fromCursor, sortOrder) : 0;
     const eventIds = await fetchEventIds(indexKey, start, limit, sortOrder);
@@ -1937,6 +2036,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       data: values.map((event) => resolveEventData(event, resolveData)),
       cursor: values.at(-1)?.eventId ?? null,
       hasMore,
+      ...(snapshot ? { snapshot } : {}),
     };
   }
 
@@ -2003,8 +2103,11 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     data: CreateEventRequest | RunCreatedEventRequest,
     params?: CreateEventParams,
   ): Promise<EventResult> {
-    const now = new Date();
+    const now = params?.occurredAt ?? new Date();
     const resolveData = params?.resolveData ?? 'all';
+    // The expected in-band count every append script checks ('' = none).
+    const fence =
+      params?.inBand && data.eventType !== 'run_created' ? String(params.expectedSeqInBand) : '';
 
     // For run_created events, generate runId server-side if null or empty
     let effectiveRunId: string;
@@ -2017,6 +2120,10 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     }
 
     const effectiveSpecVersion = data.specVersion ?? declaredSpecVersion;
+    // Spec 10 needs rate limit reservations, which this World does not keep.
+    if (effectiveSpecVersion > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+      throw new RunNotSupportedError(effectiveSpecVersion, SPEC_VERSION_SINGLE_ORCHESTRATOR);
+    }
 
     // Track entity created/updated for EventResult
     let run: WorkflowRun | undefined;
@@ -2187,8 +2294,11 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     // VERSION COMPATIBILITY: Check run spec version
     // ============================================================
     if (currentRun) {
-      if (requiresNewerWorld(currentRun.specVersion)) {
-        throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_CURRENT);
+      if ((currentRun.specVersion ?? 0) > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+        throw new RunNotSupportedError(
+          currentRun.specVersion ?? 0,
+          SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        );
       }
 
       // Route on the pre-slot boundary, not the legacy one: v4 stamped spec
@@ -2440,6 +2550,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           eventsIndexKey(effectiveRunId),
           eventsByCorrelationKey(effectiveRunId, data.correlationId),
           ...terminalStatusKeys(),
+          inBandFenceKey(effectiveRunId),
         ],
         [
           stringify(newStep),
@@ -2451,6 +2562,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           '',
           '',
           effectiveRunId,
+          fence,
         ],
       );
 
@@ -2579,6 +2691,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             eventsIndexKey(effectiveRunId),
             eventsByCorrelationKey(effectiveRunId, data.correlationId),
             ...ownerKeys,
+            inBandFenceKey(effectiveRunId),
           ],
           [
             stringify(storedHook(createdHook)),
@@ -2593,6 +2706,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             disposal ? stringify(disposal) : '',
             eventKeyPrefix(ownerRunId),
             nowMs.toString(),
+            fence,
           ],
         );
         if (result[0] === 3) continue;
@@ -2647,6 +2761,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           waitsIndexKey(effectiveRunId),
           eventsIndexKey(effectiveRunId),
           eventsByCorrelationKey(effectiveRunId, data.correlationId),
+          inBandFenceKey(effectiveRunId),
         ],
         [
           stringify(newWait),
@@ -2655,6 +2770,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           stringify(event),
           placeholder,
           eventKeyPrefix(effectiveRunId),
+          fence,
         ],
       );
 
@@ -2666,6 +2782,17 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       wait = WaitSchema.parse(compact(newWait));
       const parsed = EventSchema.parse(storedEvent);
       return { event: resolveEventData(parsed, resolveData), wait };
+    }
+
+    if (
+      data.eventType === 'wait_completed' &&
+      (currentRun?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR &&
+      params?.inBand !== true
+    ) {
+      throw new WorkflowWorldError('Only the run orchestrator can complete this wait', {
+        status: 409,
+        code: 'wait-completion-in-band-only',
+      });
     }
 
     // Handle wait_completed event: transition wait + event atomically,
@@ -2709,6 +2836,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             eventsIndexKey(effectiveRunId),
             eventsByCorrelationKey(effectiveRunId, data.correlationId),
             runKey(effectiveRunId),
+            inBandFenceKey(effectiveRunId),
           ],
           [
             existingRead.digest,
@@ -2716,6 +2844,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             stringify(event),
             placeholder,
             eventKeyPrefix(effectiveRunId),
+            fence,
           ],
         );
 
@@ -2803,6 +2932,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           throw new WorkflowRunNotFoundError(effectiveRunId);
         }
         if (existing.value.status === 'running') {
+          await assertInBandCurrent(effectiveRunId, fence);
           const parsed = WorkflowRunSchema.parse(compact(existing.value));
           if (params?.skipPreload) {
             return {
@@ -2843,6 +2973,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             newStatus: 'running',
             now,
             event: eventBody,
+            fence,
           })) ?? undefined;
         if (committedEvent) {
           run = WorkflowRunSchema.parse(compact(updatedRun));
@@ -2864,6 +2995,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         'completed',
         now,
         eventBody,
+        fence,
         () => ({
           output: eventData?.output,
           error: undefined,
@@ -2881,6 +3013,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         'failed',
         now,
         eventBody,
+        fence,
         () => ({
           output: undefined,
           error: eventData.error,
@@ -2897,6 +3030,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         'cancelled',
         now,
         eventBody,
+        fence,
         () => ({
           output: undefined,
           error: undefined,
@@ -2948,6 +3082,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             data.correlationId
               ? eventsByCorrelationKey(effectiveRunId, data.correlationId)
               : '__unused__',
+            inBandFenceKey(effectiveRunId),
           ],
           [
             existing.digest,
@@ -2957,6 +3092,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             eventKeyPrefix(effectiveRunId),
             data.correlationId ? '1' : '0',
             dedupByCorrelation ? '1' : '0',
+            fence,
           ],
         );
         if (result[0] === -1) {
@@ -3010,9 +3146,11 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           correlationId: stepId,
           eventData: { stepName: lazyData.stepName, input: lazyData.input },
         };
-        // The input lives on step_created alone; replay reads it there.
+        // The input lives on step_created alone; replay reads it there. A
+        // spec 9 run logs only the step_started, which keeps the input.
+        const creationOnStart = (currentRun?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR;
         const { input: _lazyInput, ...startedData } = data.eventData ?? {};
-        const startedEvent = { ...eventBody, eventData: startedData };
+        const startedEvent = creationOnStart ? eventBody : { ...eventBody, eventData: startedData };
         const startedPlaceholder = eventIdPlaceholder();
         const result = await redis.eval<string[], [number, unknown, string, string]>(
           LUA_CREATE_STEP_WITH_EVENT,
@@ -3022,17 +3160,21 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             eventsIndexKey(effectiveRunId),
             eventsByCorrelationKey(effectiveRunId, stepId),
             ...terminalStatusKeys(),
+            inBandFenceKey(effectiveRunId),
           ],
           [
             stringify(newStep),
             stepId,
             now.getTime().toString(),
-            stringify(stepCreatedEvent),
+            stringify(
+              creationOnStart ? { ...startedEvent, eventId: placeholder } : stepCreatedEvent,
+            ),
             placeholder,
             eventKeyPrefix(effectiveRunId),
-            stringify({ ...startedEvent, eventId: startedPlaceholder }),
+            creationOnStart ? '' : stringify({ ...startedEvent, eventId: startedPlaceholder }),
             startedPlaceholder,
             effectiveRunId,
+            fence,
           ],
         );
         if (result[0] === 2) {
@@ -3045,7 +3187,10 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           // to `skipped`, so the loser never runs the step body.
           throw new EntityConflictError(`Step "${stepId}" already created`);
         }
-        committedEvent = { ...startedEvent, eventId: String(result[3]) };
+        committedEvent = {
+          ...startedEvent,
+          eventId: String(creationOnStart ? result[2] : result[3]),
+        };
         step = StepSchema.parse(compact(newStep));
         stepCreatedLazily = true;
       } else {
@@ -3054,7 +3199,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           stepId,
           now,
           eventBody,
-          { refuseIfRunTerminal: true },
+          { refuseIfRunTerminal: true, fence },
           (existing) => {
             // Retry backoff gate: reject early starts so the queue redelivers
             // after the remaining backoff instead of burning retry attempts.
@@ -3087,7 +3232,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         data.correlationId,
         now,
         eventBody,
-        { refuseIfRunTerminal: false },
+        { refuseIfRunTerminal: false, fence },
         () => ({
           status: 'completed' as const,
           output: eventData?.result,
@@ -3105,7 +3250,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         data.correlationId,
         now,
         eventBody,
-        { refuseIfRunTerminal: false },
+        { refuseIfRunTerminal: false, fence },
         () => ({
           status: 'failed' as const,
           error: eventData.error,
@@ -3122,7 +3267,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         data.correlationId,
         now,
         eventBody,
-        { refuseIfRunTerminal: false },
+        { refuseIfRunTerminal: false, fence },
         () => ({
           status: 'pending' as const,
           error: eventData.error,
@@ -3131,20 +3276,19 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       ));
     }
 
-    // Handle hook_disposed event: delete hook entity atomically via Lua
+    // hook_disposed deletes the hook in the script that logs it.
+    let dispose:
+      | { hookKey: string; tokenKey: string; indexKey: string; hookId: string }
+      | undefined;
     if (data.eventType === 'hook_disposed' && data.correlationId) {
       const hookData = await redis.get<string>(hookKey(data.correlationId));
       if (hookData) {
-        const existingHook = parse<Hook>(hookData);
-        await redis.eval<string[], number>(
-          LUA_DISPOSE_HOOK,
-          [
-            hookKey(data.correlationId),
-            hooksByTokenKey(existingHook.token),
-            hooksIndexKey(effectiveRunId),
-          ],
-          [data.correlationId],
-        );
+        dispose = {
+          hookKey: hookKey(data.correlationId),
+          tokenKey: hooksByTokenKey(parse<Hook>(hookData).token),
+          indexKey: hooksIndexKey(effectiveRunId),
+          hookId: data.correlationId,
+        };
       }
     }
 
@@ -3152,11 +3296,13 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     // slot is allocated at the commit, so a terminal event dominates
     // everything already in the log. Hook deliveries originate outside the
     // run and can race a terminal transition past the validation reads, so
-    // the commit re-checks. hook_disposed is not fenced: the disposal above
-    // already destroyed the hook, and core issues it after termination.
+    // the commit re-checks. hook_disposed is not refused on a terminal run:
+    // core issues it after termination.
     const storedEvent =
       committedEvent ??
       (await appendEventAtNextSlot(eventBody, {
+        fence,
+        dispose,
         rejectIfRunTerminal: data.eventType === 'hook_received',
         ...(data.eventType === 'hook_received' && data.correlationId
           ? {
@@ -3202,7 +3348,19 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     data: CreateEventRequest | RunCreatedEventRequest,
     params?: CreateEventParams,
   ): Promise<EventResult> => {
-    const result = await createImpl(runId, data, params);
+    if (
+      params?.inBand &&
+      data.eventType !== 'run_created' &&
+      !(Number.isSafeInteger(params.expectedSeqInBand) && (params.expectedSeqInBand ?? -1) >= 0)
+    ) {
+      throw new WorkflowWorldError(
+        'In-band writes require a run and a nonnegative expected sequence',
+        { status: 400 },
+      );
+    }
+    const result = await createImpl(runId, data, params).catch((err: unknown) =>
+      rethrowSuperseded(runId, err),
+    );
     const resolveData = params?.resolveData ?? 'all';
 
     // Inline-delta optimization: the delta of events strictly after

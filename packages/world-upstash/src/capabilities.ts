@@ -11,4 +11,6 @@ export const capabilities: WorldCapabilities = {
   hookRetention: { active: true },
   // run_created admits the start Hook in the script that creates the run.
   atomicStartHook: { active: true },
+  // Every append script checks and advances the run's in-band count.
+  inBandFence: true,
 };
