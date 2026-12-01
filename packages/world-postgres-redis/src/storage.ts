@@ -207,6 +207,8 @@ interface EventInsertValues {
   eventId: string | SQL<string>;
   eventType: Event['eventType'];
   correlationId?: string | null;
+  resumeId?: string;
+  resumePayloadDigest?: string;
   eventData?: unknown;
   occurredAt?: Date;
   createdAt?: Date;
@@ -438,10 +440,48 @@ async function parseStoredEvents(
     if (result.success) return resolveEventData(result.data, mode);
     if (row.eventData != null || row.eventDataJson != null || !expiredIds.has(row.runId))
       throw result.error;
-    const { eventData: _payload, eventDataJson: _legacy, ...metadata } = row;
+    const {
+      eventData: _payload,
+      eventDataJson: _legacy,
+      resumePayloadDigest: _digest,
+      ...metadata
+    } = row;
     // Event reads permit payload-free events once a run expires.
     return compact(metadata) as Event;
   });
+}
+
+/** Read the canonical delivery while holding the run row lock. */
+async function readCommittedResume(
+  tx: DrizzleOrTx,
+  runId: string,
+  hookId: string,
+  resumeId: string,
+  digest: string | undefined,
+): Promise<Event | undefined> {
+  const { events } = Schema;
+  const [row] = await tx
+    .select()
+    .from(events)
+    .where(and(eq(events.runId, runId), eq(events.resumeId, resumeId)))
+    .limit(1);
+  if (!row) return undefined;
+  if (row.correlationId !== hookId) {
+    throw new EntityConflictError(
+      `hook_received resumeId "${resumeId}" already recorded for a different hook`,
+    );
+  }
+  if (
+    digest !== undefined &&
+    row.resumePayloadDigest !== null &&
+    row.resumePayloadDigest !== digest
+  ) {
+    throw new EntityConflictError(
+      `hook_received resumeId "${resumeId}" already recorded with a different payload`,
+    );
+  }
+  const [event] = await parseStoredEvents(tx, [row], 'all');
+  return event;
 }
 
 function resolveEventData(event: Event, mode: EventsResolveData): Event {
@@ -851,54 +891,58 @@ async function handleLegacyEvent(
     }
     case 'wait_completed':
     case 'hook_received': {
-      const insertLegacyEvent = (tx: DrizzleOrTx) =>
-        tx
-          .insert(Schema.events)
-          .values({
+      return drizzle.transaction(async (tx) => {
+        const [runRow] = await tx
+          .select({ status: Schema.runs.status })
+          .from(Schema.runs)
+          .where(eq(Schema.runs.runId, runId))
+          .limit(1)
+          .for('update');
+        if (!runRow) throw new WorkflowRunNotFoundError(runId);
+        const resumeId = data.eventType === 'hook_received' ? params?.resumeId : undefined;
+        if (resumeId !== undefined) {
+          const committed = await readCommittedResume(
+            tx,
             runId,
-            eventId,
-            correlationId: data.correlationId,
-            eventType: data.eventType,
-            eventData: 'eventData' in data ? data.eventData : undefined,
+            data.correlationId,
+            resumeId,
+            params?.resumePayloadDigest,
+          );
+          if (committed) return { event: resolveEventData(committed, resolveData) };
+        }
+        if (isTerminalWorkflowRunStatus(runRow.status)) {
+          if (data.eventType === 'wait_completed') {
+            throw new EntityConflictError(
+              `Cannot complete wait "${data.correlationId}" on run in terminal state "${runRow.status}"`,
+            );
+          }
+          throw new RunExpiredError(
+            `Workflow run "${runId}" is already in terminal state "${runRow.status}"`,
+          );
+        }
+        const inserted = await insertEventRow(tx, {
+          runId,
+          eventId,
+          correlationId: data.correlationId,
+          eventType: data.eventType,
+          eventData: 'eventData' in data ? data.eventData : undefined,
+          resumeId,
+          resumePayloadDigest: resumeId !== undefined ? params?.resumePayloadDigest : undefined,
+          specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        });
+        if (!inserted) throw new EntityConflictError(`Event ${eventId} could not be created`);
+        const event = EventSchema.parse({
+          ...data,
+          ...compact(inserted),
+          runId,
+          eventId,
+          ...(resumeId !== undefined && {
+            resumeId,
             specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
-          })
-          .returning({ createdAt: Schema.events.createdAt });
-
-      // hook_received and wait_completed guard against a concurrent terminal
-      // transition: FOR UPDATE takes the run row lock, blocking until any
-      // in-flight terminal UPDATE commits, then observes the post-commit
-      // status. A refused hook delivery is RunExpiredError; a refused wait
-      // completion is EntityConflictError, the only refusal core's wakeUpRun
-      // treats as benign rather than folding into an AggregateError.
-      const [insertedEvent] =
-        data.eventType === 'hook_received' || data.eventType === 'wait_completed'
-          ? await drizzle.transaction(async (tx) => {
-              const [runRow] = await tx
-                .select({ status: Schema.runs.status })
-                .from(Schema.runs)
-                .where(eq(Schema.runs.runId, runId))
-                .for('update')
-                .limit(1);
-              if (!runRow) {
-                throw new WorkflowRunNotFoundError(runId);
-              }
-              if (isTerminalWorkflowRunStatus(runRow.status)) {
-                if (data.eventType === 'wait_completed') {
-                  throw new EntityConflictError(
-                    `Cannot complete wait "${data.correlationId}" on run in terminal state "${runRow.status}"`,
-                  );
-                }
-                throw new RunExpiredError(
-                  `Workflow run "${runId}" is already in terminal state "${runRow.status}"`,
-                );
-              }
-              return insertLegacyEvent(tx);
-            }, SLOT_INSERT_TRANSACTION)
-          : await insertLegacyEvent(drizzle);
-
-      const result = { ...data, ...compact(insertedEvent), runId, eventId };
-      const parsed = EventSchema.parse(result);
-      return { event: stripEventDataRefs(parsed, resolveData) };
+          }),
+        });
+        return { event: resolveEventData(event, resolveData) };
+      }, SLOT_INSERT_TRANSACTION);
     }
     default:
       throw new WorkflowWorldError(
@@ -1422,7 +1466,12 @@ export function createEventsStorage(
     // Hook existence pre-check. Unlocked, so it settles only the case where
     // the hook was already gone; ordering against a concurrent disposal is
     // the row locks' job in the hook_disposed / hook_received branches.
-    if (isHookEventRequiringExistence(data.eventType) && data.correlationId) {
+    const resumeId = data.eventType === 'hook_received' ? params?.resumeId : undefined;
+    if (
+      resumeId === undefined &&
+      isHookEventRequiringExistence(data.eventType) &&
+      data.correlationId
+    ) {
       const [existingHook] = await db
         .select({ hookId: Schema.hooks.hookId })
         .from(Schema.hooks)
@@ -1470,6 +1519,7 @@ export function createEventsStorage(
     }
 
     let value: { createdAt: Date; occurredAt?: Date | null } | undefined;
+    let committedResume: Event | undefined;
 
     // Handle run_created: create the run entity, open the slot counter and
     // append the first event in ONE transaction, so a crash cannot leave a
@@ -2115,6 +2165,19 @@ export function createEventsStorage(
         if (!runRow) {
           throw new WorkflowRunNotFoundError(effectiveRunId);
         }
+        if (resumeId !== undefined) {
+          committedResume = await readCommittedResume(
+            tx,
+            effectiveRunId,
+            data.correlationId,
+            resumeId,
+            params?.resumePayloadDigest,
+          );
+          if (committedResume) {
+            eventId = committedResume.eventId;
+            return committedResume;
+          }
+        }
         if (isTerminalWorkflowRunStatus(runRow.status)) {
           throw new RunExpiredError(
             `Workflow run "${effectiveRunId}" is already in terminal state "${runRow.status}"`,
@@ -2146,6 +2209,8 @@ export function createEventsStorage(
           correlationId: data.correlationId,
           eventType: data.eventType,
           eventData: storedEventData,
+          resumeId,
+          resumePayloadDigest: resumeId !== undefined ? params?.resumePayloadDigest : undefined,
           occurredAt: params?.occurredAt,
           specVersion: effectiveSpecVersion,
         });
@@ -2370,8 +2435,9 @@ export function createEventsStorage(
       runId: effectiveRunId,
       eventId,
       eventData: storedEventData,
+      ...(resumeId !== undefined && { resumeId }),
     };
-    const parsed = EventSchema.parse(result);
+    const parsed = committedResume ?? EventSchema.parse(result);
 
     // The skipped-slot report and the inline delta share events/cursor/
     // hasMore. The delta wins: the skipped slots all sit above the cursor,

@@ -32,6 +32,7 @@ const MIGRATION_FILES = [
   '0011_stream_write_locks.sql',
   '0012_snapshots.sql',
   '0013_rate_limits.sql',
+  '0014_hook_resume_dedup.sql',
 ];
 
 // Files that must run OUTSIDE a transaction, statement by statement: 0006

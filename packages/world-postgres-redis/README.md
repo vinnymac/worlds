@@ -226,6 +226,17 @@ the workers. Runs already using slot-numbered events can continue on the shared
 queue. Drain active runs with legacy ULID event IDs on their previous release
 before switching shared workers to v5.
 
+Migration `0014_hook_resume_dedup` adds nullable resume metadata and
+enforces uniqueness on `(run_id, resume_id)`. Apply it before deploying this
+release. Upgrade every hook producer and queue consumer that can write to the
+same run log before relying on deduplication. Existing events need no backfill.
+
+A keyed `hook_received` retry returns the original event even if the hook has
+since been disposed or the run has finished. Reusing the key for a different hook
+or with a conflicting payload digest returns an entity conflict. The SDK v5
+`createBatch` API has no resume key, so batched hook deliveries each append an
+event.
+
 The world mints spec 10 by default. Keep `WORKFLOW_SPEC_VERSION=8` until all
 workers have upgraded. Once a spec 9 or 10 run exists, every worker that handles it
 must support that spec. Run data can be cleared on finish with
