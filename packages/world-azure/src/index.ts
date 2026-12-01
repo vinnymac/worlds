@@ -3,8 +3,8 @@ import { CosmosClient as CosmosClientClass } from '@azure/cosmos';
 import type { ServiceBusClient } from '@azure/service-bus';
 import { ServiceBusClient as ServiceBusClientClass } from '@azure/service-bus';
 import type { World } from '@workflow/world';
-import { mintedSpecVersion } from '@workflow/world';
 import { createQueue } from './queue.js';
+import { resolveMintedSpecVersion } from './spec-version.js';
 import { createStorage } from './storage.js';
 import { createStreamer } from './streamer.js';
 import https from 'https';
@@ -65,6 +65,9 @@ async function ensureInfrastructure(
 export function createAzureWorld(
   config: AzureWorldConfig = {},
 ): World & { start(): Promise<void>; close(): Promise<void> } {
+  // Refuses a forced spec this world cannot honour before any client is built.
+  const specVersion = resolveMintedSpecVersion({});
+
   const databaseName = config.databaseName || process.env.COSMOS_DATABASE || 'workflow';
   const queueName = config.queueName || process.env.SERVICE_BUS_QUEUE || 'workflow-queue';
   const deploymentId = config.deploymentId || process.env.WORKFLOW_DEPLOYMENT_ID || 'azure-default';
@@ -176,7 +179,7 @@ export function createAzureWorld(
     // Event ids are slot-numbered and allocated at the commit (the batch
     // Create of the slot-keyed document), so this World is current-spec
     // compliant by construction: no pre-assigned positions, no noop sealing.
-    specVersion: mintedSpecVersion(),
+    specVersion,
 
     // Not declared: hookForceClaim (the token claim and the run log live in
     // different containers, so no single batch makes the takeover atomic),
