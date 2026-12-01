@@ -6,6 +6,7 @@ import type { Queue, QueueOptions } from '@workflow/world';
 import { MessageId, type QueuePayload, type ValidQueueName } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
 import { parse, stringify } from '@fantasticfour/shared';
+import { refuseUnauthenticated, registerQueueAuthKey, resolveQueueAuthKey } from './queue-auth.js';
 
 interface ServiceBusConfig {
   client?: ServiceBusClient;
@@ -30,6 +31,11 @@ interface ServiceBusConfig {
   maxAttempts?: number;
   /** Base backoff delay (ms) for test pump retries. Default: 1000 */
   backoffDelayMs?: number;
+  /**
+   * Shared delivery key sent as a message application property and checked on
+   * receipt. Required in production; defaults to `WORKFLOW_QUEUE_AUTH_KEY`.
+   */
+  queueAuthKey?: string;
 }
 
 interface PumpEnvelope {
@@ -221,6 +227,11 @@ export function createQueue(config: ServiceBusConfig): Queue & {
   // factory, and start() can never disagree about which transport is active.
   const isTest = process.env.VITEST === 'true' || process.env.NODE_ENV === 'test' || !client;
 
+  // Service Bus delivers from outside the process, so production shares one
+  // key through the environment instead of the per-process random key.
+  const productionAuthKey = isTest ? undefined : resolveQueueAuthKey(config.queueAuthKey);
+  const unregisterAuthKey = productionAuthKey ? registerQueueAuthKey(productionAuthKey) : undefined;
+
   let sender: ServiceBusSender | undefined;
   if (client && !isTest) {
     sender = client.createSender(queueName);
@@ -258,6 +269,9 @@ export function createQueue(config: ServiceBusConfig): Queue & {
       applicationProperties: {
         queueName: name,
         deploymentId,
+        // The trigger glue forwards this property as the request header of
+        // the same name.
+        ...(productionAuthKey && { [QUEUE_AUTH_HEADER]: productionAuthKey }),
       },
     });
 
@@ -306,6 +320,10 @@ export function createQueue(config: ServiceBusConfig): Queue & {
 
     // Production: Service Bus delivery wire format.
     return async (req: Request) => {
+      if (productionAuthKey) {
+        const refusal = refuseUnauthenticated(req, productionAuthKey);
+        if (refusal) return refusal;
+      }
       try {
         const url = new URL(req.url);
         const receivedQueueName = url.pathname.split('/').pop() as ValidQueueName;
@@ -350,10 +368,10 @@ export function createQueue(config: ServiceBusConfig): Queue & {
   };
 
   return {
-    // The test pump delivers over loopback with the app's queue key. In
-    // production Service Bus pushes through the host's own trigger glue, which
-    // cannot carry the key, so route protection belongs to that platform.
-    queueAuthMode: isTest ? 'loopback' : 'skip',
+    // Test: the pump delivers over loopback with the process key. Production:
+    // every message carries the shared WORKFLOW_QUEUE_AUTH_KEY, which the
+    // runtime checks through the key source registered above.
+    queueAuthMode: 'loopback',
 
     async queue(name, message, opts) {
       if (isTest) {
@@ -419,6 +437,7 @@ export function createQueue(config: ServiceBusConfig): Queue & {
 
     async close() {
       testPump.stop();
+      unregisterAuthKey?.();
       if (sender) {
         await sender.close();
       }
