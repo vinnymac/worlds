@@ -345,8 +345,8 @@ describe('QStash queue', () => {
       await queue.queue(QUEUE_NAME, {
         runId: 'wrun_1',
         runSpecVersion: 9,
-      } as unknown as QueuePayload);
-      const seen: { attempt: number; deliveryCount: number }[] = [];
+      } as QueuePayload);
+      const seen: { attempt: number; deliveryCount?: number }[] = [];
       const answers = [{ timeoutSeconds: 0 }, { timeoutSeconds: 3 }, undefined];
       const httpHandler = queue.createQueueHandler(QUEUE_PREFIX, async (_message, meta) => {
         seen.push({ attempt: meta.attempt, deliveryCount: meta.deliveryCount });
