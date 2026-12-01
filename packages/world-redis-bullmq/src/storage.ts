@@ -978,7 +978,7 @@ const LUA_RUN_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_PURGE_RUN_FN}
   end
   if ARGV[9] ~= '' then
     redis.call('SET', KEYS[1], ARGV[9])
-    purgeRunData(KEYS[7], KEYS[8], ARGV[13], KEYS[4], ARGV[7], KEYS[9], ARGV[14], KEYS[10])
+    purgeRunData(KEYS[7], KEYS[8], ARGV[13], KEYS[4], ARGV[7], KEYS[9], ARGV[14], KEYS[#KEYS - 1])
   end
   return {1, eventId}
 `;
