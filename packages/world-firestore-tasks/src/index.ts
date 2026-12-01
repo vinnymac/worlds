@@ -39,7 +39,7 @@ export function createWorld(
   config: FirestoreTasksWorldConfig = {},
 ): World & { start(): Promise<void>; close(): Promise<void> } {
   // Refuses a forced spec this world cannot honour before any client is built.
-  const specVersion = resolveMintedSpecVersion({});
+  const specVersion = resolveMintedSpecVersion({ inBandFence: true });
 
   // Use provided config or fall back to environment variables
   const projectId =
@@ -114,12 +114,13 @@ export function createWorld(
     // construction (no pre-assigned positions, no noop sealing needed).
     specVersion,
 
-    // Not declared: hookRetention, atomicStartHook, inBandFence and rateLimits.
+    // Not declared: rateLimits.
     // dynamicWorkflowCode is inline only, and every delivery is authenticated.
     capabilities: {
       hookResumeDedup: true,
       hookForceClaim: true,
       hookRetention: { active: true },
+      inBandFence: true,
       atomicStartHook: { active: true },
       dynamicWorkflowCode: true,
     },

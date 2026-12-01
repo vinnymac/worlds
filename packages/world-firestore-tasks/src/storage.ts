@@ -5,6 +5,7 @@ import {
   HookConflictError,
   HookForceClaimedError,
   HookNotFoundError,
+  InBandSupersededError,
   RunExpiredError,
   RunNotSupportedError,
   TooEarlyError,
@@ -48,6 +49,7 @@ import {
   FIRST_EVENT_SLOT,
   getEventDataRefFields,
   HookSchema,
+  IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
   isStartHookId,
   isTerminalStepStatus,
@@ -55,6 +57,7 @@ import {
   purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   slotToEventId,
   START_HOOK_ADMISSION_REJECTED_CODE,
@@ -870,6 +873,24 @@ export function createStorage(
     return stripEventDataRefs(event, mode);
   }
 
+  /** The fence snapshot of a spec 9 run, or undefined for any other. */
+  async function readFenceSnapshot(
+    runId: string,
+  ): Promise<{ seq: number; seqInBand: number } | undefined> {
+    const runSnap = await firestore.collection('workflow_runs').doc(runId).get();
+    const seqInBand: unknown = runSnap.data()?.seqInBand;
+    if (typeof seqInBand !== 'number') return undefined;
+    const top = await firestore
+      .collection('workflow_runs')
+      .doc(runId)
+      .collection('events')
+      .orderBy('eventId', 'desc')
+      .limit(1)
+      .get();
+    const lastId = top.docs[0]?.id;
+    return { seq: lastId ? (eventIdToSlot(lastId) ?? 0) : 0, seqInBand };
+  }
+
   async function listEvents(params: ListEventsParams): Promise<EventListResponse> {
     const { runId } = params;
     params.signal?.throwIfAborted();
@@ -890,6 +911,9 @@ export function createStorage(
       query = query.startAfter(params.pagination.cursor);
     }
 
+    // Count first, then top slot, then the page: every in-band write the
+    // count includes committed with it, so the page that follows holds it.
+    const fenceSnapshot = await readFenceSnapshot(runId);
     const snapshot = await query.get();
     params.signal?.throwIfAborted();
     const all = snapshot.docs;
@@ -901,6 +925,7 @@ export function createStorage(
       cursor: values.at(-1)?.id ?? null,
       hasMore,
       maxEvents: maxEventsPerRun,
+      ...(fenceSnapshot && { snapshot: fenceSnapshot }),
     };
   }
 
@@ -954,6 +979,23 @@ export function createStorage(
     return { ...result, events, cursor: null, hasMore: events.length < span };
   }
 
+  /** The in-band fence a create carries, or undefined for an out-of-band write. */
+  function parseFence(
+    runId: string,
+    eventType: string,
+    params: CreateEventParams | undefined,
+  ): { expected: number } | undefined {
+    if (params?.inBand !== true || eventType === 'run_created') return undefined;
+    const expected = params.expectedSeqInBand;
+    if (expected === undefined || !Number.isSafeInteger(expected) || expected < 0) {
+      throw new WorkflowWorldError(
+        `An in-band write to run ${runId} must carry a nonnegative integer expectedSeqInBand`,
+        { status: 400 },
+      );
+    }
+    return { expected };
+  }
+
   async function createImpl(
     runId: string | null,
     data: RunCreatedEventRequest | CreateEventRequest,
@@ -997,6 +1039,13 @@ export function createStorage(
     const runRef = firestore.collection('workflow_runs').doc(effectiveRunId);
     const eventsCol = runRef.collection('events');
 
+    // run_created opens the count and is never fenced itself.
+    const fence = parseFence(effectiveRunId, data.eventType, params);
+    const occurredAt =
+      params?.inBand === true && params.occurredAt !== undefined
+        ? new Date(params.occurredAt)
+        : undefined;
+
     interface Allocation {
       eventId: string;
       eventRef: FirebaseFirestore.DocumentReference;
@@ -1013,13 +1062,20 @@ export function createStorage(
      */
     interface SlotAllocator {
       allocate(overrides?: Partial<Record<string, unknown>>): Allocation;
+      /** Events this attempt has taken slots for in the run's own log. */
+      readonly allocated: number;
     }
 
     function makeAllocator(committedMaxSlot: number): SlotAllocator {
       let next = committedMaxSlot;
+      let allocated = 0;
       return {
+        get allocated() {
+          return allocated;
+        },
         allocate(overrides) {
           next += 1;
+          allocated += 1;
           const eventId = slotToEventId(next);
           const record: Record<string, unknown> = {
             runId: effectiveRunId,
@@ -1028,7 +1084,8 @@ export function createStorage(
             // EventSchema requires eventData to be an object, default to {}
             eventData: eventData ?? {},
             specVersion: effectiveSpecVersion,
-            createdAt: new Date(),
+            createdAt:
+              occurredAt !== undefined && !Number.isNaN(+occurredAt) ? occurredAt : new Date(),
             ...overrides,
           };
           // Strip eventData from run_started events before storage; the run
@@ -1084,9 +1141,28 @@ export function createStorage(
       for (let attempt = 0; ; attempt++) {
         const baseSlot = await readMaxSlot();
         try {
-          return await firestore.runTransaction(async (tx) => fn(tx, makeAllocator(baseSlot)), {
-            maxAttempts: 1,
-          });
+          return await firestore.runTransaction(
+            async (tx) => {
+              const allocator = makeAllocator(baseSlot);
+              if (!fence) return fn(tx, allocator);
+              // The count is on the run doc, read first and written last in
+              // the same transaction, so of writers holding one count only
+              // the first to commit advances it.
+              const current = (await tx.get(runRef)).data()?.seqInBand;
+              if (typeof current === 'number' && current !== fence.expected) {
+                throw new InBandSupersededError(
+                  `In-band write on run ${effectiveRunId} expected seqInBand ${fence.expected}, but the run is at ${current}. Another orchestrator wrote in-band events this one has not seen; stop writing and redeliver.`,
+                  { seqInBand: current },
+                );
+              }
+              const out = await fn(tx, allocator);
+              if (typeof current === 'number' && allocator.allocated > 0) {
+                tx.update(runRef, { seqInBand: current + 1 });
+              }
+              return out;
+            },
+            { maxAttempts: 1 },
+          );
         } catch (err) {
           if (!isSlotContentionError(err) || attempt >= MAX_CREATE_ATTEMPTS) {
             throw err;
@@ -1192,6 +1268,7 @@ export function createStorage(
             executionContext: runData.executionContext,
             deploymentId: runData.deploymentId,
             attributes,
+            seqInBand: IN_BAND_SEQ_AT_RUN_CREATION,
             ...(runData.encryptionPublicKey !== undefined
               ? { encryptionPublicKey: runData.encryptionPublicKey }
               : {}),
@@ -1340,6 +1417,7 @@ export function createStorage(
                   executionContext: runInput.executionContext,
                   deploymentId: runInput.deploymentId,
                   attributes,
+                  seqInBand: IN_BAND_SEQ_AT_RUN_CREATION + (fence ? 1 : 0),
                   ...(runInput.encryptionPublicKey !== undefined
                     ? { encryptionPublicKey: runInput.encryptionPublicKey }
                     : {}),
@@ -1683,14 +1761,23 @@ export function createStorage(
               }
               const lazyData = eventData as { stepName: string; input: unknown };
               const now = new Date();
-              const created = allocator.allocate({
-                eventType: 'step_created',
-                eventData: { stepName: lazyData.stepName, input: lazyData.input },
-              });
+              // A single-orchestrator run records an inline step's creation on
+              // its step_started alone, which keeps the input.
+              const creationOnStart =
+                Number(runSnap?.data()?.specVersion ?? effectiveSpecVersion) >=
+                SPEC_VERSION_SINGLE_ORCHESTRATOR;
+              const created = creationOnStart
+                ? undefined
+                : allocator.allocate({
+                    eventType: 'step_created',
+                    eventData: { stepName: lazyData.stepName, input: lazyData.input },
+                  });
               // The input belongs on the synthetic step_created; the start
               // keeps only the step name for replay's name check.
               const { input: _input, ...startedData } = eventData ?? {};
-              const started = allocator.allocate({ eventData: startedData });
+              const started = allocator.allocate(
+                creationOnStart ? undefined : { eventData: startedData },
+              );
               const stepDoc: Record<string, unknown> = {
                 runId: effectiveRunId,
                 stepId: correlationId,
@@ -1703,7 +1790,7 @@ export function createStorage(
                 createdAt: now,
                 updatedAt: now,
               };
-              tx.create(created.eventRef, created.record);
+              if (created) tx.create(created.eventRef, created.record);
               tx.create(started.eventRef, started.record);
               tx.create(stepRef, stepDoc);
               return { record: started.record, stepCreated: true };
@@ -2331,6 +2418,16 @@ export function createStorage(
           const runStatus = runSnap.exists
             ? String((runSnap.data() as FirebaseFirestore.DocumentData).status)
             : undefined;
+          // A single-orchestrator run's waits are completed only in-band.
+          if (
+            params?.inBand !== true &&
+            Number(runSnap.data()?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR
+          ) {
+            throw new WorkflowWorldError(
+              "On a single-orchestrator run, wait_completed is written only by the run's orchestrator. Wake the run instead; its orchestrator completes the wait.",
+              { status: 409, code: 'wait-completion-in-band-only' },
+            );
+          }
           const waitDoc = waitSnap.exists
             ? (waitSnap.data() as FirebaseFirestore.DocumentData)
             : undefined;

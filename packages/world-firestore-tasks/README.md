@@ -113,11 +113,21 @@ Declared capabilities:
   `START_HOOK_ADMISSION_REJECTED`. The orphan-staging conformance cases are
   skipped: admission and the run are one commit, so no rowless state exists.
 
+- `inBandFence` (spec 9): each run document holds `seqInBand`, starting at 1.
+  An in-band write reads it in the same transaction as the slot allocation,
+  refuses a mismatch with `InBandSupersededError` (nothing written) and
+  advances it with the events. `events.list` returns `snapshot` (the count,
+  then the top slot) before the page. An in-band write without
+  `expectedSeqInBand` is a 400, `occurredAt` becomes `createdAt`, an
+  out-of-band `wait_completed` on a spec 9 run is a 409, and a lazy
+  `step_started` on one records creation on itself. The world mints spec 9;
+  forcing spec 10 is refused at construction.
+
 Not declared:
 
-| Capability                  | Why                                |
-| --------------------------- | ---------------------------------- |
-| `inBandFence`, `rateLimits` | Spec 9 and 10 are not implemented. |
+| Capability   | Why                         |
+| ------------ | --------------------------- |
+| `rateLimits` | Spec 10 is not implemented. |
 
 ### Queue authentication
 
