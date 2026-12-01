@@ -10,15 +10,17 @@ import {
   createRunsStorage,
   createStepsStorage,
 } from './storage.js';
+import { createEventFeed, type EventFeed } from './event-feed.js';
 import { createStreamer } from './streamer.js';
 
 function createStorage(
   redis: Redis,
   keyPrefix: string,
   specVersion: number,
-  maxEventsPerRun?: number,
+  maxEventsPerRun: number | undefined,
+  feed: EventFeed,
 ): Storage {
-  const config = { redis, keyPrefix, maxEventsPerRun, specVersion };
+  const config = { redis, keyPrefix, maxEventsPerRun, specVersion, feed };
   return {
     runs: createRunsStorage(config),
     events: createEventsStorage(config),
@@ -59,7 +61,8 @@ export function createWorld(
   const keyPrefix = config.keyPrefix || 'workflow:';
 
   const queue = createQueue(redis, config);
-  const storage = createStorage(redis, keyPrefix, specVersion, config.maxEventsPerRun);
+  const feed = createEventFeed(redis);
+  const storage = createStorage(redis, keyPrefix, specVersion, config.maxEventsPerRun, feed);
   const streamer = createStreamer({ redis, keyPrefix });
 
   return {
@@ -76,6 +79,7 @@ export function createWorld(
     async close() {
       await queue.close();
       await streamer.closeStreamer();
+      await feed.close();
       try {
         await redis.quit();
       } catch {
