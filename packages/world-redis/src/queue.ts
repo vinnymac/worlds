@@ -284,6 +284,33 @@ export function createQueue(
     }
   }
 
+  /** Settles like `pending`, or rejects once stop() aborts: ioredis leaves a
+   * command pending forever when disconnect() lands during a reconnect. */
+  function untilStopped<T>(pending: Promise<T>): Promise<T> {
+    const signal = abort.signal;
+    if (signal.aborted) {
+      pending.catch(() => {});
+      return Promise.reject(new Error('Queue stopped'));
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        pending.catch(() => {});
+        reject(new Error('Queue stopped'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      pending.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (error: unknown) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      );
+    });
+  }
+
   const getDeploymentId: Queue['getDeploymentId'] = async () => 'redis';
 
   // Loopback auth: the flow route is an ordinary app route, so deliveries
@@ -429,13 +456,15 @@ export function createQueue(
     item: string,
     envelope: MessageEnvelope,
   ) {
-    await client.eval(
-      LUA_ACK,
-      2,
-      processingKey,
-      idempotencyKeyFor(listKey, envelope.idempotencyKey ?? envelope.messageId),
-      item,
-      envelope.idempotencyKey ? '1' : '0',
+    await untilStopped(
+      client.eval(
+        LUA_ACK,
+        2,
+        processingKey,
+        idempotencyKeyFor(listKey, envelope.idempotencyKey ?? envelope.messageId),
+        item,
+        envelope.idempotencyKey ? '1' : '0',
+      ),
     );
   }
 
@@ -447,14 +476,16 @@ export function createQueue(
     nextPayload: string,
     deliverAtMs: number,
   ) {
-    await client.eval(
-      LUA_DEFER,
-      2,
-      processingKey,
-      delayedKey(listKey),
-      item,
-      nextPayload,
-      Math.round(deliverAtMs).toString(),
+    await untilStopped(
+      client.eval(
+        LUA_DEFER,
+        2,
+        processingKey,
+        delayedKey(listKey),
+        item,
+        nextPayload,
+        Math.round(deliverAtMs).toString(),
+      ),
     );
   }
 
@@ -480,13 +511,9 @@ export function createQueue(
       while (!stopped) {
         let item: string | null;
         try {
-          await workerRedis.set(ownerKey, '1', 'EX', HEARTBEAT_TTL_SECONDS);
-          item = await workerRedis.blmove(
-            listKey,
-            processingKey,
-            'RIGHT',
-            'LEFT',
-            BLOCK_TIMEOUT_SECONDS,
+          await untilStopped(workerRedis.set(ownerKey, '1', 'EX', HEARTBEAT_TTL_SECONDS));
+          item = await untilStopped(
+            workerRedis.blmove(listKey, processingKey, 'RIGHT', 'LEFT', BLOCK_TIMEOUT_SECONDS),
           );
         } catch (error) {
           if (stopped) break;
@@ -502,7 +529,7 @@ export function createQueue(
         } catch (error) {
           console.error(`[world-redis worker] invalid envelope on ${listKey}:`, error);
           // Poison message: drop it from the processing list.
-          await workerRedis.lrem(processingKey, 1, item).catch(() => {});
+          await untilStopped(workerRedis.lrem(processingKey, 1, item)).catch(() => {});
           continue;
         }
 
@@ -667,14 +694,16 @@ export function createQueue(
       try {
         let promoted: unknown;
         do {
-          promoted = await redis.eval(
-            LUA_PROMOTE_DUE,
-            2,
-            delayedKey(listKey),
-            listKey,
-            Date.now().toString(),
-            PROMOTE_BATCH.toString(),
-            channelFor(listKey),
+          promoted = await untilStopped(
+            redis.eval(
+              LUA_PROMOTE_DUE,
+              2,
+              delayedKey(listKey),
+              listKey,
+              Date.now().toString(),
+              PROMOTE_BATCH.toString(),
+              channelFor(listKey),
+            ),
           );
         } while (promoted === PROMOTE_BATCH);
       } catch (error) {
@@ -717,7 +746,7 @@ export function createQueue(
   async function reclaimerLoop() {
     while (!stopped) {
       try {
-        await reclaimOnce();
+        await untilStopped(reclaimOnce());
       } catch (error) {
         if (stopped) return;
         console.error(`[world-redis reclaimer] error on ${listKey}:`, error);
