@@ -40,7 +40,7 @@ export class StreamDO extends DurableObject {
    * Append a chunk. The index is allocated inside the transaction, so
    * concurrent writers can never collide or skip.
    */
-  async writeChunk(data: Uint8Array): Promise<number | null> {
+  async writeChunk(data: Uint8Array): Promise<number | null | 'too-large'> {
     // `null` = stream already closed. Returned as a sentinel rather than
     // thrown: an exception crossing the DO RPC boundary is also reported by
     // workerd as an uncaught rejection, and (as with WorkflowRunDO outcomes)
@@ -52,7 +52,17 @@ export class StreamDO extends DurableObject {
         return null;
       }
       const next = meta.count;
-      await txn.put(chunkKey(next), data);
+      try {
+        await txn.put(chunkKey(next), data);
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          /too (?:large|big)|size limit|SQLITE_TOOBIG/i.test(error.message)
+        ) {
+          return 'too-large' as const;
+        }
+        throw error;
+      }
       await txn.put<StreamMeta>(META_KEY, { count: next + 1, closed: false });
       return next;
     });
@@ -104,6 +114,34 @@ export class StreamDO extends DurableObject {
   /**
    * Register a stream name against this per-run registry instance.
    */
+  async resolveStream(name: string, register: boolean): Promise<'legacy' | 'scoped' | null> {
+    return this.ctx.storage.transaction(async (txn) => {
+      if (await txn.get<boolean>('purged')) return null;
+      const key = STREAM_REGISTRY_PREFIX + name;
+      const value = await txn.get<true | 'scoped'>(key);
+      if (!value && register) await txn.put(key, 'scoped');
+      return value === true ? 'legacy' : 'scoped';
+    });
+  }
+
+  async sealRegistry() {
+    await this.ctx.storage.put('purged', true);
+    const entries = await this.ctx.storage.list<true | 'scoped'>({
+      prefix: STREAM_REGISTRY_PREFIX,
+    });
+    return Array.from(entries, ([key, value]) => ({
+      name: key.slice(STREAM_REGISTRY_PREFIX.length),
+      legacy: value === true,
+    }));
+  }
+
+  async purgeChunks() {
+    await this.ctx.blockConcurrencyWhile(async () => {
+      await this.ctx.storage.deleteAll();
+      await this.ctx.storage.put(META_KEY, { count: 0, closed: true });
+    });
+  }
+
   async registerStream(name: string): Promise<void> {
     await this.ctx.storage.put(`${STREAM_REGISTRY_PREFIX}${name}`, true);
   }

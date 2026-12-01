@@ -154,7 +154,7 @@ describe('audit: LEGACY_RUN_NOT_SUPPORTED coverage across entry points', () => {
     if (!outcome.ok) expect(outcome.code).toBe('LEGACY_RUN_NOT_SUPPORTED');
   });
 
-  it('characterizes the skip-run-validation hole: step_completed on a legacy-spec run with an empty log', async () => {
+  it('refuses a late step_completed on a legacy-spec run with an empty log', async () => {
     // Only reachable if a legacy run kept a per-key step but lost every
     // event, which the v2 migration cannot produce (v1 kept aggregate keys,
     // v2 kept ULID event keys). Documented as theoretical.
@@ -166,11 +166,7 @@ describe('audit: LEGACY_RUN_NOT_SUPPORTED coverage across entry points', () => {
       correlationId: 's1',
       eventData: { result: 1 },
     });
-    // step_completed bypasses the run-level legacy check (skipRunValidation)
-    // and the log-level check passes on an empty log, so the write lands.
-    // Unreachable via the real migration path; if the state ever becomes
-    // reachable this assertion should flip to a LEGACY refusal.
-    expect(outcome.ok).toBe(true);
+    expect(outcome).toMatchObject({ ok: false, code: 'LEGACY_RUN_NOT_SUPPORTED' });
   });
 });
 

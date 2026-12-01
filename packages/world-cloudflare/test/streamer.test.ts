@@ -32,7 +32,9 @@ describe('Streamer (StreamDO RPC integration)', () => {
       await streamer.streams.write('wrun_123', 'test-stream', ' world');
 
       const stub = mockEnv.WORKFLOW_STREAMS.get(
-        mockEnv.WORKFLOW_STREAMS.idFromName('stream:test-stream'),
+        mockEnv.WORKFLOW_STREAMS.idFromName(
+          'scoped-stream:' + JSON.stringify(['wrun_123', 'test-stream']),
+        ),
       );
       const { chunks, tailIndex } = await stub.getChunks({ startIndex: 0, limit: 10 });
       expect(chunks).toHaveLength(2);
@@ -46,7 +48,9 @@ describe('Streamer (StreamDO RPC integration)', () => {
       await streamer.streams.write('wrun_456', 'binary-stream', bytes);
 
       const stub = mockEnv.WORKFLOW_STREAMS.get(
-        mockEnv.WORKFLOW_STREAMS.idFromName('stream:binary-stream'),
+        mockEnv.WORKFLOW_STREAMS.idFromName(
+          'scoped-stream:' + JSON.stringify(['wrun_456', 'binary-stream']),
+        ),
       );
       const { chunks } = await stub.getChunks({ startIndex: 0, limit: 10 });
       expect(Array.from(chunks[0])).toEqual([0, 1, 2, 253, 254, 255]);
@@ -206,6 +210,9 @@ describe('Streamer (StreamDO RPC integration)', () => {
         closeStream: vi.fn(fail),
         getChunks: vi.fn(fail),
         getInfo: vi.fn(fail),
+        resolveStream: async () => 'scoped',
+        sealRegistry: vi.fn(fail),
+        purgeChunks: vi.fn(fail),
         registerStream: vi.fn(fail),
         listStreams: vi.fn(fail),
       };

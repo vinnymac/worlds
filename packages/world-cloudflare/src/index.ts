@@ -11,6 +11,8 @@ export interface CloudflareWorldConfig {
     WORKFLOW_QUEUE: CloudflareQueueConfig['env']['WORKFLOW_QUEUE'];
     WORKFLOW_STREAMS: CloudflareStreamerConfig['env']['WORKFLOW_STREAMS'];
   };
+  /** Use skip only when the queue consumer is the sole caller of the flow handler. */
+  queueAuthMode?: 'loopback' | 'skip';
   deploymentId?: string;
   /** Per-run event ceiling reported on `run_started`
    * (`EventResult.maxEvents`). Defaults to `WORKFLOW_MAX_EVENTS`, then 25,000. */
@@ -41,12 +43,24 @@ export function createWorld(config?: CloudflareWorldConfig): World {
   const deploymentId =
     config?.deploymentId || process.env.CLOUDFLARE_DEPLOYMENT_ID || 'cloudflare-default';
 
+  const db = env.WORKFLOW_DB;
+  const streamer = createStreamer({
+    async isPurged(runId) {
+      const run = await db.get(db.idFromName(runId)).getRun();
+      return !!run?.expiredAt && run.expiredAt.getTime() <= Date.now();
+    },
+    env: {
+      WORKFLOW_STREAMS: env.WORKFLOW_STREAMS,
+    },
+  });
+
   const storage = createStorage({
     env: {
       WORKFLOW_DB: env.WORKFLOW_DB,
       WORKFLOW_INDEX: env.WORKFLOW_INDEX,
     },
     deploymentId,
+    purgeStreams: streamer.purgeStreams,
     maxEventsPerRun: config?.maxEventsPerRun,
   });
 
@@ -58,16 +72,11 @@ export function createWorld(config?: CloudflareWorldConfig): World {
     deploymentId,
   });
 
-  const streamer = createStreamer({
-    env: {
-      WORKFLOW_STREAMS: env.WORKFLOW_STREAMS,
-    },
-  });
-
   return {
     ...storage,
     ...queue,
-    ...streamer,
+    queueAuthMode: config?.queueAuthMode ?? 'loopback',
+    streams: streamer.streams,
     // Event ids are slot-numbered and allocated at the commit inside the DO
     // storage transaction, so this world is current-spec compliant by
     // construction (no pre-assigned positions, no noop sealing needed).

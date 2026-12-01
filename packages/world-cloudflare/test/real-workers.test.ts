@@ -10,6 +10,7 @@ import { eventIdToSlot, SPEC_VERSION_MAX_SUPPORTED } from '@workflow/world';
 import { env } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { ApplyEventOutcome, ApplyEventRequest } from '../src/apply-event.js';
+import { createWorld } from '../src/index.js';
 import { createStreamer } from '../src/streamer.js';
 import type { WorkflowRunDOStub } from '../src/storage.js';
 
@@ -58,6 +59,69 @@ describe('Real Cloudflare Durable Objects', () => {
     // between tests, so each test gets its own DO instance via a unique name.
     runId = `wrun_${crypto.randomUUID()}`;
     stub = getRunStub(runId);
+  });
+
+  it('purges a run with an in-flight step while preserving a namesake stream owned by another run', async () => {
+    const world = createWorld({ env, deploymentId: 'd' });
+    const { run } = await world.events.create(null, {
+      eventType: 'run_created',
+      eventData: {
+        workflowName: 'retention',
+        deploymentId: 'd',
+        input: ['secret'],
+        attributes: { $retention: '0' },
+        allowReservedAttributes: true,
+      },
+    });
+    const id = run!.runId;
+    const { event } = await world.events.create(
+      id,
+      {
+        eventType: 'step_started',
+        correlationId: 's',
+        eventData: { stepName: 's', input: ['secret'] },
+      },
+      { resolveData: 'skip-step-inputs' },
+    );
+    expect(event).not.toHaveProperty('eventData.input');
+    const replay = await world.events.list({ runId: id, resolveData: 'skip-step-inputs' });
+    expect(replay.data[0]).toHaveProperty('eventData.input', ['secret']);
+    expect(replay.data[1]).not.toHaveProperty('eventData.input');
+    await world.streams.write(id, 'output', 'secret');
+    await world.streams.write(runId, 'output', 'other');
+    await Promise.allSettled([
+      world.events.create(id, { eventType: 'run_completed', eventData: { output: 'secret' } }),
+      world.events.create(id, {
+        eventType: 'step_completed',
+        correlationId: 's',
+        eventData: { result: 'late' },
+      }),
+    ]);
+    expect((await world.runs.get(id)).expiredAt).toBeInstanceOf(Date);
+    expect((await world.steps.get(id, 's')).output).toBeUndefined();
+    expect((await world.events.list({ runId: id })).data.every((e) => !('eventData' in e))).toBe(
+      true,
+    );
+    await expect(world.streams.getChunks(id, 'output')).rejects.toThrow('purged');
+    expect((await world.streams.getChunks(runId, 'output')).data).toHaveLength(1);
+    expect((await world.runs.deleteDataMany!({ runIds: [id] })).summary.alreadyDeleted).toBe(1);
+  });
+
+  it('rejects oversized SQLite values without committing a partial event or stream chunk', async () => {
+    const input = new Uint8Array(9 * 1024 * 1024);
+    const request = {
+      runId,
+      data: {
+        eventType: 'run_created' as const,
+        eventData: { deploymentId: 'd', workflowName: 'size', input },
+      },
+    };
+    expect(expectFailure(await stub.applyEvent(request)).code).toBe('VALUE_TOO_LARGE');
+    expect(await stub.getRun()).toBeNull();
+    expect((await stub.listEvents()).data).toHaveLength(0);
+    const stream = env.WORKFLOW_STREAMS.get(env.WORKFLOW_STREAMS.idFromName(runId));
+    expect(await stream.writeChunk(input)).toBe('too-large');
+    expect(await stream.getInfo()).toMatchObject({ tailIndex: -1 });
   });
 
   it('arbitrates concurrent token owners and ignores a stale release', async () => {

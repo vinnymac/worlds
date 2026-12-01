@@ -12,13 +12,13 @@ import type { CloudflareStorageConfig } from './storage.js';
 import type { AttributeChange, Event, Hook, Step, WorkflowRun } from '@workflow/world';
 import {
   applyAttributeChanges,
-  requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   validateAttributeChanges,
   WorkflowRunSchema,
 } from '@workflow/world';
 import {
   applyEvent,
+  purgeRunData,
   type ApplyEventOutcome,
   type ApplyEventRequest,
   EVENT_KEY_PREFIX,
@@ -126,6 +126,19 @@ class MockWorkflowRunDOStub {
     return this.serialize(() => tokenCoordinator(this.store, this.env, token).owner());
   }
 
+  async pendingHookReleases() {
+    return Array.from(
+      (await this.store.list<{ hookId: string; token: string }>({ prefix: 'release:' })).values(),
+    );
+  }
+  async finishHookRelease(hookId: string) {
+    await this.store.delete('release:' + hookId);
+  }
+
+  async purgeData(runId: string) {
+    return this.serialize(() => purgeRunData(this.store, runId, new Date()));
+  }
+
   async applyEvent(request: ApplyEventRequest): Promise<ApplyEventOutcome> {
     return this.serialize(() => applyEvent(this.store, { ...request, now: new Date() }));
   }
@@ -146,7 +159,7 @@ class MockWorkflowRunDOStub {
       return { ok: false, code: 'RUN_NOT_FOUND', message: 'Run not found' };
     }
     // Mirrors WorkflowRunDO.setAttributes: refuse newer-spec runs.
-    if (run.specVersion !== undefined && requiresNewerWorld(run.specVersion)) {
+    if (run.specVersion !== undefined && run.specVersion > SPEC_VERSION_CURRENT) {
       return {
         ok: false,
         code: 'RUN_NOT_SUPPORTED',
@@ -182,6 +195,10 @@ class MockWorkflowRunDOStub {
     return run ?? null;
   }
 
+  async getHook(hookId: string): Promise<Hook | null> {
+    return (await this.store.get<Hook>(HOOK_KEY_PREFIX + hookId)) ?? null;
+  }
+
   async getStep(stepId: string): Promise<Step | null> {
     const step = await this.store.get<Step>(`${STEP_KEY_PREFIX}${stepId}`);
     return step ?? null;
@@ -201,7 +218,7 @@ class MockWorkflowRunDOStub {
       this.store,
       EVENT_KEY_PREFIX,
       {
-        limit: params?.limit ?? 100,
+        limit: params?.limit,
         cursor: params?.cursor,
         sortOrder: params?.sortOrder ?? 'asc',
       },
@@ -338,6 +355,21 @@ class MockStreamDOStub {
 
   async getInfo(): Promise<{ tailIndex: number; done: boolean }> {
     return { tailIndex: this.chunks.length - 1, done: this.closed };
+  }
+
+  private purged = false;
+  async resolveStream(name: string, register: boolean): Promise<'scoped' | null> {
+    if (this.purged) return null;
+    if (register) this.registry.add(name);
+    return 'scoped';
+  }
+  async sealRegistry() {
+    this.purged = true;
+    return Array.from(this.registry, (name) => ({ name, legacy: false }));
+  }
+  async purgeChunks() {
+    this.chunks = [];
+    this.closed = true;
   }
 
   async registerStream(name: string): Promise<void> {

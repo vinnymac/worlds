@@ -61,6 +61,75 @@ describe('Storage (Cloudflare Durable Objects integration)', () => {
     return result.run!;
   }
 
+  it('purges user payloads at finish and refuses a late step result', async () => {
+    const { run } = await storage.events.create(null, {
+      eventType: 'run_created',
+      eventData: {
+        workflowName: 'purged',
+        deploymentId: 'd',
+        input: ['secret'],
+        attributes: { $retention: '0' },
+        allowReservedAttributes: true,
+      },
+    });
+    const id = run!.runId;
+    await storage.events.create(id, {
+      eventType: 'step_started',
+      correlationId: 'step',
+      eventData: { stepName: 's', input: ['secret'] },
+    });
+    await storage.events.create(id, {
+      eventType: 'run_completed',
+      eventData: { output: 'secret' },
+    });
+    await expect(
+      storage.events.create(id, {
+        eventType: 'step_completed',
+        correlationId: 'step',
+        eventData: { result: 'late' },
+      }),
+    ).rejects.toMatchObject({ name: 'RunExpiredError' });
+    const row = await storage.runs.get(id);
+    expect(row.expiredAt).toBeInstanceOf(Date);
+    expect(row.output).toBeUndefined();
+    expect(row.input).toBeUndefined();
+    expect((await storage.steps.get(id, 'step')).input).toBeUndefined();
+    expect(
+      (await storage.events.list({ runId: id })).data.every((event) => !('eventData' in event)),
+    ).toBe(true);
+  });
+
+  it('omits step inputs during replay and filters by multiple run statuses', async () => {
+    const result = await storage.events.create(null, {
+      eventType: 'run_created',
+      eventData: { workflowName: 'status-array', deploymentId: 'd', input: ['run input'] },
+    });
+    const runId = result.run!.runId;
+    const step = await storage.events.create(
+      runId,
+      {
+        eventType: 'step_created',
+        correlationId: 's',
+        eventData: { stepName: 's', input: ['secret'] },
+      },
+      { resolveData: 'skip-step-inputs' },
+    );
+    expect(
+      step.event && ('eventData' in step.event ? step.event.eventData : {}),
+    ).not.toHaveProperty('input');
+    const page = await storage.events.list({ runId, resolveData: 'skip-step-inputs' });
+    expect(page.data[0]).toHaveProperty('eventData.input', ['run input']);
+    expect(page.data[1]).not.toHaveProperty('eventData.input');
+    expect((await storage.runs.list({ status: [], workflowName: 'status-array' })).data).toEqual(
+      [],
+    );
+    expect(
+      (
+        await storage.runs.list({ status: ['running', 'pending'], workflowName: 'status-array' })
+      ).data.map((r) => r.runId),
+    ).toContain(runId);
+  });
+
   describe('runs', () => {
     describe('create via events', () => {
       it('should create a new workflow run via run_created event', async () => {

@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { EntityConflictError, RunExpiredError, WorkflowWorldError } from '@workflow/errors';
-import { createWorkflowUrl } from '@workflow/utils';
+import { createWorkflowUrl, getQueueAuthKey, QUEUE_AUTH_HEADER } from '@workflow/utils';
 import { MessageId, type Queue, type QueuePayload, type ValidQueueName } from '@workflow/world';
 import { parse, stringify } from '@fantasticfour/shared';
 import { monotonicFactory } from 'ulid';
@@ -131,6 +131,8 @@ interface QueueEnvelope {
 }
 
 interface PumpEnvelope {
+  deliveryCount: number;
+  createdAt: number;
   messageId: string;
   queueName: ValidQueueName;
   attempt: number;
@@ -196,6 +198,9 @@ function createTestPump(config: CloudflareQueueConfig) {
         'x-vqs-queue-name': envelope.queueName,
         'x-vqs-message-id': envelope.messageId,
         'x-vqs-message-attempt': String(envelope.attempt),
+        [QUEUE_AUTH_HEADER]: getQueueAuthKey(),
+        'x-vqs-created-at': String(envelope.createdAt),
+        'x-vqs-delivery-count': String(envelope.deliveryCount),
       },
       body: stringify(envelope.message),
       signal: AbortSignal.timeout(httpTimeoutMs),
@@ -218,13 +223,19 @@ function createTestPump(config: CloudflareQueueConfig) {
       const timeoutSeconds = (parsed as { timeoutSeconds?: number } | null)?.timeoutSeconds;
       if (typeof timeoutSeconds === 'number') {
         // Same message re-delivered later: the idempotency key stays claimed.
-        void delay(timeoutSeconds * 1000).then(() => enqueue(pathname, envelope));
+        void delay(timeoutSeconds * 1000).then(() =>
+          enqueue(pathname, { ...envelope, deliveryCount: envelope.deliveryCount + 1 }),
+        );
         return;
       }
     }
 
     if (envelope.attempt < maxAttempts) {
-      const next: PumpEnvelope = { ...envelope, attempt: envelope.attempt + 1 };
+      const next: PumpEnvelope = {
+        ...envelope,
+        attempt: envelope.attempt + 1,
+        deliveryCount: envelope.deliveryCount + 1,
+      };
       const backoff = baseBackoffMs * 2 ** (next.attempt - 1);
       void delay(backoff).then(() => enqueue(pathname, next));
     } else {
@@ -335,6 +346,8 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
             messageId,
             queueName,
             attempt: 1,
+            deliveryCount: 1,
+            createdAt: Date.now(),
             message,
             idempotencyKey: opts?.idempotencyKey,
           },
@@ -381,6 +394,11 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
             const body = parse<unknown>(await req.text());
             const result = await handler(body, {
               attempt,
+              deliveryCount: Number(req.headers.get('x-vqs-delivery-count') ?? attempt),
+              createdAt: req.headers.has('x-vqs-created-at')
+                ? new Date(Number(req.headers.get('x-vqs-created-at')))
+                : undefined,
+              invocationStartedAt: Date.now(),
               queueName: reqQueueName,
               messageId: reqMessageId,
             });

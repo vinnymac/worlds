@@ -4,13 +4,13 @@ import { DurableObject } from 'cloudflare:workers';
 import type { AttributeChange, Event, Hook, Step, WorkflowRun } from '@workflow/world';
 import {
   applyAttributeChanges,
-  requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   validateAttributeChanges,
   WorkflowRunSchema,
 } from '@workflow/world';
 import {
   applyEvent,
+  purgeRunData,
   type ApplyEventOutcome,
   type ApplyEventRequest,
   EVENT_KEY_PREFIX,
@@ -79,10 +79,27 @@ async function ensureSchemaUpToDate(storage: DurableObjectStorage): Promise<void
  * shared with the test mocks. No casts: the methods line up structurally,
  * this just pins the subset we rely on.
  */
+class ValueSizeError extends RangeError {}
+
 function storeFrom(storage: DurableObjectStorage | DurableObjectTransaction): EventStore {
   return {
     get: (key) => storage.get(key),
-    put: (key, value) => storage.put(key, value),
+    put: async (key, value) => {
+      try {
+        await storage.put(key, value);
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          /too (?:large|big)|size limit|SQLITE_TOOBIG/i.test(error.message)
+        ) {
+          throw new ValueSizeError(
+            `Durable Object SQLite value exceeds the storage limit for ${key}`,
+            { cause: error },
+          );
+        }
+        throw error;
+      }
+    },
     delete: (key) => storage.delete(key),
     list: (options) => storage.list(options),
   };
@@ -141,11 +158,32 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
     );
   }
 
+  async pendingHookReleases() {
+    return Array.from(
+      (
+        await this.ctx.storage.list<{ hookId: string; token: string }>({ prefix: 'release:' })
+      ).values(),
+    );
+  }
+  async finishHookRelease(hookId: string) {
+    await this.ctx.storage.delete('release:' + hookId);
+  }
+
+  async purgeData(runId: string) {
+    return this.ctx.storage.transaction((txn) => purgeRunData(storeFrom(txn), runId, new Date()));
+  }
+
   async applyEvent(request: ApplyEventRequest): Promise<ApplyEventOutcome> {
     await this.ensureSchema();
-    return await this.ctx.storage.transaction(async (txn) =>
-      applyEvent(storeFrom(txn), { ...request, now: new Date() }),
-    );
+    try {
+      return await this.ctx.storage.transaction(async (txn) =>
+        applyEvent(storeFrom(txn), { ...request, now: new Date() }),
+      );
+    } catch (error) {
+      if (error instanceof ValueSizeError)
+        return { ok: false, code: 'VALUE_TOO_LARGE', message: error.message };
+      throw error;
+    }
   }
 
   /**
@@ -165,7 +203,7 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
       }
       // Same newer-spec refusal as applyEvent: this world must not mutate a
       // run it cannot fully read.
-      if (run.specVersion !== undefined && requiresNewerWorld(run.specVersion)) {
+      if (run.specVersion !== undefined && run.specVersion > SPEC_VERSION_CURRENT) {
         return {
           ok: false as const,
           code: 'RUN_NOT_SUPPORTED' as const,
@@ -209,6 +247,10 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
   /**
    * Get a specific step
    */
+  async getHook(hookId: string): Promise<Hook | null> {
+    return (await this.ctx.storage.get<Hook>(HOOK_KEY_PREFIX + hookId)) ?? null;
+  }
+
   async getStep(stepId: string): Promise<Step | null> {
     await this.ensureSchema();
     const step = await this.ctx.storage.get<Step>(`${STEP_KEY_PREFIX}${stepId}`);
@@ -254,7 +296,7 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
       storeFrom(this.ctx.storage),
       EVENT_KEY_PREFIX,
       {
-        limit: params?.limit ?? 100,
+        limit: params?.limit,
         cursor: params?.cursor,
         sortOrder: params?.sortOrder ?? 'asc',
       },
