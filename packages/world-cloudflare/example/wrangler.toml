@@ -39,6 +39,8 @@ id = "preview_id" # Replace with actual KV namespace ID in production
 binding = "WORKER_VERSION"
 
 [vars]
+# During a rolling upgrade, uncomment until older consumers drain.
+# WORKFLOW_SPEC_VERSION = "8"
 WORKFLOW_VM = "quickjs"
 WORKFLOW_COMPRESSION_CODEC = "gzip"
 

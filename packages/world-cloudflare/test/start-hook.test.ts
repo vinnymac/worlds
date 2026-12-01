@@ -20,6 +20,7 @@ atomicStartHookConformance({
     }
   },
   retentionReadsAdvanceClock: true,
+  // Accepted candidates and their run rows commit in the same transaction.
   async stageUnacknowledgedClaim(runId, token) {
     const stub = env.WORKFLOW_DB.get(env.WORKFLOW_DB.idFromName(runId));
     const apply = vi
