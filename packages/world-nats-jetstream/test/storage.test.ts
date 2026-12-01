@@ -49,7 +49,65 @@ describe('Storage (NATS JetStream integration)', () => {
   });
   describeStorageContract(() => world);
 
-  it('refuses rate events without consuming a slot', async () => {
+  it('recovers a rate receipt before another run reserves the same key', async () => {
+    const makeRun = async () =>
+      (
+        await world.events.create(null, {
+          eventType: 'run_created',
+          specVersion: 10,
+          eventData: { workflowName: 'rate', deploymentId: 'd', input: [] },
+        })
+      ).run!.runId;
+    const a = await makeRun();
+    const b = await makeRun();
+    const key = '$tenant.' + a;
+    const call = (correlationId: string) => ({
+      eventType: 'rate_created' as const,
+      correlationId,
+      eventData: {
+        key,
+        limit: 1,
+        periodMs: 60_000,
+        allowReservedKey: true as const,
+        expiresAt: new Date(Date.now() + 90000),
+      },
+    });
+    const options = { inBand: true, expectedSeqInBand: 1 };
+    const update = Bucket.prototype.update;
+    const fault = vi.spyOn(Bucket.prototype, 'update').mockImplementation(function (
+      this: Bucket,
+      ...args
+    ) {
+      if (this.bucket === 'test_events' && args[0].startsWith(a + '.'))
+        throw new Error('receipt copy interrupted');
+      return update.apply(this, args);
+    });
+    try {
+      await expect(world.events.create(a, call('first'), options)).rejects.toThrow(
+        'receipt copy interrupted',
+      );
+    } finally {
+      fault.mockRestore();
+    }
+    const next = await peer.events.create(b, call('second'), options);
+    expect(next.event).toMatchObject({ eventType: 'rate_created', eventData: { key } });
+    expect(next.event).not.toHaveProperty('eventData.allowReservedKey');
+    const history = await peer.events.list({ runId: a });
+    expect(history.data.map((e) => e.eventType)).toEqual(['run_created', 'rate_acquired']);
+    expect(history.snapshot).toEqual({ seq: 2, seqInBand: 2 });
+    await expect(world.events.create(a, call('stale'), options)).rejects.toMatchObject({
+      name: 'InBandSupersededError',
+    });
+    await expect(
+      peer.events.create(
+        b,
+        { eventType: 'rate_acquired', correlationId: 'second', eventData: { createdSlot: 2 } },
+        { inBand: true, expectedSeqInBand: 2 },
+      ),
+    ).rejects.toMatchObject({ name: 'TooEarlyError' });
+  });
+
+  it('refuses out-of-band rate events without consuming a slot', async () => {
     const created = await world.events.create(null, {
       eventType: 'run_created',
       eventData: { deploymentId: 'deployment', workflowName: 'rate', input: [] },

@@ -1,3 +1,4 @@
+import { finishRate, planRate, type RateIntent } from './rate.js';
 import { projectRun, projectStep } from './projections.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
@@ -63,6 +64,7 @@ import {
   mintedSpecVersion,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  SPEC_VERSION_RATE_LIMITS,
   StepSchema,
   stripEventDataRefs,
   validateAttributeChanges,
@@ -321,6 +323,7 @@ export interface StoredEventShape {
   hookClaim?: string;
   seqInBand?: number;
   following?: StoredEventShape;
+  rateIntent?: RateIntent;
   eventType: string;
   runId: string;
   eventId: string;
@@ -537,11 +540,8 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
     const result = await casMutate<WorkflowRun>(runsBucket, runId, (existing) => {
       // Same newer-spec refusal as the event path: this world must not
       // mutate a run it cannot fully read.
-      if (
-        existing.specVersion !== undefined &&
-        existing.specVersion > SPEC_VERSION_SINGLE_ORCHESTRATOR
-      ) {
-        throw new RunNotSupportedError(existing.specVersion, SPEC_VERSION_SINGLE_ORCHESTRATOR);
+      if (existing.specVersion !== undefined && existing.specVersion > SPEC_VERSION_RATE_LIMITS) {
+        throw new RunNotSupportedError(existing.specVersion, SPEC_VERSION_RATE_LIMITS);
       }
       const currentAttributes = existing.attributes ?? {};
       validateAttributeChanges(changes, {
@@ -1095,6 +1095,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
   // the attr_set dedup claims.
   let creationClaimsBucket: KV;
   let projectionsBucket: KV;
+  let ratesBucket: KV;
 
   // Memoized: a caller arriving mid-init must wait for every bucket, not
   // skip init because the first bucket variable is already assigned.
@@ -1133,6 +1134,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       eventCountsBucket = await new Kvm(jetstream).create(`${keyPrefix}event_counts`, {
         history: 1,
       });
+      ratesBucket = await new Kvm(jetstream).create(keyPrefix + 'rates', { history: 1 });
       projectionsBucket = await new Kvm(jetstream).create(keyPrefix + 'projections', {
         history: 1,
       });
@@ -1214,7 +1216,13 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     );
     for (const entry of entries) {
       if (!entry) continue;
-      events.push(parse<Event>(kvValueToString(entry.value)));
+      const event = parse<Event & { rateIntent?: RateIntent }>(entry.string());
+      if (event.rateIntent) {
+        await finishRate(eventsBucket, ratesBucket, entry, event.rateIntent, isWrongLastSequence);
+        const completed = await getLiveEntry(eventsBucket, entry.key);
+        if (!completed) continue;
+        events.push(parse<Event>(completed.string()));
+      } else events.push(event);
     }
     const entry = await getLiveEntry(runsBucket, runId);
     if (entry && shouldPurge(await readRetainedRun(config, runsBucket, entry))) {
@@ -1646,6 +1654,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         }
         await advanceEventCount(logBuckets(), runId, next + 1);
       }
+      if (stored.rateIntent)
+        await finishRate(eventsBucket, ratesBucket, entry, stored.rateIntent, isWrongLastSequence);
       if (!stored.payloadsPurged) await applyProjection(stored, next);
       try {
         if (checkpoint) await projectionsBucket.update(runId, String(next), checkpoint.revision);
@@ -1736,8 +1746,6 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     data: CreateEventRequest | RunCreatedEventRequest,
     params?: CreateEventParams & { cancelIfActive?: boolean },
   ): Promise<EventResult> {
-    if (isRateEventType(data.eventType))
-      throw new WorkflowWorldError('This world does not reserve rate limit slots', { status: 400 });
     await initBuckets();
     const now = params?.inBand && params.occurredAt ? params.occurredAt : new Date();
     const resolveData = params?.resolveData ?? 'all';
@@ -1764,7 +1772,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       });
     }
     let effectiveSpecVersion =
-      data.specVersion ?? mintedSpecVersion(process.env, { inBandFence: true });
+      data.specVersion ?? mintedSpecVersion(process.env, { inBandFence: true, rateLimits: true });
 
     let run: WorkflowRun | undefined;
     let step: Step | undefined;
@@ -1815,7 +1823,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     }
     const seqInBand = priorCount + (params?.inBand || data.eventType === 'run_created' ? 1 : 0);
     if (
-      currentRun?.specVersion === SPEC_VERSION_SINGLE_ORCHESTRATOR &&
+      (currentRun?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR &&
       data.eventType === 'wait_completed' &&
       !params?.inBand
     )
@@ -1890,8 +1898,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
     // Version compatibility
     if (currentRun) {
-      if ((currentRun.specVersion ?? 0) > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
-        throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_SINGLE_ORCHESTRATOR);
+      if ((currentRun.specVersion ?? 0) > SPEC_VERSION_RATE_LIMITS) {
+        throw new RunNotSupportedError(currentRun.specVersion!, SPEC_VERSION_RATE_LIMITS);
       }
 
       if (isLegacySpecVersion(currentRun.specVersion)) {
@@ -2362,6 +2370,43 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       delete (eventBody as { eventData?: unknown }).eventData;
     }
 
+    if (isRateEventType(data.eventType)) {
+      if (!currentRun) throw new WorkflowRunNotFoundError(effectiveRunId);
+      if (!params?.inBand || effectiveSpecVersion !== SPEC_VERSION_RATE_LIMITS)
+        throw new WorkflowWorldError('Rate events require a fenced spec 10 run', { status: 400 });
+      if (isTerminalWorkflowRunStatus(currentRun.status))
+        throw new EntityConflictError('Cannot reserve a rate slot on a terminal run');
+      const prior = (await loadEventsForRun(effectiveRunId)).filter(
+        (e) => e.correlationId === data.correlationId,
+      );
+      const plan = planRate(data, prior, new Date());
+      const stored =
+        'call' in plan
+          ? {
+              ...eventBody,
+              rateIntent: plan,
+              eventData: undefined,
+              eventId: slotToEventId(nextSlot),
+            }
+          : { ...eventBody, ...plan, eventId: slotToEventId(nextSlot) };
+      if (
+        !(await tryCreate(
+          eventsBucket,
+          eventKey(effectiveRunId, stored.eventId),
+          stringify(stored),
+        ))
+      )
+        throw new LostProjectionSlot();
+      await advanceEventCount(logBuckets(), effectiveRunId, nextSlot);
+      await recover(effectiveRunId);
+      return {
+        event: await get(effectiveRunId, stored.eventId, {
+          resolveData: entityResolveData(resolveData),
+        }),
+        allocated: 1,
+      };
+    }
+
     let storedEvent: StoredEventShape;
     if (projection) {
       // Refuse old non-slot logs before committing a modern transition.
@@ -2547,11 +2592,17 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
   async function get(runId: string, eventId: string, params?: GetEventParams): Promise<Event> {
     await initBuckets();
-    const entry = await getLiveEntry(eventsBucket, eventKey(runId, eventId));
+    let entry = await getLiveEntry(eventsBucket, eventKey(runId, eventId));
     if (!entry) {
       throw new WorkflowWorldError(`Event not found: ${eventId}`, {
         status: 404,
       });
+    }
+    const saved = parse<StoredEventShape>(entry.string());
+    if (saved.rateIntent) {
+      await finishRate(eventsBucket, ratesBucket, entry, saved.rateIntent, isWrongLastSequence);
+      entry = await getLiveEntry(eventsBucket, entry.key);
+      if (!entry) throw new WorkflowWorldError('Missing committed rate event', { status: 404 });
     }
     const event = parse<Event>(kvValueToString(entry.value));
     const owner = await getLiveEntry(runsBucket, runId);

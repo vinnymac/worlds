@@ -1,7 +1,7 @@
 import { bulkCancel } from './bulk-cancel.js';
 import {
   mintedSpecVersion,
-  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  SPEC_VERSION_RATE_LIMITS,
   type Storage,
   type World,
 } from '@workflow/world';
@@ -54,9 +54,9 @@ export function createWorld(
   getHealth(): WorkerHealth;
   compactTerminalRuns(): Promise<number>;
 } {
-  if (Number(process.env.WORKFLOW_SPEC_VERSION) > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+  if (Number(process.env.WORKFLOW_SPEC_VERSION) > SPEC_VERSION_RATE_LIMITS) {
     throw new Error(
-      `This world supports Workflow spec versions through ${SPEC_VERSION_SINGLE_ORCHESTRATOR}`,
+      `This world supports Workflow spec versions through ${SPEC_VERSION_RATE_LIMITS}`,
     );
   }
   let nc: NatsConnection | undefined;
@@ -94,8 +94,8 @@ export function createWorld(
     // Event ids are slot-numbered and allocated by the KV create() that
     // commits each event, so this World is current-spec compliant by
     // construction (no pre-assigned positions, no noop sealing needed).
-    capabilities: { inBandFence: true },
-    specVersion: mintedSpecVersion(process.env, { inBandFence: true }),
+    capabilities: { inBandFence: true, rateLimits: true },
+    specVersion: mintedSpecVersion(process.env, { inBandFence: true, rateLimits: true }),
     ...storage,
     streams: streamer.streams,
     ...queue,
