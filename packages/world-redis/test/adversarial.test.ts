@@ -375,7 +375,7 @@ describe('adversarial v5 surfaces (Redis integration)', () => {
       const spanSlots = (res.events ?? []).map((e) => eventIdToSlot(e.eventId));
       expect(spanSlots).toEqual([1, 2]);
       expect(res.hasMore).toBe(false);
-      expect(res.cursor).toBe(res.events?.at(-1)?.eventId);
+      expect(res.cursor).toBeNull();
     });
 
     it('negative eventCount clamps to 0 and reports as if from slot 1', async () => {
@@ -438,7 +438,7 @@ describe('adversarial v5 surfaces (Redis integration)', () => {
         const spanSlots = (stale.events ?? []).map((e) => eventIdToSlot(e.eventId)!);
         expect(spanSlots).toEqual(Array.from({ length: committed - 2 }, (_, i) => i + 2));
         expect(stale.hasMore).toBe(false);
-        expect(stale.cursor).toBe(stale.events?.at(-1)?.eventId);
+        expect(stale.cursor).toBeNull();
       }
     });
   });
