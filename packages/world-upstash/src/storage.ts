@@ -295,6 +295,27 @@ const LUA_GET_WITH_DIGEST = `
 `;
 
 /**
+ * hookOwnerState(hookJson, runJson, nowMs): 'live' while the holder's run is
+ * not terminal, 'retained' while its retention runs past that, else 'free'.
+ * Mirrors `ownerState` in the storage.
+ */
+const LUA_HOOK_OWNER_STATE_FN = `
+local function hookOwnerState(hookJson, runJson, nowMs)
+  if runJson then
+    local status = cjson.decode(runJson)['status']
+    if status ~= 'completed' and status ~= 'failed' and status ~= 'cancelled' then
+      return 'live'
+    end
+  end
+  local retainUntil = hookJson and tonumber(cjson.decode(hookJson)['retainUntilMs'])
+  if retainUntil and retainUntil > tonumber(nowMs) then
+    return 'retained'
+  end
+  return 'free'
+end
+`;
+
+/**
  * Atomically create a run entity with all its indexes AND its creation
  * event. SETNX arbitrates duplicates: when the run already exists, NO
  * index or event write happens (a replayed run_created must not reset
@@ -437,12 +458,13 @@ const LUA_CAS_ATTR_SET_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
  * Atomically claim a hook token and create the hook entity, indexes, and
  * creation event, taking the token from another run when forced. The caller
  * reads the current owner first and states what it saw (ARGV[8] owning hookId
- * or '', ARGV[9] "1" when the owner's run is finished); if either changed the
+ * or '', ARGV[9] the owner's state as of ARGV[12]); if either changed the
  * script writes nothing and returns 3 so the caller re-plans. ARGV[7] mode:
  * - create: no other owner; claim the token.
  * - conflict: keep the owner; append ARGV[4], a hook_conflict, instead.
+ * - replace: the owner is free; delete its hook and take the token.
  * - claim: append ARGV[10], the owner's hook_disposed{forceClaimedBy}, to the
- *   owner's log unless its run is finished, delete the owner's hook, re-point
+ *   owner's log while its run is live, delete the owner's hook, re-point
  *   the token, then create ours. Deleting the owner's hook is what refuses
  *   any later hook_received for it (see the append script's guard).
  * A v4-era claim stores `{ hookId, ... }` JSON rather than the bare hookId.
@@ -462,15 +484,16 @@ const LUA_CAS_ATTR_SET_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
  * ARGV[6] = event key prefix
  * ARGV[7] = mode
  * ARGV[8] = expected owning hook ID
- * ARGV[9] = expected owner-finished flag
+ * ARGV[9] = expected owner state (live, retained or free)
  * ARGV[10] = owner's disposal event JSON (placeholder id)
  * ARGV[11] = owner's event key prefix
+ * ARGV[12] = now (epoch ms) the owner state is judged at
  * Returns: [3, '', ''] when the owner changed,
  *          [2, owningHookId, eventId] on a recorded conflict,
  *          [0, hookJson, ''] when the hook already exists,
  *          [1, '', eventId] on success
  */
-const LUA_CREATE_HOOK_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
+const LUA_CREATE_HOOK_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_HOOK_OWNER_STATE_FN}
   local existing = redis.call('GET', KEYS[1])
   if existing then
     return {0, existing, ''}
@@ -483,24 +506,17 @@ const LUA_CREATE_HOOK_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
     return {3, '', ''}
   end
   if owner and owner ~= ARGV[2] then
-    local finished = '1'
-    local runJson = redis.call('GET', KEYS[7])
-    if runJson then
-      local status = cjson.decode(runJson)['status']
-      if status ~= 'completed' and status ~= 'failed' and status ~= 'cancelled' then
-        finished = '0'
-      end
-    end
-    if finished ~= ARGV[9] then
+    local state = hookOwnerState(redis.call('GET', KEYS[6]), redis.call('GET', KEYS[7]), ARGV[12])
+    if state ~= ARGV[9] then
       return {3, '', ''}
     end
     if ARGV[7] == 'conflict' then
       return {2, owner, appendEvent(KEYS[4], KEYS[5], ARGV[6], ARGV[4], ARGV[5])}
     end
-    if ARGV[7] ~= 'claim' then
-      error({err = 'hook create planned as ' .. ARGV[7] .. ' over owner ' .. owner})
+    if ARGV[7] ~= 'claim' and not (ARGV[7] == 'replace' and state == 'free') then
+      error({err = 'hook create planned as ' .. ARGV[7] .. ' over ' .. state .. ' owner ' .. owner})
     end
-    if finished == '0' then
+    if state == 'live' then
       appendEvent(KEYS[9], KEYS[10], ARGV[11], ARGV[10], ARGV[5])
     end
     redis.call('DEL', KEYS[6])
@@ -654,7 +670,8 @@ const LUA_PURGE_RUN_FN = `
 
 /**
  * Atomically transition a run (CAS + status index move) AND append its
- * event. Terminal transitions also release the run's hooks and waits, and
+ * event. Terminal transitions also release the run's hooks (but keep a hook
+ * whose retention runs past ARGV[4], expiring then) and waits, and
  * with zero retention purge its user data, all in the same EVAL: no reader
  * can see the terminal event without the cleanup, and no late write can land
  * between the terminal commit and the purge.
@@ -701,26 +718,38 @@ const LUA_RUN_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_PURGE_RUN_FN}
     eventId = appendEvent(KEYS[4], '', ARGV[7], ARGV[5], ARGV[6])
   end
   if ARGV[8] == '1' then
+    local keptUntil = 0
     for _, hookId in ipairs(redis.call('ZRANGE', KEYS[5], 0, -1)) do
       local hookKey = ARGV[10] .. hookId
       local raw = redis.call('GET', hookKey)
-      if raw then
-        local token = cjson.decode(raw)['token']
-        if type(token) == 'string' then
-          local tokenKey = ARGV[11] .. token
-          local owner = redis.call('GET', tokenKey)
-          if owner and string.sub(owner, 1, 1) == '{' then
-            local ok, claim = pcall(cjson.decode, owner)
-            owner = ok and type(claim) == 'table' and claim['hookId'] or owner
-          end
-          if owner == hookId then
-            redis.call('DEL', tokenKey)
-          end
+      local hook = raw and cjson.decode(raw) or {}
+      local tokenKey = type(hook['token']) == 'string' and ARGV[11] .. hook['token'] or nil
+      local owner = tokenKey and redis.call('GET', tokenKey)
+      if owner and string.sub(owner, 1, 1) == '{' then
+        local ok, claim = pcall(cjson.decode, owner)
+        owner = ok and type(claim) == 'table' and claim['hookId'] or owner
+      end
+      local retainUntil = tonumber(hook['retainUntilMs'])
+      if retainUntil and retainUntil > tonumber(ARGV[4]) then
+        -- Retained: readable, refusing deliveries, holding its token.
+        redis.call('PEXPIREAT', hookKey, retainUntil)
+        if owner == hookId then
+          redis.call('PEXPIREAT', tokenKey, retainUntil)
+        end
+        keptUntil = math.max(keptUntil, retainUntil)
+      else
+        if owner == hookId then
+          redis.call('DEL', tokenKey)
         end
         redis.call('DEL', hookKey)
+        redis.call('ZREM', KEYS[5], hookId)
       end
     end
-    redis.call('DEL', KEYS[5])
+    if keptUntil > 0 then
+      redis.call('PEXPIREAT', KEYS[5], keptUntil)
+    else
+      redis.call('DEL', KEYS[5])
+    end
     for _, correlationId in ipairs(redis.call('ZRANGE', KEYS[6], 0, -1)) do
       redis.call('DEL', ARGV[12] .. correlationId)
     end
@@ -852,13 +881,46 @@ const HOOK_CLAIM_ATTEMPTS = 8;
 
 /** What a hook_created does about the token's current owner. */
 interface HookCreatePlan {
-  mode: 'create' | 'conflict' | 'claim';
+  mode: 'create' | 'conflict' | 'claim' | 'replace';
   /** The owning hookId as read, '' when unclaimed. */
   expectedHookId: string;
   /** Another hook holding the token. */
-  owner?: { hookId: string; runId: string; run?: WorkflowRun; finished: boolean };
+  owner?: { hookId: string; runId: string; run?: WorkflowRun; state: HookOwnerState };
   /** A force claim refused because the owner's runtime cannot read it. */
   refused: boolean;
+}
+
+/** Whether a token's holder keeps it: its run is live, its run ended but
+ * its retention still runs, or neither (the token is free to take). */
+type HookOwnerState = 'live' | 'retained' | 'free';
+
+/** Longest Hook retention accepted, as world-mysql's default. */
+const HOOK_RETENTION_LIMIT_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** A stored hook: the entity plus the retention end in epoch ms, which the
+ * scripts read (HookSchema strips it on the way out). */
+type StoredHook = Hook & { retainUntilMs?: number };
+
+function storedHook(hook: Hook): StoredHook {
+  const until = hook.tokenRetentionUntil;
+  return until ? { ...hook, retainUntilMs: until.getTime() } : hook;
+}
+
+/** A token holder's state at `nowMs`; the scripts judge it the same way
+ * (LUA_HOOK_OWNER_STATE_FN). */
+function ownerState(hook: StoredHook, run: WorkflowRun | undefined, nowMs: number): HookOwnerState {
+  if (run && !isTerminalWorkflowRunStatus(run.status)) return 'live';
+  return (hook.retainUntilMs ?? 0) > nowMs ? 'retained' : 'free';
+}
+
+/** Refuse a retention past the limit before anything is claimed. */
+function refuseRetentionBeyondLimit(until: Date | undefined, nowMs: number): void {
+  if (until && until.getTime() > nowMs + HOOK_RETENTION_LIMIT_MS) {
+    throw new WorkflowWorldError(
+      `Hook minimum retention cannot exceed ${HOOK_RETENTION_LIMIT_MS / 86_400_000} days in this World.`,
+      { status: 400 },
+    );
+  }
 }
 
 /** Placeholder factory for the event id substituted inside the Lua scripts.
@@ -1340,6 +1402,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     token: string,
     hookId: string,
     force: boolean | undefined,
+    nowMs: number,
   ): Promise<HookCreatePlan | undefined> {
     const ownerHookId = tokenClaimHookId(await redis.get<unknown>(hooksByTokenKey(token)));
     if (!ownerHookId || ownerHookId === hookId) {
@@ -1347,18 +1410,20 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     }
     const ownerJson = await redis.get<unknown>(hookKey(ownerHookId));
     if (ownerJson == null) return undefined;
-    const ownerRunId = parse<Hook>(ownerJson).runId;
-    const runJson = await redis.get<unknown>(runKey(ownerRunId));
+    const ownerHook = parse<StoredHook>(ownerJson);
+    const runJson = await redis.get<unknown>(runKey(ownerHook.runId));
     const run = runJson == null ? undefined : parse<WorkflowRun>(runJson);
-    const finished = !run || isTerminalWorkflowRunStatus(run.status);
+    const state = ownerState(ownerHook, run, nowMs);
     const refused =
       force === true &&
-      !finished &&
-      (run.specVersion ?? 0) < SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM;
+      state === 'live' &&
+      (run?.specVersion ?? 0) < SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM;
+    const mode =
+      force === true ? (refused ? 'conflict' : 'claim') : state === 'free' ? 'replace' : 'conflict';
     return {
-      mode: force === true && !refused ? 'claim' : 'conflict',
+      mode,
       expectedHookId: ownerHookId,
-      owner: { hookId: ownerHookId, runId: ownerRunId, run, finished },
+      owner: { hookId: ownerHookId, runId: ownerHook.runId, run, state },
       refused,
     };
   }
@@ -2225,6 +2290,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     // atomically
     if (data.eventType === 'hook_created') {
       const eventData = data.eventData;
+      refuseRetentionBeyondLimit(eventData.tokenRetentionUntil, now.getTime());
 
       const newHook: Hook = {
         runId: effectiveRunId,
@@ -2241,6 +2307,9 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         createdAt: now,
         ...(eventData.isSystem !== undefined ? { isSystem: eventData.isSystem } : {}),
         ...(eventData.isWebhook !== undefined ? { isWebhook: eventData.isWebhook } : {}),
+        ...(eventData.tokenRetentionUntil
+          ? { tokenRetentionUntil: eventData.tokenRetentionUntil }
+          : {}),
       };
       const placeholder = eventIdPlaceholder();
       const event = {
@@ -2252,7 +2321,13 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       };
 
       for (let attempt = 0; attempt < HOOK_CLAIM_ATTEMPTS; attempt++) {
-        const plan = await planHookCreate(eventData.token, data.correlationId, eventData.force);
+        const nowMs = Date.now();
+        const plan = await planHookCreate(
+          eventData.token,
+          data.correlationId,
+          eventData.force,
+          nowMs,
+        );
         if (!plan) continue;
         const owner = plan.owner;
         const claimedFrom: HookClaimedFrom | undefined =
@@ -2320,7 +2395,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             ...ownerKeys,
           ],
           [
-            stringify(createdHook),
+            stringify(storedHook(createdHook)),
             data.correlationId,
             now.getTime().toString(),
             stringify(committed),
@@ -2328,9 +2403,10 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             eventKeyPrefix(effectiveRunId),
             plan.mode,
             plan.expectedHookId,
-            owner?.finished ? '1' : '0',
+            owner?.state ?? '',
             disposal ? stringify(disposal) : '',
             eventKeyPrefix(ownerRunId),
+            nowMs.toString(),
           ],
         );
         if (result[0] === 3) continue;
@@ -3088,7 +3164,16 @@ export function createHooksStorage(config: UpstashStorageConfig): Storage['hooks
         // or expired tokens surface as a 404, not an unrecognized 500.
         throw new HookNotFoundError(hookId);
       }
-      const hook = parse<Hook>(data);
+      const hook = parse<StoredHook>(data);
+      // A retained hook lapses at its retention end; the key expires on the
+      // server's clock, this read judges it on ours.
+      if (hook.retainUntilMs !== undefined && hook.retainUntilMs <= Date.now()) {
+        const runJson = await redis.get<unknown>(`${keyPrefix}run:${hook.runId}`);
+        const run = runJson == null ? undefined : parse<WorkflowRun>(runJson);
+        if (ownerState(hook, run, Date.now()) === 'free') {
+          throw new HookNotFoundError(hookId);
+        }
+      }
       const parsed = HookSchema.parse(compact(hook));
       const resolveData = params?.resolveData ?? 'all';
       return filterHookData(parsed, resolveData);
@@ -3119,9 +3204,19 @@ export function createHooksStorage(config: UpstashStorageConfig): Storage['hooks
       const hooks: Hook[] = [];
       if (hookIds.length > 0) {
         const bodies = await redis.mget<string[]>(...hookIds.map(hookKeyFn));
+        let run: WorkflowRun | undefined;
+        let runRead = false;
         for (const data of bodies) {
           if (data == null) continue;
-          const hook = parse<Hook>(data);
+          const hook = parse<StoredHook>(data);
+          if (hook.retainUntilMs !== undefined && hook.retainUntilMs <= Date.now()) {
+            if (!runRead) {
+              const runJson = await redis.get<unknown>(`${keyPrefix}run:${params.runId}`);
+              run = runJson == null ? undefined : parse<WorkflowRun>(runJson);
+              runRead = true;
+            }
+            if (ownerState(hook, run, Date.now()) === 'free') continue;
+          }
           const parsed = HookSchema.parse(compact(hook));
           const filtered = filterHookData(parsed, params?.resolveData ?? 'all');
           hooks.push(filtered);
