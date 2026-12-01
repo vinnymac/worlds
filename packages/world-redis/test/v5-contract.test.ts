@@ -247,9 +247,9 @@ describe('stable v5 contract (Redis integration)', () => {
       const chunks = await streamer.streams.getChunks(run.runId, 'out');
       expect(chunks.done).toBe(true);
       expect(chunks.data.every((c) => c.data.byteLength === 0)).toBe(true);
-      await streamer.streams.write(run.runId, 'out', bytes(8));
-      const after = await streamer.streams.getChunks(run.runId, 'out');
-      expect(after.data.every((c) => c.data.byteLength === 0)).toBe(true);
+      // A write after the purge stores nothing, even on a stream still open.
+      await streamer.streams.write(run.runId, 'late', bytes(8));
+      expect(await redis.xlen(`${keyPrefix}stream:late`)).toBe(0);
     });
 
     it('never lets a late step write restore purged data', async () => {
