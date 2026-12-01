@@ -318,6 +318,7 @@ function deserializeHook(doc: Record<string, unknown>): Hook {
     metadata,
     isWebhook: data.isWebhook,
     isSystem: data.isSystem,
+    tokenRetentionUntil: fromCosmosTimestamp(data.tokenRetentionUntil),
     claimedFrom: data.claimedFrom,
   });
 }
@@ -394,12 +395,62 @@ function purgeRunDocPayloads(doc: CosmosDoc, purgedAt: Date): void {
   doc.expiredAt = purgedAt.toISOString();
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The longest hook token retention this world accepts, in milliseconds. */
+function readHookRetentionLimitMs(): number {
+  const raw = process.env.WORKFLOW_AZURE_HOOK_RETENTION_LIMIT_DAYS;
+  if (raw === undefined || raw.trim() === '') return 30 * DAY_MS;
+  const days = Number(raw);
+  if (!Number.isFinite(days) || days <= 0) {
+    throw new WorkflowWorldError(
+      'WORKFLOW_AZURE_HOOK_RETENTION_LIMIT_DAYS must be a positive number',
+      { status: 500 },
+    );
+  }
+  return days * DAY_MS;
+}
+
+/** Whether a token retention still runs at `now`. */
+function retentionActive(until: unknown, now: number): boolean {
+  const at = fromCosmosTimestamp(until);
+  return at !== undefined && at.getTime() > now;
+}
+
 export function createStorage(
   config: CosmosStorageConfig,
 ): Storage & { resumePendingPurges(): Promise<number> } {
   const { container, hooksByTokenContainer } = config;
   const ulid = monotonicFactory();
   const maxEventsPerRun = resolveMaxEventsPerRun(config.maxEventsPerRun);
+  const hookRetentionLimitMs = readHookRetentionLimitMs();
+
+  /** Parse a requested token retention; it must be a date within the world limit. */
+  function parseTokenRetention(raw: unknown): Date | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    const until = raw instanceof Date ? raw : new Date(String(raw));
+    if (Number.isNaN(until.getTime())) {
+      throw new WorkflowWorldError('Hook tokenRetentionUntil is not a valid date', { status: 400 });
+    }
+    if (until.getTime() > Date.now() + hookRetentionLimitMs) {
+      throw new WorkflowWorldError(
+        `Hook minimum retention cannot exceed ${hookRetentionLimitMs / DAY_MS} days in the Azure World.`,
+        { status: 400 },
+      );
+    }
+    return until;
+  }
+
+  /**
+   * A hook is readable while its owner runs or its retention still runs. A
+   * retention-ended hook of a finished run is a leftover awaiting reclaim.
+   */
+  async function hookAvailable(doc: Record<string, unknown>): Promise<boolean> {
+    if (doc.tokenRetentionUntil === undefined || doc.tokenRetentionUntil === null) return true;
+    if (retentionActive(doc.tokenRetentionUntil, Date.now())) return true;
+    const owner = await getRunDoc(doc.runId as string);
+    return owner !== undefined && !isTerminalWorkflowRunStatus(owner.status as string);
+  }
 
   /** Execute a same-partition transactional batch with 429 retry. All event +
    * entity mutations go through here. */
@@ -812,7 +863,7 @@ export function createStorage(
         eventType === 'run_failed' ||
         eventType === 'run_cancelled'
       ) {
-        await cleanupRunScopedEntities(runId);
+        await cleanupRunScopedEntities(runId, true);
       }
       if (purges) {
         await purgeRunData(runId);
@@ -1477,11 +1528,13 @@ export function createStorage(
       isWebhook?: boolean;
       isSystem?: boolean;
       force?: boolean;
+      tokenRetentionUntil?: unknown;
     },
     specVersion: number,
     body: EventBody,
   ): Promise<HookCreateResult> {
     const now = new Date(body.createdAt);
+    const tokenRetentionUntil = parseTokenRetention(data.tokenRetentionUntil);
 
     const hookDoc: CosmosDoc = {
       id: `hook:${runId}:${hookId}`,
@@ -1497,6 +1550,7 @@ export function createStorage(
       metadata: encodeCbor(data.metadata),
       isWebhook: data.isWebhook,
       ...(data.isSystem !== undefined && { isSystem: data.isSystem }),
+      ...(tokenRetentionUntil && { tokenRetentionUntil: tokenRetentionUntil.toISOString() }),
     };
 
     const tokenDoc: CosmosDoc = {
@@ -1512,6 +1566,7 @@ export function createStorage(
       metadata: encodeCbor(data.metadata),
       isWebhook: data.isWebhook,
       ...(data.isSystem !== undefined && { isSystem: data.isSystem }),
+      ...(tokenRetentionUntil && { tokenRetentionUntil: tokenRetentionUntil.toISOString() }),
     };
 
     /**
@@ -1650,6 +1705,7 @@ export function createStorage(
       const ownerRunId = claim.runId as string;
       const ownerRun = await getRunDoc(ownerRunId);
       if (!ownerRun || !isTerminalWorkflowRunStatus(ownerRun.status as string)) return false;
+      if (retentionActive(claim.tokenRetentionUntil, Date.now())) return false;
       const ownerHookId = claim.hookId as string;
       for (const remove of [
         () => container.item(`hook:${ownerRunId}:${ownerHookId}`, ownerRunId).delete(),
@@ -1714,6 +1770,7 @@ export function createStorage(
           metadata: data.metadata,
           isWebhook: data.isWebhook,
           isSystem: data.isSystem,
+          tokenRetentionUntil,
         }),
       );
       return { hook: parsed, eventDoc };
@@ -1753,7 +1810,7 @@ export function createStorage(
    * Internal: cleanup (delete) all hooks and waits for a run when it reaches
    * a terminal state, releasing hook tokens for reuse.
    */
-  async function cleanupRunScopedEntities(runId: string): Promise<void> {
+  async function cleanupRunScopedEntities(runId: string, keepRetained = false): Promise<void> {
     const querySpec: SqlQuerySpec = {
       query: 'SELECT * FROM c WHERE (c.type = "hook" OR c.type = "wait") AND c.runId = @runId',
       parameters: [{ name: '@runId', value: runId }],
@@ -1764,7 +1821,11 @@ export function createStorage(
     );
 
     const deleteOps: Promise<unknown>[] = [];
+    const now = Date.now();
     for (const doc of resources) {
+      if (keepRetained && doc.type === 'hook' && retentionActive(doc.tokenRetentionUntil, now)) {
+        continue;
+      }
       deleteOps.push(
         withCosmosRetry(() => container.item(doc.id, runId).delete()).catch((error: unknown) => {
           // Already deleted by a concurrent cleanup
@@ -2359,6 +2420,7 @@ export function createStorage(
           isWebhook?: boolean;
           isSystem?: boolean;
           force?: boolean;
+          tokenRetentionUntil?: unknown;
         };
 
         if (!correlationId) {
@@ -2979,7 +3041,7 @@ export function createStorage(
           container.items.query(querySpec).fetchAll(),
         );
 
-        if (resources.length === 0) {
+        if (resources.length === 0 || !(await hookAvailable(resources[0]))) {
           throw new HookNotFoundError(hookId);
         }
 
@@ -2995,7 +3057,7 @@ export function createStorage(
           resource = await readHookTokenDoc(token);
         }
 
-        if (!resource) {
+        if (!resource || !(await hookAvailable(resource))) {
           throw new HookNotFoundError(token);
         }
 
@@ -3040,12 +3102,16 @@ export function createStorage(
 
         const values = resources.slice(0, limit);
         const hasMore = resources.length > limit;
+        const availability = await Promise.all(
+          values.map((doc: Record<string, unknown>) => hookAvailable(doc)),
+        );
 
         return {
-          data: values.map((doc: Record<string, unknown>) => {
-            const hook = deserializeHook(doc);
-            return filterHookData(hook, params?.resolveData ?? 'all');
-          }),
+          data: values
+            .filter((_: unknown, i: number) => availability[i])
+            .map((doc: Record<string, unknown>) =>
+              filterHookData(deserializeHook(doc), params?.resolveData ?? 'all'),
+            ),
           cursor:
             values.length > 0
               ? ((values[values.length - 1] as Record<string, unknown>).hookId as string)
