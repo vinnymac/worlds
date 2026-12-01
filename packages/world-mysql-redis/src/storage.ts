@@ -13,6 +13,7 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import type {
+  BulkCancelWorkflowRunResult,
   DeleteRunDataResult,
   CreateEventParams,
   CreateEventRequest,
@@ -33,11 +34,13 @@ import type {
   StartHook,
   Storage,
   Wait,
+  WaitForTerminalRunStatusParams,
   WorkflowRun,
   WorkflowRunWithoutData,
 } from '@workflow/world';
 import {
   ATTRIBUTE_MAX_PER_RUN,
+  BulkCancelWorkflowRunsRequestSchema,
   AttributeValidationError,
   EVENT_ID_BODY_LENGTH,
   EVENT_ID_PREFIX,
@@ -430,7 +433,11 @@ async function purgeRunData(drizzle: Drizzle, runId: string): Promise<DeleteRunD
         resumeContext: nullPayload,
       })
       .where(eq(schema.hooks.runId, runId));
-    await tx.delete(schema.streams).where(eq(schema.streams.runId, runId));
+    await tx
+      .update(schema.streams)
+      .set({ chunkData: Buffer.alloc(0) })
+      .where(eq(schema.streams.runId, runId));
+    await tx.delete(schema.streamWriteLocks).where(eq(schema.streamWriteLocks.runId, runId));
     await tx.delete(schema.pendingPurges).where(eq(schema.pendingPurges.runId, runId));
     return { runId, outcome: run.expiredAt ? 'already_deleted' : 'deleted' };
   }, SLOT_INSERT_TRANSACTION);
@@ -586,7 +593,7 @@ export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
     get: getRun,
     /** Long poll for a terminal run status via bounded re-reads. MySQL has no
      * push channel, so the backstop poll interval IS the mechanism. */
-    waitForTerminalStatus: (async (id: string, params?: any) => {
+    waitForTerminalStatus: (async (id: string, params?: WaitForTerminalRunStatusParams) => {
       const deadline = Date.now() + (params?.timeoutMs ?? 0);
       while (true) {
         const run = await getRun(id, params);
@@ -647,6 +654,76 @@ export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
         cursor: values.at(-1)?.runId ?? null,
       };
     }) as Storage['runs']['list'],
+    async cancelMany(request) {
+      const { runIds, cancelReason } = BulkCancelWorkflowRunsRequestSchema.parse(request);
+      const events = createEventsStorage(drizzle);
+      const summary = {
+        requested: runIds.length,
+        cancelled: 0,
+        alreadyCancelled: 0,
+        notCancellable: 0,
+        notFound: 0,
+        failed: 0,
+      };
+
+      async function cancel(runId: string): Promise<BulkCancelWorkflowRunResult> {
+        try {
+          try {
+            const result = await events.create(
+              runId,
+              {
+                eventType: 'run_cancelled',
+                ...(cancelReason === undefined ? {} : { eventData: { cancelReason } }),
+              },
+              { resolveData: 'none' },
+            );
+            if (result.event) return { runId, outcome: 'cancelled' };
+          } catch (error) {
+            if (!EntityConflictError.is(error) && !RunExpiredError.is(error)) throw error;
+          }
+          const { status } = await getRun(runId, { resolveData: 'none' });
+          if (status === 'cancelled') return { runId, outcome: 'already_cancelled' };
+          if (isTerminalWorkflowRunStatus(status))
+            return { runId, outcome: 'not_cancellable', status };
+          return { runId, outcome: 'failed', code: 'run_not_cancelled', retryable: true };
+        } catch (error: unknown) {
+          if (WorkflowRunNotFoundError.is(error)) return { runId, outcome: 'not_found' };
+          if (WorkflowWorldError.is(error) && error.status !== undefined) {
+            return {
+              runId,
+              outcome: 'failed',
+              code: error.code ?? 'cancel_failed',
+              retryable: error.status >= 500 || error.status === 429,
+            };
+          }
+          return { runId, outcome: 'failed', code: 'cancel_failed', retryable: true };
+        }
+      }
+
+      const results: BulkCancelWorkflowRunResult[] = [];
+      for (const runId of runIds) {
+        const result = await cancel(runId);
+        results.push(result);
+        switch (result.outcome) {
+          case 'cancelled':
+            summary.cancelled++;
+            break;
+          case 'already_cancelled':
+            summary.alreadyCancelled++;
+            break;
+          case 'not_cancellable':
+            summary.notCancellable++;
+            break;
+          case 'not_found':
+            summary.notFound++;
+            break;
+          case 'failed':
+            summary.failed++;
+            break;
+        }
+      }
+      return { summary, results };
+    },
     async deleteDataMany(request) {
       const { runIds } = DeleteRunsDataRequestSchema.parse(request);
       const results: DeleteRunDataResult[] = [];

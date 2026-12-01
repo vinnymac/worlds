@@ -1,5 +1,14 @@
+import { WorkflowWorldError } from '@workflow/errors';
 import { setTimeout as delay } from 'node:timers/promises';
-import { MessageId, type Queue, type QueuePayload, type ValidQueueName } from '@workflow/world';
+import {
+  MessageId,
+  parseQueueName,
+  type Queue,
+  type QueueBatchResult,
+  type QueuePayload,
+  QueuePayloadSchema,
+  type ValidQueueName,
+} from '@workflow/world';
 import {
   createWorkflowUrl,
   getQueueAuthKey,
@@ -220,6 +229,29 @@ export function createQueue(
     );
 
     return { messageId };
+  };
+
+  const queueBatch: NonNullable<Queue['queueBatch']> = async (queueName, messages) => {
+    parseQueueName(queueName);
+    const results: QueueBatchResult[] = [];
+    for (const { message, opts } of messages) {
+      if (!QueuePayloadSchema.safeParse(message).success) {
+        results.push({ messageId: null, error: 'Invalid queue payload', retryable: false });
+        continue;
+      }
+      try {
+        const result = await queue(queueName, message, opts);
+        results.push({ messageId: result.messageId });
+      } catch (error: unknown) {
+        const status = WorkflowWorldError.is(error) ? error.status : undefined;
+        results.push({
+          messageId: null,
+          error: error instanceof Error ? error.message : 'Queue publish failed',
+          retryable: status === undefined || status === 429 || status >= 500,
+        });
+      }
+    }
+    return results;
   };
 
   const queueAuthKey = process.env.WORKFLOW_QUEUE_AUTH_KEY ?? getQueueAuthKey();
@@ -510,6 +542,7 @@ export function createQueue(
     createQueueHandler,
     getDeploymentId,
     queue,
+    queueBatch,
     async start() {
       startWorkers();
     },
