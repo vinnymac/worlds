@@ -22,6 +22,7 @@ import {
   createHooksStorage,
   createRunsStorage,
   createStepsStorage,
+  createSnapshotsStorage,
   startPurgeBackstop,
 } from './storage.js';
 import { createStreamer } from './streamer.js';
@@ -33,6 +34,7 @@ function createStorage(
 ): Storage {
   return {
     runs: createRunsStorage(drizzle, runStatusWaiter),
+    experimental_snapshots: createSnapshotsStorage(drizzle),
     events: createEventsStorage(drizzle, options),
     hooks: createHooksStorage(drizzle),
     steps: createStepsStorage(drizzle),

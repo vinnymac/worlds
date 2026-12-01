@@ -30,6 +30,7 @@ const MIGRATION_FILES = [
   '0009_atomic_start_hook.sql',
   '0010_in_band_fences.sql',
   '0011_stream_write_locks.sql',
+  '0012_snapshots.sql',
 ];
 
 // Files that must run OUTSIDE a transaction, statement by statement: 0006

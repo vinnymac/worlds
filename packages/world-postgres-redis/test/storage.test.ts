@@ -31,6 +31,7 @@ import {
   createEventsStorage,
   createHooksStorage,
   createRunsStorage,
+  createSnapshotsStorage,
   createStepsStorage,
   startPurgeBackstop,
 } from '../src/storage.js';
@@ -391,7 +392,7 @@ describe('Storage (Postgres integration)', () => {
   });
 
   async function truncateTables() {
-    await sql`TRUNCATE TABLE workflow.workflow_stream_write_locks, workflow.workflow_in_band_fences, workflow.workflow_start_hook_admissions, workflow.workflow_events, workflow.workflow_event_slots, workflow.workflow_steps, workflow.workflow_hooks, workflow.workflow_waits, workflow.workflow_runs, workflow.workflow_stream_chunks, workflow.workflow_pending_purges RESTART IDENTITY CASCADE`;
+    await sql`TRUNCATE TABLE workflow.workflow_snapshots, workflow.workflow_stream_write_locks, workflow.workflow_in_band_fences, workflow.workflow_start_hook_admissions, workflow.workflow_events, workflow.workflow_event_slots, workflow.workflow_steps, workflow.workflow_hooks, workflow.workflow_waits, workflow.workflow_runs, workflow.workflow_stream_chunks, workflow.workflow_pending_purges RESTART IDENTITY CASCADE`;
   }
 
   beforeAll(async () => {
@@ -600,6 +601,32 @@ describe('Storage (Postgres integration)', () => {
       eventType: 'run_cancelled',
       eventData: { cancelReason: 'test reason' },
     });
+  });
+
+  it('round-trips snapshot bytes with their metadata and clears them at termination', async () => {
+    const run = await createRun(events, { deploymentId: 'vm', workflowName: 'vm', input: [] });
+    const snapshots = createSnapshotsStorage(drizzle);
+    expect(await snapshots.load(run.runId)).toBeNull();
+    const metadata = {
+      eventsCursor: slotToEventId(1),
+      createdAt: new Date(),
+      eventCount: 1,
+      formatVersion: 4,
+      clockMs: 100,
+      rngDraws: 7,
+      serdeRootPtr: 3,
+      lastUlid: ulid(),
+      engineVersion: 'test',
+    };
+    await snapshots.save(run.runId, new Uint8Array([1, 2]), metadata);
+    const latest = { ...metadata, eventsCursor: null, eventCount: 2 };
+    const data = new Uint8Array([3, 4]);
+    await snapshots.save(run.runId, data, latest);
+    expect(await snapshots.load(run.runId)).toEqual({ data, metadata: latest });
+    await events.create(run.runId, { eventType: 'run_cancelled' });
+    await snapshots.save(run.runId, data, latest);
+    expect(await snapshots.load(run.runId)).toBeNull();
+    await snapshots.delete(run.runId);
   });
 
   describeStorageContract(() => ({ events, runs, steps }));
