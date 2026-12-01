@@ -25,7 +25,13 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import type { Streamer, ValidQueueName, WorkflowRun } from '@workflow/world';
-import { eventIdToSlot, slotToEventId, SPEC_VERSION_MAX_SUPPORTED } from '@workflow/world';
+import {
+  eventIdToSlot,
+  slotToEventId,
+  SPEC_VERSION_MAX_SUPPORTED,
+  SPEC_VERSION_RATE_LIMITS,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+} from '@workflow/world';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/mysql2';
 import type { MySql2Database } from 'drizzle-orm/mysql2';
@@ -117,6 +123,122 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
     await mysqlContainer?.stop();
     await redisContainer?.stop();
   });
+
+  it.each([
+    { specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR, mode: 'single' },
+    { specVersion: SPEC_VERSION_RATE_LIMITS, mode: 'batch' },
+  ])(
+    'accepts a late in-band wait completion via $mode on spec $specVersion',
+    async ({ specVersion, mode }) => {
+      const { run } = await events.create(null, {
+        eventType: 'run_created',
+        specVersion,
+        eventData: { deploymentId: 'audit-deploy', workflowName: 'audit-wf', input: [] },
+      });
+      if (!run) throw new Error('Run was not created');
+      const { runId } = run;
+      for (const correlationId of ['late', 'already-completed']) {
+        await events.create(runId, {
+          eventType: 'wait_created',
+          correlationId,
+          eventData: { resumeAt: new Date() },
+        });
+      }
+      const earlier = { eventType: 'wait_completed' as const, correlationId: 'already-completed' };
+      await events.create(runId, earlier, { inBand: true, expectedSeqInBand: 1 });
+      await events.create(runId, { eventType: 'run_cancelled' });
+      const snapshot = { seq: 5, seqInBand: 2 };
+      expect((await events.list({ runId })).snapshot).toEqual(snapshot);
+
+      const late = { eventType: 'wait_completed' as const, correlationId: 'late' };
+      const stale = { inBand: true, expectedSeqInBand: 1, eventCount: 5 };
+      const fresh = { ...stale, expectedSeqInBand: 2 };
+      const occurredAt = new Date();
+      const event = {
+        eventId: slotToEventId(6),
+        eventType: 'wait_completed',
+        createdAt: occurredAt,
+      };
+      if (mode === 'batch') {
+        const createBatch = events.createBatch;
+        if (!createBatch) throw new Error('Event batches are unavailable');
+        await expect(createBatch(runId, [{ event: late }], stale)).rejects.toMatchObject({
+          name: 'InBandSupersededError',
+        });
+        await expect(createBatch(runId, [{ event: late }])).resolves.toMatchObject({
+          allocated: 0,
+          results: [{ status: 409, error: 'wait-completion-in-band-only' }],
+        });
+        await expect(
+          createBatch(runId, [{ event: late, occurredAt }, { event: earlier }], fresh),
+        ).resolves.toMatchObject({
+          allocated: 1,
+          results: [{ status: 200, event }, { status: 409 }],
+        });
+        await expect(
+          createBatch(runId, [{ event: late }], { ...fresh, expectedSeqInBand: 3, eventCount: 6 }),
+        ).resolves.toMatchObject({ allocated: 0, results: [{ status: 409 }] });
+      } else {
+        await expect(events.create(runId, late, stale)).rejects.toMatchObject({
+          name: 'InBandSupersededError',
+        });
+        await expect(events.create(runId, late)).rejects.toMatchObject({
+          status: 409,
+          code: 'wait-completion-in-band-only',
+        });
+        await expect(events.create(runId, earlier, fresh)).rejects.toBeInstanceOf(
+          EntityConflictError,
+        );
+        await expect(events.create(runId, late, { ...fresh, occurredAt })).resolves.toMatchObject({
+          event,
+        });
+        await expect(
+          events.create(runId, late, { ...fresh, expectedSeqInBand: 3 }),
+        ).rejects.toBeInstanceOf(EntityConflictError);
+      }
+
+      const page = await events.list({ runId });
+      expect(page.snapshot).toEqual({ seq: 6, seqInBand: 3 });
+      expect(page.data.filter((item) => item.eventType === 'wait_completed')).toHaveLength(2);
+    },
+  );
+
+  it('refuses a spec 9 wait creation racing a terminal transition', async () => {
+    const { run } = await events.create(null, {
+      eventType: 'run_created',
+      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+      eventData: { deploymentId: 'audit-deploy', workflowName: 'audit-wf', input: [] },
+    });
+    if (!run) throw new Error('Run was not created');
+    const correlationId = 'late-creation';
+    const connection = await mysql.createConnection(dbUrl);
+    try {
+      await connection.beginTransaction();
+      await connection.query(
+        "UPDATE `workflow`.`workflow_runs` SET `status` = 'cancelled' WHERE `id` = ?",
+        [run.runId],
+      );
+      const created = events
+        .create(
+          run.runId,
+          { eventType: 'wait_created', correlationId, eventData: { resumeAt: new Date() } },
+          { inBand: true, expectedSeqInBand: 1 },
+        )
+        .catch((error: unknown) => error);
+      const outcome = await Promise.race([
+        created,
+        new Promise((resolve) => setTimeout(resolve, 500, 'blocked')),
+      ]);
+      expect(outcome).toBe('blocked');
+      await connection.commit();
+      expect(await created).toBeInstanceOf(EntityConflictError);
+    } finally {
+      connection.destroy();
+    }
+    const page = await events.list({ runId: run.runId });
+    expect(page.snapshot).toEqual({ seq: 1, seqInBand: 1 });
+    expect(page.data.map(({ eventType }) => eventType)).toEqual(['run_created']);
+  }, 30_000);
 
   it('allocates dense slots in repeated 64-way appends', async () => {
     const width = 64;
