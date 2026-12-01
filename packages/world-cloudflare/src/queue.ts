@@ -87,7 +87,7 @@ interface CloudflareQueue {
 /** Subset of the WorkflowRunDO RPC surface used for queue dedup claims. */
 export interface InflightClaimStub {
   claimInflight(params: { messageId: string; staleMs: number }): Promise<{ claimed: boolean }>;
-  releaseInflight(): Promise<void>;
+  releaseInflight(messageId: string): Promise<void>;
 }
 
 export interface InflightClaimNamespace {
@@ -107,6 +107,7 @@ interface QueueEnvelope {
   message: QueuePayload;
   idempotencyKey?: string;
   timestamp: number;
+  notBefore?: number;
   /**
    * Number of *failed* deliveries accumulated across suspension re-sends.
    *
@@ -280,6 +281,34 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
   const generateMessageId = monotonicFactory();
   const testPump = createTestPump(config);
 
+  async function sendEnvelope(
+    envelope: {
+      notBefore?: number;
+      message?: unknown;
+      messageId?: string;
+      queueName?: string;
+      deliveryFailures?: number;
+      suspensionCount?: number;
+    },
+    delaySeconds?: number,
+  ) {
+    const maxDelay = 86400;
+    const seconds = Math.ceil(delaySeconds ?? 0);
+    if (!Number.isFinite(seconds) || seconds < 0) throw new RangeError('Invalid queue delay');
+    const body = stringify({
+      ...envelope,
+      notBefore:
+        seconds > maxDelay ? (envelope.notBefore ?? Date.now() + seconds * 1000) : undefined,
+    });
+    if (new TextEncoder().encode(body).length > 128 * 1024) {
+      throw new RangeError('Cloudflare queue envelope exceeds 128 KiB');
+    }
+    await env.WORKFLOW_QUEUE.send(body, {
+      contentType: 'text',
+      delaySeconds: Math.min(seconds, maxDelay),
+    });
+  }
+
   function isTestMode(): boolean {
     return process.env.VITEST === 'true' || process.env.NODE_ENV === 'test';
   }
@@ -326,10 +355,7 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
         timestamp: Date.now(),
       };
 
-      await env.WORKFLOW_QUEUE.send(stringify(envelope), {
-        contentType: 'text',
-        delaySeconds: opts?.delaySeconds,
-      });
+      await sendEnvelope(envelope, opts?.delaySeconds);
 
       return { messageId };
     },
@@ -387,6 +413,7 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
       return async (req: Request) => {
         const retryCount = Number.parseInt(req.headers.get('CF-Queue-Retry-Count') || '0', 10);
 
+        let claimIdentity: string | undefined;
         let claimStub: InflightClaimStub | undefined;
         try {
           const body = parse<unknown>(await req.text());
@@ -410,6 +437,11 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
             return new Response('Invalid queue', { status: 400 });
           }
 
+          if (envelope.notBefore !== undefined && envelope.notBefore > Date.now()) {
+            await sendEnvelope(envelope, (envelope.notBefore - Date.now()) / 1000);
+            return new Response('Scheduled');
+          }
+
           // Only failed deliveries count. `deliveryFailures` carries the total
           // across suspension re-sends, each of which resets Cloudflare's own
           // retry count to 0.
@@ -425,7 +457,7 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
           // Cloudflare message (and so a new CF-Queue-Message-Id) for what is
           // logically the same delivery. The envelope's own id is stable across
           // both re-sends and Cloudflare retries, so it keys the claim.
-          const claimIdentity = envelope.messageId || messageIdStr;
+          claimIdentity = envelope.messageId || messageIdStr;
 
           // Consumer-side dedup: claim the idempotencyKey before invoking the
           // handler. A redelivery of the SAME message re-enters its own
@@ -489,23 +521,21 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
             debug('[Cloudflare Queue Handler] Handler requested redelivery:', {
               timeoutSeconds: result.timeoutSeconds,
             });
-            await env.WORKFLOW_QUEUE.send(
-              stringify({
+            await sendEnvelope(
+              {
                 ...envelope,
                 deliveryFailures: deliveryFailures + retryCount,
                 suspensionCount: suspensions,
-              }),
-              {
-                contentType: 'text',
-                delaySeconds: Math.max(0, Math.ceil(result.timeoutSeconds)),
+                notBefore: undefined,
               },
+              Math.max(0, result.timeoutSeconds),
             );
             return new Response(JSON.stringify({ ok: true, suspended: true }), { status: 200 });
           }
 
           // Release the claim ONLY on successful completion.
-          if (claimStub) {
-            await claimStub.releaseInflight();
+          if (claimStub && claimIdentity) {
+            await claimStub.releaseInflight(claimIdentity);
           }
 
           return new Response('OK', { status: 200 });
@@ -518,8 +548,8 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
               status,
               error: String(error),
             });
-            if (claimStub) {
-              await claimStub.releaseInflight();
+            if (claimStub && claimIdentity) {
+              await claimStub.releaseInflight(claimIdentity);
             }
             return new Response(JSON.stringify({ error: String(error), permanent: true }), {
               status: 200,

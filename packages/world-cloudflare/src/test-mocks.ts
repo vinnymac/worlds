@@ -1,3 +1,5 @@
+import { tokenCoordinator } from './token.js';
+import type { CloudflareStorageConfig } from './storage.js';
 /**
  * Test mocks for Node.js environment.
  *
@@ -97,7 +99,10 @@ class MockWorkflowRunDOStub {
    * concurrent applyEvent calls arbitrate slots one at a time. */
   private writeChain: Promise<unknown> = Promise.resolve();
 
-  constructor(runId: string) {
+  constructor(
+    runId: string,
+    private env: CloudflareStorageConfig['env'],
+  ) {
     this.store = createMemoryStore(() => getDOStorage(runId));
   }
 
@@ -105,6 +110,20 @@ class MockWorkflowRunDOStub {
     const next = this.writeChain.then(operation, operation);
     this.writeChain = next.catch(() => undefined);
     return next;
+  }
+
+  async createTokenHook(token: string, request: ApplyEventRequest) {
+    return this.serialize(() => tokenCoordinator(this.store, this.env, token).create(request));
+  }
+
+  async releaseTokenHook(token: string, runId: string, hookId: string) {
+    return this.serialize(() =>
+      tokenCoordinator(this.store, this.env, token).release(runId, hookId),
+    );
+  }
+
+  async getTokenHook(token: string) {
+    return this.serialize(() => tokenCoordinator(this.store, this.env, token).owner());
   }
 
   async applyEvent(request: ApplyEventRequest): Promise<ApplyEventOutcome> {
@@ -230,8 +249,9 @@ class MockWorkflowRunDOStub {
     return { claimed: true };
   }
 
-  async releaseInflight(): Promise<void> {
-    await this.store.delete('claim');
+  async releaseInflight(messageId: string): Promise<void> {
+    const owner = await this.store.get<InflightClaim>('claim');
+    if (owner?.messageId === messageId) await this.store.delete('claim');
   }
 }
 
@@ -356,9 +376,13 @@ class MockDurableObjectNamespace<T> {
  * Create mock environment for tests
  */
 export function createMockEnv() {
+  const index = new MockKVNamespace();
+  const db: MockDurableObjectNamespace<MockWorkflowRunDOStub> = new MockDurableObjectNamespace(
+    (name) => new MockWorkflowRunDOStub(name, { WORKFLOW_DB: db, WORKFLOW_INDEX: index }),
+  );
   return {
-    WORKFLOW_DB: new MockDurableObjectNamespace((name) => new MockWorkflowRunDOStub(name)),
-    WORKFLOW_INDEX: new MockKVNamespace(),
+    WORKFLOW_DB: db,
+    WORKFLOW_INDEX: index,
     WORKFLOW_QUEUE: {
       send: async () => {},
     },

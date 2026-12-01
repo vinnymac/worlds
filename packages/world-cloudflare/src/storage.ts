@@ -54,6 +54,9 @@ import { compact } from './util.js';
  * structurally to avoid a circular type reference on the DO class.
  */
 export interface WorkflowRunDOStub {
+  createTokenHook(token: string, request: ApplyEventRequest): Promise<ApplyEventOutcome>;
+  getTokenHook(token: string): Promise<Hook | null>;
+  releaseTokenHook(token: string, runId: string, hookId: string): Promise<void>;
   applyEvent(request: ApplyEventRequest): Promise<ApplyEventOutcome>;
   setAttributes(
     changes: AttributeChange[],
@@ -349,34 +352,20 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
 
         const stub = getRunDO(effectiveRunId);
 
-        // hook_created needs to know who currently holds the token in the
-        // global index. The check-then-write across KV and the DO is not
-        // atomic (KV has no compare-and-swap); the DO-side hook_created event
-        // marker keeps same-run replays exactly-once, while cross-run token
-        // races remain best-effort, matching KV's consistency model.
-        let tokenHolder: ApplyEventRequest['tokenHolder'];
-        if (data.eventType === 'hook_created') {
-          const raw = await env.WORKFLOW_INDEX.get(`hook:${data.eventData.token}`);
-          if (raw) {
-            const holder = parse<Hook>(raw);
-            tokenHolder = { runId: holder.runId, hookId: holder.hookId };
-          } else {
-            tokenHolder = null;
-          }
-        }
-
-        // Guards, slot allocation, event append, and entity mutation run in
-        // ONE DO storage transaction (see apply-event.ts). The event is
-        // schema-validated before anything is persisted. `eventCount` rides
-        // along so bump-and-report is computed atomically with the append.
-        const outcome = await stub.applyEvent({
+        const request = {
           runId: effectiveRunId,
           data,
-          tokenHolder,
           eventCount: params?.eventCount,
           skipPreload: params?.skipPreload === true,
           sinceCursor: params?.sinceCursor,
-        });
+        };
+        const outcome =
+          data.eventType === 'hook_created'
+            ? await getRunDO(`token:${data.eventData.token}`).createTokenHook(
+                data.eventData.token,
+                request,
+              )
+            : await stub.applyEvent(request);
 
         if (!outcome.ok) {
           // A duplicate run_created is the retry of a create whose KV index
@@ -416,14 +405,15 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         }
         if (outcome.hookToIndex) {
           const serialized = stringify(outcome.hookToIndex);
-          kvWrites.push(
-            env.WORKFLOW_INDEX.put(`hook:${outcome.hookToIndex.token}`, serialized),
-            env.WORKFLOW_INDEX.put(`hookid:${outcome.hookToIndex.hookId}`, serialized),
-          );
+          kvWrites.push(env.WORKFLOW_INDEX.put(`hookid:${outcome.hookToIndex.hookId}`, serialized));
         }
         for (const released of outcome.releasedHooks) {
           kvWrites.push(
-            env.WORKFLOW_INDEX.delete(`hook:${released.token}`),
+            getRunDO(`token:${released.token}`).releaseTokenHook(
+              released.token,
+              effectiveRunId,
+              released.hookId,
+            ),
             env.WORKFLOW_INDEX.delete(`hookid:${released.hookId}`),
           );
         }
@@ -590,14 +580,9 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
       },
 
       async getByToken(token: string, params?: GetHookParams) {
-        const raw = await env.WORKFLOW_INDEX.get(`hook:${token}`);
-
-        if (!raw) {
-          throw new HookNotFoundError(token);
-        }
-
-        const hook = parseHook(parse<Hook>(raw));
-        return filterHookData(hook, params?.resolveData ?? 'all');
+        const hook = await getRunDO(`token:${token}`).getTokenHook(token);
+        if (!hook) throw new HookNotFoundError(token);
+        return filterHookData(parseHook(hook), params?.resolveData ?? 'all');
       },
 
       async list(params: ListHooksParams): Promise<PaginatedResponse<Hook>> {

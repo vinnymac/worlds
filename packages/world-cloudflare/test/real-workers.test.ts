@@ -15,7 +15,7 @@ import type { WorkflowRunDOStub } from '../src/storage.js';
 
 interface InflightClaimStubLike {
   claimInflight(params: { messageId: string; staleMs: number }): Promise<{ claimed: boolean }>;
-  releaseInflight(): Promise<void>;
+  releaseInflight(messageId: string): Promise<void>;
 }
 
 type RunStub = WorkflowRunDOStub & InflightClaimStubLike;
@@ -58,6 +58,38 @@ describe('Real Cloudflare Durable Objects', () => {
     // between tests, so each test gets its own DO instance via a unique name.
     runId = `wrun_${crypto.randomUUID()}`;
     stub = getRunStub(runId);
+  });
+
+  it('arbitrates concurrent token owners and ignores a stale release', async () => {
+    const token = crypto.randomUUID();
+    const coordinator = getRunStub('token:' + token);
+    const runs = [runId, crypto.randomUUID()];
+    for (const id of runs)
+      expectOk(await getRunStub(id).applyEvent({ ...runCreated(), runId: id }));
+    const results = await Promise.all(
+      runs.map((id) =>
+        coordinator.createTokenHook(token, {
+          runId: id,
+          data: { eventType: 'hook_created', correlationId: 'hook_' + id, eventData: { token } },
+        }),
+      ),
+    );
+    expect(results.map((res) => expectOk(res).event?.eventType).sort()).toEqual([
+      'hook_conflict',
+      'hook_created',
+    ]);
+    const first = await coordinator.getTokenHook(token);
+    if (!first) throw new Error('missing token owner');
+    await coordinator.releaseTokenHook(token, first.runId, first.hookId);
+    const second = runs.find((id) => id !== first.runId)!;
+    expectOk(
+      await coordinator.createTokenHook(token, {
+        runId: second,
+        data: { eventType: 'hook_created', correlationId: 'other', eventData: { token } },
+      }),
+    );
+    await coordinator.releaseTokenHook(token, first.runId, first.hookId);
+    expect((await coordinator.getTokenHook(token))?.runId).toBe(second);
   });
 
   describe('WorkflowRunDO.applyEvent - run lifecycle', () => {
@@ -550,7 +582,11 @@ describe('Real Cloudflare Durable Objects', () => {
       const stolen = await claimStub.claimInflight({ messageId: 'msg_b', staleMs: 0 });
       expect(stolen.claimed).toBe(true);
 
-      await claimStub.releaseInflight();
+      await claimStub.releaseInflight('msg_a');
+      expect((await claimStub.claimInflight({ messageId: 'msg_c', staleMs: 60000 })).claimed).toBe(
+        false,
+      );
+      await claimStub.releaseInflight('msg_b');
       const afterRelease = await claimStub.claimInflight({ messageId: 'msg_c', staleMs: 60_000 });
       expect(afterRelease.claimed).toBe(true);
     });
