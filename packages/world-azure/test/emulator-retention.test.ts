@@ -1,0 +1,246 @@
+/**
+ * Real-emulator retention and resume-dedup tests. storage.test.ts covers the
+ * same rules against an in-memory mock; here a purge is interrupted partway
+ * through by a faulty container and finished by a fresh storage instance.
+ */
+import { CosmosClient } from '@azure/cosmos';
+import type { Container } from '@azure/cosmos';
+import { EntityConflictError } from '@workflow/errors';
+import { RETENTION_ATTRIBUTE, RETENTION_ZERO } from '@workflow/world';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createStorage } from '../src/storage.js';
+import { createStreamer } from '../src/streamer.js';
+
+const IS_WINDOWS = process.platform === 'win32';
+const DEPLOYMENT = 'retention-deployment';
+
+/** Fails every purge batch after the first `allowed` ones, as a crash would. */
+function crashingContainer(container: Container, allowed: number): Container {
+  let purgeBatches = 0;
+  const items = new Proxy(container.items, {
+    get(target, prop, receiver) {
+      if (prop !== 'batch') return Reflect.get(target, prop, receiver);
+      return (...args: Parameters<typeof target.batch>) => {
+        const [operations] = args;
+        const isPurge = operations.every(
+          (op) =>
+            op.operationType === 'Replace' &&
+            'resourceBody' in op &&
+            (op.resourceBody as { purged?: unknown }).purged === true,
+        );
+        if (isPurge && ++purgeBatches > allowed) {
+          return Promise.reject(new Error('simulated crash during purge'));
+        }
+        return target.batch(...args);
+      };
+    },
+  });
+  return new Proxy(container, {
+    get(target, prop, receiver) {
+      return prop === 'items' ? items : Reflect.get(target, prop, receiver);
+    },
+  });
+}
+
+describe.skipIf(IS_WINDOWS)('Retention and resume dedup (real Cosmos DB emulator)', () => {
+  let emulator: import('@testcontainers/azure-cosmosdb-emulator').StartedAzureCosmosDbEmulatorContainer;
+  let client: CosmosClient;
+  let runsContainer: Container;
+  let hooksContainer: Container;
+  let streamsContainer: Container;
+
+  function newStorage(container: Container = runsContainer) {
+    const streamer = createStreamer({ streamsContainer });
+    const storage = createStorage({
+      container,
+      hooksByTokenContainer: hooksContainer,
+      deploymentId: DEPLOYMENT,
+      purgeStreams: (runId) => streamer.purgeRun(runId),
+    });
+    return { storage, streamer };
+  }
+
+  beforeAll(async () => {
+    const { AzureCosmosDbEmulatorContainer } =
+      await import('@testcontainers/azure-cosmosdb-emulator');
+    emulator = await new AzureCosmosDbEmulatorContainer(
+      'mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-preview',
+    ).start();
+    client = new CosmosClient({
+      endpoint: emulator.getEndpoint(),
+      key: emulator.getKey(),
+      connectionPolicy: { requestTimeout: 30000 },
+      ...(emulator.getEndpoint().startsWith('http://') && { allowInsecureConnection: true }),
+    });
+    const { database } = await client.databases.createIfNotExists({ id: 'retention-db' });
+    await Promise.all([
+      database.containers.createIfNotExists({
+        id: 'workflow_runs',
+        partitionKey: { paths: ['/runId'] },
+      }),
+      database.containers.createIfNotExists({
+        id: 'hooks_by_token',
+        partitionKey: { paths: ['/token'] },
+      }),
+      database.containers.createIfNotExists({
+        id: 'workflow_streams',
+        partitionKey: { paths: ['/streamId'] },
+      }),
+    ]);
+    runsContainer = database.container('workflow_runs');
+    hooksContainer = database.container('hooks_by_token');
+    streamsContainer = database.container('workflow_streams');
+  }, 420_000);
+
+  afterAll(async () => {
+    client?.dispose();
+    if (emulator) await emulator.stop();
+  });
+
+  async function countDocs(runId: string, purged: boolean): Promise<number> {
+    const { resources } = await runsContainer.items
+      .query<number>(
+        {
+          query:
+            'SELECT VALUE COUNT(1) FROM c WHERE c.runId = @runId AND c.type != "run" AND ' +
+            (purged ? 'IS_DEFINED(c.purged)' : 'NOT IS_DEFINED(c.purged)'),
+          parameters: [{ name: '@runId', value: runId }],
+        },
+        { partitionKey: runId },
+      )
+      .fetchAll();
+    return resources[0] ?? 0;
+  }
+
+  async function runDoc(runId: string) {
+    const { resource } = await runsContainer.item(`run:${runId}`, runId).read<{
+      purgePending?: boolean;
+    }>();
+    return resource;
+  }
+
+  async function seedZeroRetentionRun(
+    storage: ReturnType<typeof createStorage>,
+    stepCount: number,
+  ) {
+    const created = await storage.events.create(null, {
+      eventType: 'run_created',
+      eventData: {
+        deploymentId: DEPLOYMENT,
+        workflowName: 'retention-workflow',
+        input: ['secret-input'],
+        attributes: { [RETENTION_ATTRIBUTE]: RETENTION_ZERO },
+        allowReservedAttributes: true as const,
+      },
+    });
+    const runId = created.run?.runId;
+    if (!runId) throw new Error('run not created');
+    await storage.events.create(runId, { eventType: 'run_started' });
+    for (let i = 0; i < stepCount; i++) {
+      await storage.events.create(runId, {
+        eventType: 'step_created',
+        correlationId: `step-${i}`,
+        eventData: { stepName: 'work', input: [`step-secret-${i}`] },
+      });
+    }
+    return runId;
+  }
+
+  it('finishes a purge interrupted partway through, from a fresh storage instance', async () => {
+    const crashed = newStorage(crashingContainer(runsContainer, 1));
+    // Two full purge pages of steps, so the crash lands between batches.
+    const runId = await seedZeroRetentionRun(crashed.storage, 120);
+    await crashed.streamer.streams.write(runId, 'out', 'stream-secret');
+
+    await expect(
+      crashed.storage.events.create(runId, { eventType: 'run_completed', eventData: {} }),
+    ).rejects.toThrow('simulated crash during purge');
+
+    // Partway: some payloads are scrubbed, others are not, and the run is flagged.
+    expect(await countDocs(runId, true)).toBeGreaterThan(0);
+    expect(await countDocs(runId, false)).toBeGreaterThan(0);
+    expect((await runDoc(runId))?.purgePending).toBe(true);
+
+    // A new process starts from nothing but the stored state.
+    const fresh = newStorage();
+    expect(await fresh.storage.resumePendingPurges()).toBeGreaterThanOrEqual(1);
+
+    expect(await countDocs(runId, false)).toBe(0);
+    expect((await runDoc(runId))?.purgePending).toBeUndefined();
+    const log = (await fresh.storage.events.list({ runId })).data;
+    expect(JSON.stringify(log.map((e) => ('eventData' in e ? e.eventData : null)))).not.toMatch(
+      /step-secret|secret-input/,
+    );
+    const step = await fresh.storage.steps.get(runId, 'step-5');
+    expect(step.input).toBeUndefined();
+    const chunks = await fresh.streamer.streams.getChunks(runId, 'out');
+    expect(chunks.data).toHaveLength(0);
+
+    // Nothing is left to finish.
+    expect(await fresh.storage.resumePendingPurges()).toBe(0);
+  });
+
+  describe('hook_received resume dedup', () => {
+    async function runWithHook(storage: ReturnType<typeof createStorage>, token: string) {
+      const created = await storage.events.create(null, {
+        eventType: 'run_created',
+        eventData: { deploymentId: DEPLOYMENT, workflowName: 'resume-workflow', input: [] },
+      });
+      const runId = created.run?.runId;
+      if (!runId) throw new Error('run not created');
+      await storage.events.create(runId, { eventType: 'run_started' });
+      await storage.events.create(runId, {
+        eventType: 'hook_created',
+        correlationId: 'hook-r',
+        eventData: { token },
+      });
+      return runId;
+    }
+    const received = (token: string) =>
+      ({
+        eventType: 'hook_received' as const,
+        correlationId: 'hook-r',
+        eventData: { token, payload: new Uint8Array([9]) },
+      }) as const;
+
+    it('collapses concurrent deliveries of one resumeId onto one event', async () => {
+      const { storage } = newStorage();
+      const runId = await runWithHook(storage, 'dedup-concurrent');
+      const results = await Promise.all(
+        Array.from({ length: 6 }, () =>
+          storage.events.create(runId, received('dedup-concurrent'), { resumeId: 'resume-c' }),
+        ),
+      );
+      expect(new Set(results.map((r) => r.event?.eventId)).size).toBe(1);
+      const log = (await storage.events.list({ runId })).data;
+      expect(log.filter((e) => e.eventType === 'hook_received')).toHaveLength(1);
+    });
+
+    it('answers a committed resume from a fresh instance after the run ended', async () => {
+      const first = newStorage();
+      const runId = await runWithHook(first.storage, 'dedup-ended');
+      const committed = await first.storage.events.create(runId, received('dedup-ended'), {
+        resumeId: 'resume-x',
+        resumePayloadDigest: 'digest-a',
+      });
+      await first.storage.events.create(runId, { eventType: 'run_completed', eventData: {} });
+
+      const second = newStorage();
+      const again = await second.storage.events.create(runId, received('dedup-ended'), {
+        resumeId: 'resume-x',
+        resumePayloadDigest: 'digest-a',
+      });
+      expect(again.event?.eventId).toBe(committed.event?.eventId);
+
+      await expect(
+        second.storage.events.create(runId, received('dedup-ended'), {
+          resumeId: 'resume-x',
+          resumePayloadDigest: 'digest-b',
+        }),
+      ).rejects.toSatisfy((err) => EntityConflictError.is(err));
+
+      const log = (await second.storage.events.list({ runId })).data;
+      expect(log.filter((e) => e.eventType === 'hook_received')).toHaveLength(1);
+    });
+  });
+});
