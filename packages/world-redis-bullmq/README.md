@@ -124,6 +124,10 @@ reports a per-run outcome; `queue.queueBatch` adds every valid message in one
 BullMQ `addBulk` transaction and reports a malformed entry without failing
 the batch.
 
+`experimental_snapshots` keeps one snapshot envelope per run, stored as raw
+bytes. A save on an ended run stores nothing, and the terminal run transition
+deletes the snapshot in the same script that ends the run.
+
 ## Data Retention
 
 A run started with `retention: 0` (the `$retention` attribute set to `"0"`)
