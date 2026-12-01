@@ -1,5 +1,5 @@
 import type { Container, JSONObject, OperationInput, SqlQuerySpec } from '@azure/cosmos';
-import { BulkOperationType } from '@azure/cosmos';
+import { BulkOperationType, ChangeFeedStartFrom } from '@azure/cosmos';
 import {
   EntityConflictError,
   HookConflictError,
@@ -17,6 +17,7 @@ import type {
   CreateEventParams,
   CreateEventRequest,
   Event,
+  EventsSubscribeOptions,
   EventResult,
   DeleteRunDataResult,
   DeleteRunsDataRequest,
@@ -139,6 +140,8 @@ interface CosmosStorageConfig {
   maxEventsPerRun?: number;
   /** Drops a run's stream chunks when its data is purged. */
   purgeStreams?: (runId: string) => Promise<void>;
+  /** How often `events.subscribe` reads the run's change feed. Defaults to 250 ms. */
+  eventFeedPollIntervalMs?: number;
 }
 
 /** Event document fields minus identity; the slot allocator assigns the id. */
@@ -3347,6 +3350,84 @@ export function createStorage(
 
     events: {
       create,
+
+      subscribe(
+        runId: string,
+        afterSlot: number,
+        onEvent: (event: Event) => void,
+        options?: EventsSubscribeOptions,
+      ): () => void {
+        const abort = new AbortController();
+        let nextSlot = Math.max(afterSlot + 1, FIRST_EVENT_SLOT);
+        const stop = () => abort.abort();
+        const fail = (error: unknown) => {
+          if (abort.signal.aborted) return;
+          stop();
+          options?.onError?.(error);
+        };
+        // A batch of docs is delivered in slot order; a gap or a failing
+        // consumer ends the feed, and the runtime's own poll covers the rest.
+        const deliver = (batch: Event[]) => {
+          const events = [...batch].sort((a, b) =>
+            a.eventId < b.eventId ? -1 : a.eventId > b.eventId ? 1 : 0,
+          );
+          for (const event of events) {
+            if (abort.signal.aborted) return;
+            const slot = eventIdToSlot(event.eventId);
+            if (slot === null || slot < nextSlot) continue;
+            if (slot > nextSlot) {
+              fail(new Error(`Event feed of ${runId} skipped slot ${nextSlot}`));
+              return;
+            }
+            nextSlot = slot + 1;
+            try {
+              onEvent(event);
+            } catch (error) {
+              fail(error);
+              return;
+            }
+          }
+        };
+        const pollMs = config.eventFeedPollIntervalMs ?? 250;
+        void (async () => {
+          try {
+            // Pin the feed to now, then replay the tail: an event committed in
+            // between shows up in both and is dropped by slot.
+            const feed = container.items.getChangeFeedIterator<Record<string, unknown>>({
+              changeFeedStartFrom: ChangeFeedStartFrom.Now(runId),
+            });
+            await feed.readNext();
+            let cursor = afterSlot >= FIRST_EVENT_SLOT ? slotToEventId(afterSlot) : undefined;
+            for (;;) {
+              if (abort.signal.aborted) return;
+              const page = await listEventsImpl({
+                runId,
+                resolveData: 'all',
+                pagination: { limit: 100, sortOrder: 'asc', ...(cursor && { cursor }) },
+              });
+              deliver(page.data);
+              if (!page.hasMore || !page.cursor) break;
+              cursor = page.cursor;
+            }
+            while (!abort.signal.aborted) {
+              const response = await feed.readNext();
+              if (abort.signal.aborted) return;
+              if (response.result && response.result.length > 0) {
+                deliver(
+                  response.result
+                    .filter((doc) => doc.type === 'event' && typeof doc.eventId === 'string')
+                    .map((doc) => deserializeEvent(doc)),
+                );
+              } else {
+                await new Promise((resolve) => setTimeout(resolve, pollMs));
+              }
+            }
+          } catch (error) {
+            fail(error);
+          }
+        })();
+        return stop;
+      },
 
       async get(runId: string, eventId: string, params?: GetEventParams): Promise<Event> {
         const doc = await readRunPartitionDoc(runId, `event:${runId}:${eventId}`);
