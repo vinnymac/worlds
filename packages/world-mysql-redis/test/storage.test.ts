@@ -35,6 +35,7 @@ import {
   createEventsStorage,
   createHooksStorage,
   createRunsStorage,
+  createSnapshotsStorage,
   createStepsStorage,
   startPurgeBackstop,
 } from '../src/storage.js';
@@ -66,6 +67,7 @@ describe('Storage (MySQL + Redis integration)', () => {
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_start_hook_admissions`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_in_band_fences`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_stream_write_locks`');
+    await connection.query('TRUNCATE TABLE `workflow`.`workflow_snapshots`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_events`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_steps`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_hooks`');
@@ -269,6 +271,32 @@ describe('Storage (MySQL + Redis integration)', () => {
       eventType: 'run_cancelled',
       eventData: { cancelReason: 'test reason' },
     });
+  });
+
+  it('round-trips snapshot bytes with their metadata and clears them at termination', async () => {
+    const run = await createRun();
+    const snapshots = createSnapshotsStorage(db);
+    expect(await snapshots.load(run.runId)).toBeNull();
+    const metadata = {
+      eventsCursor: slotToEventId(1),
+      createdAt: new Date(),
+      eventCount: 1,
+      formatVersion: 4,
+      clockMs: 100,
+      rngDraws: 7,
+      serdeRootPtr: 3,
+      lastUlid: ulid(),
+      engineVersion: 'test',
+    };
+    await snapshots.save(run.runId, new Uint8Array([1, 2]), metadata);
+    const latest = { ...metadata, eventsCursor: null, eventCount: 2 };
+    const data = new Uint8Array([3, 4]);
+    await snapshots.save(run.runId, data, latest);
+    expect(await snapshots.load(run.runId)).toEqual({ data, metadata: latest });
+    await events.create(run.runId, { eventType: 'run_cancelled' });
+    await snapshots.save(run.runId, data, latest);
+    expect(await snapshots.load(run.runId)).toBeNull();
+    await snapshots.delete(run.runId);
   });
 
   describeStorageContract(() => ({ events, runs, steps }));

@@ -257,6 +257,11 @@ const blob = customType<{ data: Buffer; notNull: false; default: false }>({
   },
 });
 
+export const snapshots = schema.table('workflow_snapshots', {
+  runId: varchar('run_id', { length: 255 }).primaryKey(),
+  data: blob('data').notNull(),
+});
+
 export const streamWriteLocks = schema.table(
   'workflow_stream_write_locks',
   {
