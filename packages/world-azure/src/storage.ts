@@ -68,6 +68,7 @@ import {
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  TERMINAL_WORKFLOW_RUN_STATUSES,
   MAX_EVENT_SLOT,
   purgesUserDataOnFinish,
   requiresNewerWorld,
@@ -119,6 +120,7 @@ type DocType =
   | 'step'
   | 'hook'
   | 'wait'
+  | 'waitdone'
   | 'attrclaim'
   | 'resume'
   | 'startdecision'
@@ -1553,9 +1555,27 @@ export function createStorage(
   }
 
   /**
+   * A batch operation that fails (412) unless the run is still live. It
+   * rewrites one field with its own value, so it conflicts with no concurrent
+   * writer, only with a terminal transition that came first.
+   */
+  function liveRunGuard(runDoc: CosmosDoc): OperationInput {
+    return {
+      operationType: BulkOperationType.Patch,
+      id: runDoc.id as string,
+      resourceBody: {
+        operations: [{ op: 'set', path: '/specVersion', value: runDoc.specVersion as number }],
+        condition: `from c where NOT (c.status IN (${TERMINAL_WORKFLOW_RUN_STATUSES.map((status) => `'${status}'`).join(', ')}))`,
+      },
+    };
+  }
+
+  /**
    * Internal: create a wait entity (called from events.create for wait_created).
    * Duplicate wait_created for the same correlationId -> EntityConflictError,
-   * which the runtime's suspended-replay catch path swallows.
+   * which the runtime's suspended-replay catch path swallows. The run document
+   * rides the batch behind its etag, so a terminal transition that lands after
+   * the caller's guard 412s the commit and is refused on the re-read.
    */
   async function createWaitFromEvent(
     runId: string,
@@ -1563,6 +1583,7 @@ export function createStorage(
     eventData: Record<string, unknown> | undefined,
     specVersion: number,
     body: EventBody,
+    initialRunDoc?: CosmosDoc,
   ): Promise<{ wait: Wait; eventDoc: CosmosDoc }> {
     const now = new Date(body.createdAt);
     const waitDoc: CosmosDoc = {
@@ -1578,68 +1599,123 @@ export function createStorage(
       updatedAt: now.toISOString(),
     };
 
-    let eventDoc: CosmosDoc;
-    try {
-      eventDoc = await commitEventAtNextSlot(body, () => [
-        { operationType: BulkOperationType.Create, resourceBody: toResourceBody(waitDoc) },
-      ]);
-    } catch (error: unknown) {
-      if (isConflictError(error) || isWrappedBatchError(error)) {
-        const existing = await readRunPartitionDoc(runId, `wait:${runId}:${correlationId}`);
-        if (existing) {
-          throw new EntityConflictError(`Wait "${correlationId}" already exists`);
-        }
+    let lastError: unknown;
+    for (let attempt = 0; attempt < MAX_TRANSITION_ATTEMPTS; attempt++) {
+      const runDoc = attempt === 0 && initialRunDoc ? initialRunDoc : await getRunDoc(runId);
+      if (!runDoc) throw new WorkflowRunNotFoundError(runId);
+      if (isTerminalWorkflowRunStatus(runDoc.status as string)) {
+        throw new EntityConflictError(
+          `Cannot create new entities on run in terminal state "${runDoc.status}"`,
+        );
       }
-      throw error;
+      try {
+        const eventDoc = await commitEventAtNextSlot(body, () => [
+          { operationType: BulkOperationType.Create, resourceBody: toResourceBody(waitDoc) },
+          liveRunGuard(runDoc),
+        ]);
+        return { wait: deserializeWait(waitDoc), eventDoc };
+      } catch (error: unknown) {
+        if (
+          isConflictError(error) ||
+          isWrappedBatchError(error) ||
+          isPreconditionFailedError(error)
+        ) {
+          if (await readRunPartitionDoc(runId, waitDoc.id as string)) {
+            throw new EntityConflictError(`Wait "${correlationId}" already exists`);
+          }
+          if (isWrappedBatchError(error) || isPreconditionFailedError(error)) {
+            lastError = error;
+            continue;
+          }
+        }
+        throw error;
+      }
     }
-    return { wait: deserializeWait(waitDoc), eventDoc };
+    throw lastError ?? new WorkflowWorldError(`Failed to create wait "${correlationId}"`);
   }
 
   /**
    * Internal: transition a wait entity to completed (called from events.create
    * for wait_completed). Duplicate completions -> EntityConflictError so
-   * at-least-once wake-up deliveries never append duplicate wait events.
-   * The run doc rides the batch behind its etag (same fence as hook_received)
-   * so a racing terminal transition 412s; the re-read refuses instead of
-   * landing behind the terminal event. The refusal is EntityConflictError,
-   * not RunExpiredError: core's wakeUpRun counts only EntityConflictError as
-   * a benign refusal and turns anything else into an AggregateError for the
-   * caller, which waking a run that already ended would hit every time.
+   * at-least-once wake-up deliveries never append duplicate wait events. A
+   * `waitdone` marker created in the same batch decides duplicates, because
+   * terminal cleanup deletes the wait entity.
+   *
+   * While the run is live the run doc rides the batch behind its etag so a
+   * racing terminal transition 412s; the re-read then refuses or, for a
+   * `lateInBand` completion on a spec 9+ run, appends without the entity
+   * (the contract keeps a valid in-band completion accepted after the run
+   * ended; the fence in commitEventsAtNextSlots still refuses a stale
+   * writer). Any other terminal arrival is EntityConflictError, not
+   * RunExpiredError: core's wakeUpRun counts only EntityConflictError as a
+   * benign refusal.
    */
   async function completeWaitFromEvent(
     runId: string,
     correlationId: string,
     body: EventBody,
-    initialRunDoc?: CosmosDoc,
-  ): Promise<{ wait: Wait; eventDoc: CosmosDoc }> {
+    initialRunDoc: CosmosDoc | undefined,
+    inBand: boolean,
+  ): Promise<{ wait?: Wait; eventDoc: CosmosDoc }> {
+    const waitId = `wait:${runId}:${correlationId}`;
+    const markerId = `waitdone:${runId}:${correlationId}`;
+    const marker = (): OperationInput => ({
+      operationType: BulkOperationType.Create,
+      resourceBody: toResourceBody({
+        id: markerId,
+        type: 'waitdone' as DocType,
+        runId,
+        correlationId,
+      }),
+    });
+    const duplicate = () => new EntityConflictError(`Wait "${correlationId}" already completed`);
+
     let lastError: unknown;
     for (let attempt = 0; attempt < MAX_TRANSITION_ATTEMPTS; attempt++) {
       // Fence before the wait read: terminal cleanup deletes wait docs, so a
-      // post-terminal arrival must refuse as expired, not as wait-not-found.
+      // post-terminal arrival must not read as wait-not-found.
       const fencedRunDoc = attempt === 0 && initialRunDoc ? initialRunDoc : await getRunDoc(runId);
       if (!fencedRunDoc) {
         throw new WorkflowRunNotFoundError(runId);
       }
-      if (isTerminalWorkflowRunStatus(fencedRunDoc.status as string)) {
-        throw new EntityConflictError(
-          `Cannot complete wait on run in terminal state "${fencedRunDoc.status}"`,
-        );
-      }
 
-      const doc = await readRunPartitionDoc(runId, `wait:${runId}:${correlationId}`);
-      if (!doc) {
-        // A miss can mean terminal cleanup already deleted the wait.
-        const recheck = await getRunDoc(runId);
-        if (recheck && isTerminalWorkflowRunStatus(recheck.status as string)) {
+      if (isTerminalWorkflowRunStatus(fencedRunDoc.status as string)) {
+        const late =
+          inBand && Number(fencedRunDoc.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR;
+        if (!late) {
           throw new EntityConflictError(
-            `Cannot complete wait on run in terminal state "${recheck.status}"`,
+            `Cannot complete wait on run in terminal state "${fencedRunDoc.status}"`,
           );
         }
+        if (await readRunPartitionDoc(runId, markerId)) throw duplicate();
+        try {
+          const eventDoc = await commitEventAtNextSlot(
+            runDataPurged(fencedRunDoc)
+              ? {
+                  ...body,
+                  ...(body.eventData !== undefined && { eventData: encodeCbor({}) }),
+                  purged: true,
+                }
+              : body,
+            () => [marker()],
+          );
+          return { eventDoc };
+        } catch (error: unknown) {
+          if (isConflictError(error) || isWrappedBatchError(error)) {
+            if (await readRunPartitionDoc(runId, markerId)) throw duplicate();
+          }
+          throw error;
+        }
+      }
+
+      const doc = await readRunPartitionDoc(runId, waitId);
+      if (!doc) {
+        // A miss can mean terminal cleanup deleted the wait since the read.
+        const recheck = await getRunDoc(runId);
+        if (recheck && isTerminalWorkflowRunStatus(recheck.status as string)) continue;
         throw new WorkflowWorldError(`Wait "${correlationId}" not found`, { status: 404 });
       }
-      if (doc.status === 'completed') {
-        throw new EntityConflictError(`Wait "${correlationId}" already completed`);
-      }
+      if (doc.status === 'completed') throw duplicate();
 
       const now = new Date();
       doc.status = 'completed';
@@ -1661,9 +1737,11 @@ export function createStorage(
             ...(typeof fencedRunDoc._etag === 'string' && { ifMatch: fencedRunDoc._etag }),
             resourceBody: toResourceBody(fencedRunDoc),
           },
+          marker(),
         ]);
       } catch (error: unknown) {
         if (isWrappedBatchError(error) || isPreconditionFailedError(error)) {
+          if (await readRunPartitionDoc(runId, markerId)) throw duplicate();
           lastError = error;
           continue;
         }
@@ -3150,6 +3228,7 @@ export function createStorage(
           eventData,
           effectiveSpecVersion,
           body,
+          runDoc,
         );
         return { event: toEvent(eventDoc, resolveData), wait };
       }
@@ -3169,8 +3248,9 @@ export function createStorage(
           correlationId as string,
           body,
           runDoc,
+          params?.inBand === true,
         );
-        return { event: toEvent(eventDoc, resolveData), wait };
+        return { event: toEvent(eventDoc, resolveData), ...(wait && { wait }) };
       }
       case 'attr_set': {
         // Merge the changes onto the run entity, committed atomically with

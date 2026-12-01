@@ -41,7 +41,8 @@ interface MockQueryIterator<T> {
 type MockBatchOperation =
   | { operationType: 'Create' | 'Upsert'; id?: string; resourceBody: MockDoc }
   | { operationType: 'Replace'; id: string; resourceBody: MockDoc }
-  | { operationType: 'Delete'; id: string };
+  | { operationType: 'Delete'; id: string }
+  | { operationType: 'Patch'; id: string; resourceBody: unknown };
 
 type MockBatchResult = { code: number; result: { statusCode: number }[] };
 
@@ -183,7 +184,9 @@ describe('Storage (Azure Cosmos DB integration)', () => {
           const statuses = operations.map((op) => {
             if (op.operationType === 'Create' && mockData.has(op.resourceBody.id)) return 409;
             if (
-              (op.operationType === 'Replace' || op.operationType === 'Delete') &&
+              (op.operationType === 'Replace' ||
+                op.operationType === 'Delete' ||
+                op.operationType === 'Patch') &&
               !mockData.has(op.id)
             ) {
               return 404;

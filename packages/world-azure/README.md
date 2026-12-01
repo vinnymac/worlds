@@ -159,7 +159,12 @@ Declared capabilities:
   then top slot) before the page. An in-band write without `expectedSeqInBand`
   is a 400, `occurredAt` becomes `createdAt`, an out-of-band `wait_completed`
   on a spec 9 run is a 409, and a lazy `step_started` on one records creation on
-  itself. The world mints spec 10 (spec 9 and 8 can be forced with `WORKFLOW_SPEC_VERSION`).
+  itself. A valid in-band `wait_completed` stays accepted after the run ended: it
+  appends at the next slot with a `waitdone:` marker in the same batch, which
+  also decides duplicates (terminal cleanup deletes the wait entity), and a
+  stale fence is still a 412. `wait_created` rides the run document's etag, so a
+  terminal transition that lands first refuses it. The world mints spec 10
+  (spec 9 and 8 can be forced with `WORKFLOW_SPEC_VERSION`).
 
 - `rateLimits` (spec 10): the time of each limit key lives in one document in
   its own partition (`ratelimit:<hash of scope and key>`), moved by an
@@ -204,6 +209,13 @@ Declared capabilities:
   type here is its own read-then-commit handler (Cosmos transactional batches cap at 100 operations in one partition), so a batch would need
   every handler rewritten as a pure planner. The runtime writes the events one
   by one instead, and `rateEventsInBatch` needs `createBatch`.
+
+- Also not declared: `maxConcurrency` (Service Bus serializes a run only on a
+  session-enabled queue; `start()` creates a plain one and the consumer setup
+  lives outside this package, so the in-band fence alone keeps overlap safe),
+  `invoke`, `experimental_queueHold`, `resolvedHookResume` and
+  `deploymentAffinity` (the queue is asynchronous only and routes by neither
+  deployment nor sender claim).
 
 - `experimental_snapshots`: a VM snapshot is stored as base64 chunk documents of
   512 KB raw in the run partition, written first, then published by one batch
