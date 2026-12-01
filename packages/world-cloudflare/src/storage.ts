@@ -270,6 +270,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
   const runsGet = async (
     runId: string,
     params?: GetWorkflowRunParams,
+    indexed = false,
   ): Promise<WorkflowRun | WorkflowRunWithoutData> => {
     const stub = getRunDO(runId);
     const run = await stub.getRun();
@@ -278,6 +279,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
       throw new WorkflowRunNotFoundError(runId);
     }
 
+    if (!indexed) await ensureRunIndexed(runId, run);
     return filterData(parseRun(run), params?.resolveData, [
       'input',
       'output',
@@ -314,7 +316,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
             const runId = key.name.slice(key.name.lastIndexOf(':') + 1);
             if (!runId) return null;
             try {
-              return await runsGet(runId, { resolveData: params?.resolveData });
+              return await runsGet(runId, { resolveData: params?.resolveData }, true);
             } catch (error) {
               // An index entry whose run row never landed (partial create) is
               // skippable; anything else is a real failure.

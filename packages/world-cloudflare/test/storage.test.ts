@@ -1745,6 +1745,24 @@ describe('Storage (Cloudflare Durable Objects integration)', () => {
   });
 
   describe('run index crash repair', () => {
+    it('repairs a lost index write when a reader opens the run', async () => {
+      const env = createMockEnv();
+      const storage = createStorage({ env, deploymentId: 'fault-test' });
+      const put = env.WORKFLOW_INDEX.put.bind(env.WORKFLOW_INDEX);
+      env.WORKFLOW_INDEX.put = async () => {
+        throw new Error('lost write');
+      };
+      await expect(
+        storage.events.create('reader-repair', {
+          eventType: 'run_created',
+          eventData: { deploymentId: 'fault-test', workflowName: 'reader-repair', input: [] },
+        }),
+      ).rejects.toThrow('lost write');
+      env.WORKFLOW_INDEX.put = put;
+      expect((await storage.runs.get('reader-repair')).status).toBe('pending');
+      expect((await storage.runs.list({ workflowName: 'reader-repair' })).data).toHaveLength(1);
+    });
+
     it('re-indexes a committed run on run_started after the KV index write was lost', async () => {
       const run = await createRun({
         deploymentId: 'test-deployment',
