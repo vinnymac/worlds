@@ -834,26 +834,22 @@ export async function appendEventAtNextSlot(
   buckets: EventLogBuckets,
   event: Omit<StoredEventShape, 'eventId'>,
   ensureOwnership: (() => Promise<boolean>) | undefined,
-  verifyCommit?: (slot: number) => Promise<boolean>,
+  admitSlot?: (slot: number) => Promise<boolean>,
 ): Promise<StoredEventShape | null>;
 export async function appendEventAtNextSlot(
   buckets: EventLogBuckets,
   event: Omit<StoredEventShape, 'eventId'>,
   ensureOwnership?: () => Promise<boolean>,
-  verifyCommit?: (slot: number) => Promise<boolean>,
+  admitSlot?: (slot: number) => Promise<boolean>,
 ): Promise<StoredEventShape | null> {
   const start = (await readEventCount(buckets, event.runId)) + FIRST_EVENT_SLOT;
   for (let slot = start; slot < start + MAX_SLOT_PROBES; slot++) {
     if (ensureOwnership && !(await ensureOwnership())) return null;
     const eventId = slotToEventId(slot);
     const stored: StoredEventShape = { ...event, eventId };
+    // A lost slot restarts admission against the longer immutable prefix.
+    if (admitSlot && !(await admitSlot(slot))) return null;
     if (await tryCreate(buckets.events, eventKey(event.runId, eventId), stringify(stored))) {
-      // `verifyCommit` runs BEFORE the counter advances: a rolled-back slot
-      // leaves a delete marker tryCreate can re-claim, keeping the log dense.
-      if (verifyCommit && !(await verifyCommit(slot))) {
-        await buckets.events.delete(eventKey(event.runId, eventId));
-        return null;
-      }
       await advanceEventCount(buckets, event.runId, slot);
       return stored;
     }
@@ -2417,12 +2413,6 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       await removeHookIndex(effectiveRunId, data.correlationId);
     }
 
-    // wait_completed is the one event whose append can be refused after the
-    // fact (the commit fence below only has an answer once the slot exists),
-    // so the log is the commit point and the wait entity is applied from it.
-    // Claiming here keeps completion exactly-once without touching the
-    // entity: a refused completion must leave nothing behind.
-    let waitCompletionClaimKey: string | undefined;
     if (data.eventType === 'wait_completed') {
       const waitKey = `${effectiveRunId}.${data.correlationId}`;
       const waitEntry = await getLiveEntry(waitsBucket, waitKey);
@@ -2434,28 +2424,6 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       if (parse<Wait>(kvValueToString(waitEntry.value)).status === 'completed') {
         throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
       }
-      const claimKey = `${effectiveRunId}.${data.correlationId}.wait_completed`;
-      if (!(await tryCreate(creationClaimsBucket, claimKey, 'claimed'))) {
-        const committed = await findCreationEvent(
-          logBuckets(),
-          effectiveRunId,
-          'wait_completed',
-          data.correlationId,
-        );
-        if (committed) {
-          const slot = eventIdToSlot(committed.eventId);
-          const terminalSlot = await firstTerminalEventSlot(effectiveRunId);
-          if (
-            slot !== null &&
-            slot <= (await readEventCount(logBuckets(), effectiveRunId)) &&
-            (await getLiveEntry(runsBucket, effectiveRunId)) &&
-            (terminalSlot === null || slot < terminalSlot)
-          )
-            await projectWaitCompletion(effectiveRunId, data.correlationId, committed.createdAt);
-        }
-        throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
-      }
-      waitCompletionClaimKey = claimKey;
     }
 
     // Store the event: the slot is allocated at this commit, so a terminal
@@ -2476,15 +2444,23 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
     let storedEvent: StoredEventShape;
     if (data.eventType === 'hook_received' || data.eventType === 'wait_completed') {
-      // Commit-time fence: terminal run events mutate the run entity BEFORE
-      // taking their slot, so a non-terminal run read after our commit proves
-      // no terminal event sits below the slot just taken. A violating slot is
-      // rolled back before the counter advances and the delivery refused.
       const appended = await appendEventAtNextSlot(
         logBuckets(),
         eventBody,
         undefined,
         async (slot) => {
+          if (data.eventType === 'wait_completed') {
+            const committed = await findCreationEvent(
+              logBuckets(),
+              effectiveRunId,
+              'wait_completed',
+              data.correlationId,
+            );
+            if (committed) {
+              await projectWaitCompletion(effectiveRunId, data.correlationId, committed.createdAt);
+              throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
+            }
+          }
           const entry = await getLiveEntry(runsBucket, effectiveRunId);
           if (!entry) return false;
           const run = parse<WorkflowRun>(kvValueToString(entry.value));
@@ -2494,10 +2470,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         },
       );
       if (appended === null) {
-        if (waitCompletionClaimKey) {
-          // Nothing was mutated, so release the claim rather than leaving a
-          // completion reserved for an attempt that never reached the log.
-          await creationClaimsBucket.delete(waitCompletionClaimKey);
+        if (data.eventType === 'wait_completed') {
           throw new EntityConflictError(
             `Cannot complete wait "${data.correlationId}" on run "${effectiveRunId}" that reached a terminal state`,
           );
@@ -2516,7 +2489,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     // wait that vanished in between was reaped by the run's own terminal
     // cleanup, which is its correct final state; the log still carries the
     // completion ahead of the terminal event.
-    if (waitCompletionClaimKey && data.eventType === 'wait_completed')
+    if (data.eventType === 'wait_completed')
       wait = await projectWaitCompletion(effectiveRunId, data.correlationId, storedEvent.createdAt);
 
     // Preload all events for run_started to reduce TTFB
@@ -2640,26 +2613,62 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     return result;
   }) as Storage['events']['create'];
 
+  async function get(runId: string, eventId: string, params?: GetEventParams): Promise<Event> {
+    await initBuckets();
+    const entry = await getLiveEntry(eventsBucket, eventKey(runId, eventId));
+    if (!entry) {
+      throw new WorkflowWorldError(`Event not found: ${eventId}`, {
+        status: 404,
+      });
+    }
+    const event = parse<Event>(kvValueToString(entry.value));
+    const owner = await getLiveEntry(runsBucket, runId);
+    if (owner && shouldPurge(await readRetainedRun(config, runsBucket, owner))) {
+      Reflect.deleteProperty(event, 'eventData');
+      Reflect.deleteProperty(event, 'payloadsPurged');
+      return event;
+    }
+    const parsed = parseStoredEvent(event);
+    return resolveEvent(parsed, params?.resolveData ?? 'all');
+  }
   return {
     create,
-
-    async get(runId: string, eventId: string, params?: GetEventParams): Promise<Event> {
-      await initBuckets();
-      const entry = await getLiveEntry(eventsBucket, eventKey(runId, eventId));
-      if (!entry) {
-        throw new WorkflowWorldError(`Event not found: ${eventId}`, {
-          status: 404,
+    get,
+    subscribe(runId, afterSlot, onEvent, options) {
+      let active = true;
+      let watch: Awaited<ReturnType<KV['watch']>> | undefined;
+      const follow = async () => {
+        if (!/^[a-zA-Z0-9_=/.-]+$/.test(runId)) throw new Error('Invalid run key');
+        await initBuckets();
+        if (!active) return;
+        watch = await eventsBucket.watch({
+          key: runId + '.>',
+          headers_only: true,
+          ignoreDeletes: true,
         });
-      }
-      const event = parse<Event>(kvValueToString(entry.value));
-      const owner = await getLiveEntry(runsBucket, runId);
-      if (owner && shouldPurge(await readRetainedRun(config, runsBucket, owner))) {
-        Reflect.deleteProperty(event, 'eventData');
-        Reflect.deleteProperty(event, 'payloadsPurged');
-        return event;
-      }
-      const parsed = parseStoredEvent(event);
-      return resolveEvent(parsed, params?.resolveData ?? 'all');
+        try {
+          if (!active) return;
+          let slot = afterSlot;
+          for await (const entry of watch) {
+            const last = eventIdToSlot(entry.key.slice(runId.length + 1));
+            if (last === null) throw new Error('Subscription requires a slot-numbered log');
+            while (slot < last && active) {
+              const event = await get(runId, slotToEventId(++slot));
+              if (active) onEvent(event);
+            }
+          }
+          if (active) throw new Error('JetStream event watch ended');
+        } finally {
+          watch.stop();
+        }
+      };
+      void follow().catch((error) => {
+        if (active) options?.onError?.(error);
+      });
+      return () => {
+        active = false;
+        watch?.stop();
+      };
     },
 
     list: listEvents,
