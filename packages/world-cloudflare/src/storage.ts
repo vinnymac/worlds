@@ -1,3 +1,4 @@
+import { validateBatch, type Batch, type runBatch } from './batch.js';
 import type { RatePending, RateResult } from './rate.js';
 import type { prepareTransfer, Transfer, TransferRole } from './transfer.js';
 import { bulkCancel } from './bulk-cancel.js';
@@ -78,6 +79,7 @@ function resolveEvent(event: Event, mode: EventsResolveData): Event {
 }
 
 export interface WorkflowRunDOStub {
+  applyBatch(batch: Batch): ReturnType<typeof runBatch>;
   prepareTransfer(
     transfer: Transfer,
     role: TransferRole,
@@ -303,6 +305,22 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
     return env.WORKFLOW_DB.get(id);
   };
 
+  async function releaseHooks(stub: WorkflowRunDOStub, effectiveRunId: string) {
+    for (const released of await stub.pendingHookReleases()) {
+      await getRunDO('token:' + released.token).releaseTokenHook(
+        released.token,
+        effectiveRunId,
+        released.hookId,
+      );
+      await getRunDO('hook-id:' + released.hookId).releaseHookPointer(
+        effectiveRunId,
+        released.token,
+      );
+      await env.WORKFLOW_INDEX.delete('hookid:' + released.hookId);
+      await stub.finishHookRelease(released.hookId);
+    }
+  }
+
   const runIndexEntry = (runId: string, run: Pick<WorkflowRun, 'createdAt' | 'status'>): string =>
     JSON.stringify({
       runId,
@@ -519,6 +537,41 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           active = false;
         };
       },
+      async createBatch(runId, items, params = {}) {
+        const batch = { runId, items, params };
+        const invalid = validateBatch(batch);
+        if (invalid) throw new WorkflowWorldError(invalid, { status: 400 });
+        if (!items.length) return { results: [], allocated: 0 };
+        const stub = getRunDO(runId);
+        for (;;) {
+          const attempt = await stub.applyBatch(batch);
+          if ('result' in attempt) {
+            const result = attempt.result;
+            const mode = params.resolveData ?? 'all';
+            for (const row of result.results) {
+              if (row.error !== undefined) continue;
+              row.event = resolveEvent(row.event, mode);
+              if (row.run)
+                row.run = filterData(row.run, mode, ['input', 'output', 'dynamicWorkflowCode']);
+              if (row.step) row.step = filterData(row.step, mode, ['input', 'output']);
+            }
+            if (result.events) result.events = result.events.map((e) => resolveEvent(e, mode));
+            if (items.some((i) => ['run_completed', 'run_failed'].includes(i.event.eventType))) {
+              await releaseHooks(stub, runId);
+              if ((await stub.getRun())?.expiredAt) await config.purgeStreams?.(runId);
+            }
+            return result;
+          }
+          const failure = attempt.failure;
+          if (failure.pending) {
+            const pending = failure.pending;
+            const decision = await getRunDO('rate:' + pending.call.key).reserveRate(pending);
+            await stub.finishRate(pending, decision);
+          } else if (failure.blockedToken) {
+            await getRunDO('token:' + failure.blockedToken).getTokenHook(failure.blockedToken);
+          } else throwOutcomeError(failure, runId, items[0]!.event);
+        }
+      },
       async create(
         runId: string | null,
         data: RunCreatedEventRequest | CreateEventRequest,
@@ -590,19 +643,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           data.eventType === 'hook_disposed' ||
           ['run_cancelled', 'run_failed', 'run_completed'].includes(data.eventType)
         ) {
-          for (const released of await stub.pendingHookReleases()) {
-            await getRunDO('token:' + released.token).releaseTokenHook(
-              released.token,
-              effectiveRunId,
-              released.hookId,
-            );
-            await getRunDO('hook-id:' + released.hookId).releaseHookPointer(
-              effectiveRunId,
-              released.token,
-            );
-            await env.WORKFLOW_INDEX.delete('hookid:' + released.hookId);
-            await stub.finishHookRelease(released.hookId);
-          }
+          await releaseHooks(stub, effectiveRunId);
         }
         if (
           outcome.ok

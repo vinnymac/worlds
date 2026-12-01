@@ -3,6 +3,56 @@ import { createWorld } from '../src/index.js';
 import { createMockEnv } from '../src/test-mocks.js';
 
 describe('rate reservations', () => {
+  it('wastes a lost batch reservation and retries at the next rate interval', async () => {
+    const env = createMockEnv();
+    const world = createWorld({ env });
+    const { run } = await world.events.create(null, {
+      eventType: 'run_created',
+      specVersion: 10,
+      eventData: { workflowName: 'batch', deploymentId: 'd', input: [] },
+    });
+    if (!run || !world.events.createBatch) throw new Error('Missing batch support');
+    const key = crypto.randomUUID();
+    const rate = {
+      eventType: 'rate_created' as const,
+      correlationId: 'r',
+      eventData: { key, limit: 1, periodMs: 30000, expiresAt: new Date(Date.now() + 90000) },
+    };
+    const actor = env.WORKFLOW_DB.get(env.WORKFLOW_DB.idFromName('rate:' + key));
+    const reserve = actor.reserveRate.bind(actor);
+    vi.spyOn(actor, 'reserveRate').mockImplementationOnce(async (pending) => {
+      await reserve(pending);
+      throw new Error('reply lost');
+    });
+    const batch = [
+      {
+        event: {
+          eventType: 'wait_created' as const,
+          correlationId: 'w',
+          eventData: { resumeAt: new Date() },
+        },
+      },
+      { event: rate },
+    ];
+    const result = await world.events.createBatch(run.runId, batch, {
+      inBand: true,
+      expectedSeqInBand: 1,
+      eventCount: 1,
+    });
+    expect(result.results.map((row) => row.status)).toEqual([200, 503]);
+    expect(result.allocated).toBe(1);
+    const retry = await world.events.createBatch(run.runId, [{ event: rate }], {
+      inBand: true,
+      expectedSeqInBand: 2,
+      eventCount: 2,
+    });
+    expect(retry.results[0]?.event?.eventType).toBe('rate_created');
+    expect((await world.events.list({ runId: run.runId })).data.map((e) => e.eventType)).toEqual([
+      'run_created',
+      'wait_created',
+      'rate_created',
+    ]);
+  });
   it('finishes a lost key-object reply without reserving twice or accepting a stale fence', async () => {
     const env = createMockEnv();
     const world = createWorld({ env });

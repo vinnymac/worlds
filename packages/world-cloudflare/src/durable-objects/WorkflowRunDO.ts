@@ -1,3 +1,4 @@
+import { runBatch, type Batch } from '../batch.js';
 import { reserveRate, type RatePending, type RateResult } from '../rate.js';
 import { finishRate } from '../apply-event.js';
 import {
@@ -155,6 +156,27 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
    * outcomes (not thrown) because typed errors do not survive the RPC
    * boundary with their `name` intact.
    */
+  async applyBatch(batch: Batch) {
+    await this.ensureSchema();
+    const attempt = await this.ctx.blockConcurrencyWhile(() =>
+      runBatch(
+        batch,
+        (operation) =>
+          this.ctx.storage.transaction(async (txn) => {
+            const attempt = await operation(storeFrom(txn));
+            if (!('result' in attempt)) txn.rollback();
+            return attempt;
+          }),
+        (pending) =>
+          this.env.WORKFLOW_DB.get(
+            this.env.WORKFLOW_DB.idFromName('rate:' + pending.call.key),
+          ).reserveRate(pending),
+      ),
+    );
+    if ('result' in attempt) this.changes.notify();
+    return attempt;
+  }
+
   async reserveRate(pending: RatePending) {
     return this.ctx.storage.transaction((txn) => reserveRate(storeFrom(txn), pending));
   }

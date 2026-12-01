@@ -1,3 +1,4 @@
+import { runBatch, type Batch } from './batch.js';
 import { reserveRate, type RatePending, type RateResult } from './rate.js';
 import { finishRate } from './apply-event.js';
 import {
@@ -125,6 +126,26 @@ class MockWorkflowRunDOStub {
     const next = this.writeChain.then(operation, operation);
     this.writeChain = next.catch(() => undefined);
     return next;
+  }
+
+  async applyBatch(batch: Batch) {
+    const attempt = await this.serialize(() =>
+      runBatch(
+        batch,
+        async (operation) => {
+          const snapshot = new Map(getDOStorage(batch.runId));
+          const attempt = await operation(createMemoryStore(() => snapshot));
+          if ('result' in attempt) durableObjectData.set(batch.runId, snapshot);
+          return attempt;
+        },
+        (pending) =>
+          this.env.WORKFLOW_DB.get(
+            this.env.WORKFLOW_DB.idFromName('rate:' + pending.call.key),
+          ).reserveRate(pending),
+      ),
+    );
+    if ('result' in attempt) this.changes.notify();
+    return attempt;
   }
 
   async reserveRate(pending: RatePending) {
