@@ -2,7 +2,12 @@ import { ulid } from 'ulid';
 import { createStreamer } from '../src/streamer.js';
 import { execSync } from 'node:child_process';
 import { setTimeout } from 'node:timers/promises';
-import { asEventRequest, expectEventType, expectRejectedWith } from '@fantasticfour/testing';
+import {
+  asEventRequest,
+  describeStorageContract,
+  expectEventType,
+  expectRejectedWith,
+} from '@fantasticfour/testing';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { EntityConflictError, TooEarlyError, WorkflowRunNotFoundError } from '@workflow/errors';
 import type { Hook, Step, WorkflowRun } from '@workflow/world';
@@ -423,6 +428,39 @@ describe('Storage (Postgres integration)', () => {
     await sql.end();
     await container.stop();
   });
+
+  it.each([
+    { startIndex: -2, expected: [2, 3] },
+    { startIndex: -10, expected: [1, 2, 3] },
+    { startIndex: 10, expected: [] },
+  ])('reads a closed stream from chunk offset $startIndex', async ({ startIndex, expected }) => {
+    const run = await createRun(events, {
+      deploymentId: 'stream',
+      workflowName: 'stream',
+      input: [],
+    });
+    const { streams } = createStreamer(sql, drizzle);
+    await streams.writeMulti(
+      run.runId,
+      'offset',
+      [1, 2, 3].map((value) => new Uint8Array([value])),
+    );
+    await streams.close(run.runId, 'offset');
+    const reader = (await streams.get(run.runId, 'offset', startIndex)).getReader();
+    const bytes: number[] = [];
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes.push(...value);
+      }
+      expect(bytes).toEqual(expected);
+    } finally {
+      await reader.cancel();
+    }
+  });
+
+  describeStorageContract(() => ({ events, runs, steps }));
 
   describe('runs', () => {
     describe('create via events', () => {
