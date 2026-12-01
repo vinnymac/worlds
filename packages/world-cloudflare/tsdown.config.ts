@@ -7,6 +7,7 @@ export default defineConfig({
     // RPC, so only a consumer's own entrypoint can register them.
     worker: 'src/worker.ts',
   },
+  external: ['cloudflare:workers'],
   format: 'esm',
   dts: true,
   sourcemap: true,

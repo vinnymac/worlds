@@ -2,20 +2,9 @@ import { start, resumeHook, getRun } from 'workflow/api';
 import { createWorkflowWorker } from './worker.mjs';
 export { StreamDO, WorkflowRunDO } from './worker.mjs';
 
-const workflowId = 'workflow//fixture//approval';
-const stepId = 'step//fixture//increment';
-const code = `globalThis.__private_workflows.set("${workflowId}", async token => {
-  const value = await globalThis[Symbol.for("WORKFLOW_USE_STEP")]("${stepId}")(41);
-  await globalThis[Symbol.for("WORKFLOW_SLEEP")](1100);
-  const decision = await globalThis[Symbol.for("WORKFLOW_CREATE_HOOK")]({ token });
-  return [value, decision];
-});`;
-(globalThis[Symbol.for('@workflow/core//registeredSteps')] ??= new Map()).set(
-  stepId,
-  async (value) => value + 1,
-);
+import { workflowCode, workflowId } from './approval.mjs';
 
-const worker = createWorkflowWorker(code);
+const worker = createWorkflowWorker(workflowCode);
 export default {
   queue: worker.queue,
   async fetch(req, env) {

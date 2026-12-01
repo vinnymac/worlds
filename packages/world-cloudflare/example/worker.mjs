@@ -18,8 +18,7 @@ export function createWorkflowWorker(workflowCode) {
   let world;
   function initialize(env) {
     if (!world) {
-      world = createWorld({ env, deploymentId: env.WORKER_VERSION.id });
-      world.queueAuthMode = 'skip';
+      world = createWorld({ env, deploymentId: env.WORKER_VERSION.id, queueAuthMode: 'skip' });
       setWorld(world);
       route = workflowEntrypoint(workflowCode);
     }
