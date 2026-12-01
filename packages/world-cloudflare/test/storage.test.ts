@@ -82,6 +82,18 @@ describe('Storage (Cloudflare Durable Objects integration)', () => {
     await expect(snapshots.save(run.runId, data, metadata)).rejects.toThrow();
   });
 
+  it('returns ordered bulk snapshots including repeated and missing ids', async () => {
+    const run = await createRun({
+      deploymentId: 'test',
+      workflowName: 'bulk-read',
+      input: ['private'],
+    });
+    const rows = await storage.runs.getMany!([run.runId, 'missing', run.runId], {
+      resolveData: 'none',
+    });
+    expect(rows.map((row) => row?.runId ?? null)).toEqual([run.runId, null, run.runId]);
+    expect(rows[0]?.input).toBeUndefined();
+  });
   it('wakes a terminal status reader and respects an empty timeout', async () => {
     const run = await createRun({ deploymentId: 'test', workflowName: 'watch', input: [] });
     expect((await storage.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 0 })).status).toBe(

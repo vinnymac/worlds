@@ -72,6 +72,7 @@ function resolveEvent(event: Event, mode: EventsResolveData): Event {
 }
 
 export interface WorkflowRunDOStub {
+  readRunRevision(includeRun: boolean): Promise<{ run: WorkflowRun | null; revision: number }>;
   awaitEvents(cursor?: string): Promise<EventListResponse>;
   awaitRun(timeoutMs: number): Promise<WorkflowRun | null>;
   saveSnapshot(bytes: Uint8Array): Promise<void>;
@@ -318,6 +319,24 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
     },
     runs: {
       get: runsGet,
+      async getMany(ids, params) {
+        const stubs = ids.map(getRunDO);
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const rows = await Promise.all(stubs.map((stub) => stub.readRunRevision(true)));
+          const versions = await Promise.all(stubs.map((stub) => stub.readRunRevision(false)));
+          if (rows.every((row, i) => row.revision === versions[i]?.revision))
+            return rows.map(
+              ({ run }) =>
+                run &&
+                filterData(parseRun(run), params?.resolveData, [
+                  'input',
+                  'output',
+                  'dynamicWorkflowCode',
+                ]),
+            );
+        }
+        throw new WorkflowWorldError('Run snapshot changed during bulk read', { status: 503 });
+      },
       async waitForTerminalStatus(id, params) {
         const run = await getRunDO(id).awaitRun(
           params?.signal?.aborted ? 0 : (params?.timeoutMs ?? 0),
