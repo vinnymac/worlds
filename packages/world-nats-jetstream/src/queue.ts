@@ -13,7 +13,13 @@ import type { KV } from '@nats-io/kv';
 import { Kvm } from '@nats-io/kv';
 import { monotonicFactory } from 'ulid';
 import { parse, stringify } from '@fantasticfour/shared';
-import { getQueueAuthKey, QUEUE_AUTH_HEADER, createWorkflowUrl } from '@workflow/utils';
+import {
+  getQueueAuthKey,
+  isWellFormedQueueAuthKey,
+  setQueueAuthKeySource,
+  QUEUE_AUTH_HEADER,
+  createWorkflowUrl,
+} from '@workflow/utils';
 import type { NatsJetStreamWorldConfig } from './config.js';
 import { debug } from './util.js';
 
@@ -124,6 +130,15 @@ export function createQueue(
   const httpTimeoutMs = config.httpTimeoutMs ?? 300_000;
 
   const prefix = config.jobPrefix || 'workflow_';
+  const sharedKey = process.env.WORKFLOW_NATS_QUEUE_AUTH_KEY;
+  if (sharedKey !== undefined) {
+    if (!isWellFormedQueueAuthKey(sharedKey))
+      throw new Error('Invalid WORKFLOW_NATS_QUEUE_AUTH_KEY');
+    setQueueAuthKeySource('nats:' + prefix, {
+      current: () => sharedKey,
+      reload: async () => sharedKey,
+    });
+  }
   const streamName = `${prefix}flows`;
 
   const dedupWindowMs = config.dedupWindowMs ?? DEFAULT_DEDUP_WINDOW_MS;
@@ -361,10 +376,11 @@ export function createQueue(
         'x-vqs-queue-name': envelope.queueName,
         'x-vqs-message-id': envelope.messageId,
         'x-vqs-message-attempt': String(attempt),
-        [QUEUE_AUTH_HEADER]: getQueueAuthKey(),
+        [QUEUE_AUTH_HEADER]: sharedKey ?? getQueueAuthKey(),
         'x-vqs-delivery-count': String(deliveryCount),
         'x-vqs-created-at': String(createdAt),
       },
+      redirect: 'error',
       body: stringify(envelope.message),
       signal: AbortSignal.timeout(httpTimeoutMs),
     });
