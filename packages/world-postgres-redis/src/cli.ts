@@ -31,6 +31,7 @@ const MIGRATION_FILES = [
   '0010_in_band_fences.sql',
   '0011_stream_write_locks.sql',
   '0012_snapshots.sql',
+  '0013_rate_limits.sql',
 ];
 
 // Files that must run OUTSIDE a transaction, statement by statement: 0006
