@@ -2,6 +2,7 @@ import type { Container, JSONObject, OperationInput, SqlQuerySpec } from '@azure
 import { BulkOperationType } from '@azure/cosmos';
 import {
   EntityConflictError,
+  HookConflictError,
   HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
@@ -51,6 +52,7 @@ import {
   HookSchema,
   isChildEntityCreationEvent,
   isHookEventRequiringExistence,
+  isStartHookId,
   isLegacySpecVersion,
   isStepEventType,
   isTerminalRunEventType,
@@ -58,10 +60,15 @@ import {
   isTerminalWorkflowRunStatus,
   purgesUserDataOnFinish,
   requiresNewerWorld,
+  START_HOOK_ADMISSION_REJECTED_CODE,
+  START_HOOK_CANDIDATE_MAX_AGE_MS,
+  StartHookSchema,
+  startHookId,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   slotToEventId,
   stripEventDataRefs,
+  ulidToDate,
   validateAttributeChanges,
   validateAttributeEventDataSize,
   WaitSchema,
@@ -84,7 +91,15 @@ import {
  * All documents in `workflow_runs` container share a partition key of /runId
  * and are distinguished by their `type` field.
  */
-type DocType = 'run' | 'event' | 'step' | 'hook' | 'wait' | 'attrclaim' | 'resume';
+type DocType =
+  | 'run'
+  | 'event'
+  | 'step'
+  | 'hook'
+  | 'wait'
+  | 'attrclaim'
+  | 'resume'
+  | 'startdecision';
 
 type CosmosDoc = Record<string, unknown>;
 
@@ -446,6 +461,9 @@ export function createStorage(
    * retention-ended hook of a finished run is a leftover awaiting reclaim.
    */
   async function hookAvailable(doc: Record<string, unknown>): Promise<boolean> {
+    // A start claim reserves the token before its run exists; it resolves
+    // only once the run does.
+    if (doc.startClaim === true && !(await getRunDoc(doc.runId as string))) return false;
     if (doc.tokenRetentionUntil === undefined || doc.tokenRetentionUntil === null) return true;
     if (retentionActive(doc.tokenRetentionUntil, Date.now())) return true;
     const owner = await getRunDoc(doc.runId as string);
@@ -693,6 +711,245 @@ export function createStorage(
     };
   }
 
+  function rejectStartHook(
+    message: string,
+    reason: 'invalid' | 'expired' | 'token_mismatch' | 'ordinary_run',
+  ): WorkflowWorldError {
+    return new WorkflowWorldError(message, {
+      status: 400,
+      code: START_HOOK_ADMISSION_REJECTED_CODE,
+      reason,
+    });
+  }
+
+  /** A candidate older than the bound can never be created, so it is never admitted. */
+  function assertCandidateFresh(runId: string): void {
+    const minted = ulidToDate(runId.replace(/^wrun_/, ''));
+    if (!minted || Date.now() - minted.getTime() > START_HOOK_CANDIDATE_MAX_AGE_MS) {
+      throw rejectStartHook(`Start hook candidate "${runId}" is too old to be admitted`, 'expired');
+    }
+  }
+
+  function parseStartHook(raw: unknown) {
+    const parsed = StartHookSchema.safeParse(raw);
+    if (!parsed.success || parsed.data.token.length === 0) {
+      throw rejectStartHook('startHook needs a non-empty token', 'invalid');
+    }
+    try {
+      return {
+        data: parsed.data,
+        retentionUntil: parseTokenRetention(parsed.data.tokenRetentionUntil),
+      };
+    } catch (error: unknown) {
+      throw rejectStartHook(error instanceof Error ? error.message : String(error), 'invalid');
+    }
+  }
+
+  /** Passes a claim may lose to concurrent candidates before giving up. */
+  const START_CLAIM_PASSES = 25;
+
+  type StartAdmission =
+    | { kind: 'replay' }
+    | { kind: 'create'; startHook: Record<string, unknown>; companionDocs: CosmosDoc[] };
+
+  /** A decided candidate answers the same way every time, whichever copy asks. */
+  function settleStartDecision(decision: CosmosDoc, token: string): StartAdmission {
+    if (decision.token !== token) {
+      throw rejectStartHook(
+        `Start hook candidate "${decision.runId as string}" was already decided under another token`,
+        'token_mismatch',
+      );
+    }
+    if (decision.accepted === true) return { kind: 'replay' };
+    throw new HookConflictError(token, String(decision.conflictingRunId), { kind: 'start' });
+  }
+
+  /** Record a refusal; a decision another copy wrote first stands instead. */
+  async function refuseStartHook(
+    runId: string,
+    token: string,
+    conflictingRunId: string,
+  ): Promise<StartAdmission> {
+    const decision: CosmosDoc = {
+      id: `startdecision:${runId}`,
+      type: 'startdecision' as DocType,
+      runId,
+      token,
+      accepted: false,
+      conflictingRunId,
+      createdAt: new Date().toISOString(),
+    };
+    try {
+      await withCosmosRetry(() => container.items.create(decision));
+    } catch (error: unknown) {
+      if (!isConflictError(error)) throw error;
+      const settled = await readRunPartitionDoc(runId, decision.id as string);
+      if (!settled) throw error;
+      return settleStartDecision(settled, token);
+    }
+    return settleStartDecision(decision, token);
+  }
+
+  /** Whether a held token may be taken by a start candidate. */
+  async function startClaimTakeable(held: CosmosDoc): Promise<boolean> {
+    const owner = await getRunDoc(held.runId as string);
+    if (owner) {
+      return (
+        isTerminalWorkflowRunStatus(owner.status as string) &&
+        !retentionActive(held.tokenRetentionUntil, Date.now())
+      );
+    }
+    // No run: only an unacknowledged start claim, and only past the bound.
+    if (held.startClaim !== true) return false;
+    const minted = ulidToDate((held.runId as string).replace(/^wrun_/, ''));
+    return !minted || Date.now() - minted.getTime() > START_HOOK_CANDIDATE_MAX_AGE_MS;
+  }
+
+  /**
+   * Decide a start-hook candidate. The token claim is the uniqueness anchor;
+   * the run, its start hook and the accepted decision then commit in one
+   * batch in the run's partition, so a crash between the two leaves only a
+   * reservation the same candidate completes on retry.
+   */
+  async function admitStartHook(
+    runId: string,
+    rawStartHook: unknown,
+    specVersion: number,
+  ): Promise<StartAdmission> {
+    assertCandidateFresh(runId);
+    const { data: request, retentionUntil } = parseStartHook(rawStartHook);
+    const token = request.token;
+    const hookId = startHookId(runId);
+
+    const decided = await readRunPartitionDoc(runId, `startdecision:${runId}`);
+    if (decided) return settleStartDecision(decided, token);
+    if (await getRunDoc(runId)) {
+      throw rejectStartHook(`Run "${runId}" was created without a start hook`, 'ordinary_run');
+    }
+
+    const now = new Date().toISOString();
+    const hookDoc: CosmosDoc = {
+      id: `hook:${runId}:${hookId}`,
+      type: 'hook' as DocType,
+      runId,
+      hookId,
+      token,
+      ownerId: '',
+      projectId: '',
+      environment: '',
+      specVersion,
+      createdAt: now,
+      metadata: encodeCbor(request.metadata),
+      isWebhook: false,
+      ...(retentionUntil && { tokenRetentionUntil: retentionUntil.toISOString() }),
+    };
+    const { id: _id, type: _type, ...claimFields } = hookDoc;
+    const claimDoc: CosmosDoc = { id: token, ...claimFields, startClaim: true };
+
+    let claimed = false;
+    for (let pass = 0; pass < START_CLAIM_PASSES && !claimed; pass++) {
+      const held = await readHookTokenDoc(token);
+      if (!held) {
+        try {
+          await withCosmosRetry(() => hooksByTokenContainer.items.create(claimDoc));
+          claimed = true;
+        } catch (error: unknown) {
+          if (!isConflictError(error)) throw error;
+        }
+        continue;
+      }
+      if (held.transfer) {
+        await completeTokenTransfer(held);
+        continue;
+      }
+      if (held.runId === runId && held.hookId === hookId) {
+        claimed = true;
+        continue;
+      }
+      if (!(await startClaimTakeable(held))) {
+        return refuseStartHook(runId, token, held.runId as string);
+      }
+      if ((await replaceTokenDoc(claimDoc, held._etag)).replaced) {
+        try {
+          await withCosmosRetry(() =>
+            container
+              .item(`hook:${held.runId as string}:${held.hookId as string}`, held.runId as string)
+              .delete(),
+          );
+        } catch (error: unknown) {
+          if (!isNotFoundError(error)) throw error;
+        }
+        claimed = true;
+      }
+    }
+    if (!claimed) {
+      throw new WorkflowWorldError(`Hook token contention on "${token}"`, { status: 500 });
+    }
+
+    return {
+      kind: 'create',
+      startHook: { ...request, hookId },
+      companionDocs: [
+        hookDoc,
+        {
+          id: `startdecision:${runId}`,
+          type: 'startdecision' as DocType,
+          runId,
+          token,
+          accepted: true,
+          createdAt: now,
+        },
+      ],
+    };
+  }
+
+  /** The run and event an accepted candidate was created with. */
+  async function replayStartCandidate(
+    runId: string,
+  ): Promise<{ run: WorkflowRun; eventDoc: CosmosDoc }> {
+    const [runDoc, eventDoc] = await Promise.all([
+      getRunDoc(runId),
+      readRunPartitionDoc(runId, `event:${runId}:${slotToEventId(FIRST_EVENT_SLOT)}`),
+    ]);
+    if (!runDoc || !eventDoc) throw new WorkflowRunNotFoundError(runId);
+    return { run: deserializeRun(runDoc), eventDoc };
+  }
+
+  /**
+   * Commit an admitted candidate. Losing the batch means another copy decided
+   * first: its decision answers, and a refusal frees the claim taken here.
+   */
+  async function createStartCandidate(
+    runId: string,
+    data: RunCreatedEventRequest['eventData'],
+    specVersion: number,
+    body: EventBody,
+    admission: Extract<StartAdmission, { kind: 'create' }>,
+  ): Promise<{ run: WorkflowRun; eventDoc: CosmosDoc }> {
+    const echoed = {
+      ...data,
+      startHook: admission.startHook,
+    } as RunCreatedEventRequest['eventData'];
+    try {
+      return await createRunWithEvent(
+        runId,
+        echoed,
+        specVersion,
+        { ...body, eventData: encodeCbor(withoutDynamicCode(echoed as Record<string, unknown>)) },
+        admission.companionDocs,
+      );
+    } catch (error: unknown) {
+      if (!(error instanceof EntityConflictError) && !isWrappedBatchError(error)) throw error;
+      const decision = await readRunPartitionDoc(runId, `startdecision:${runId}`);
+      if (!decision) throw error;
+      const token = String(admission.startHook.token);
+      if (decision.accepted === true) return replayStartCandidate(runId);
+      await releaseTokenClaim(token, runId, startHookId(runId));
+      settleStartDecision(decision, token);
+      throw error;
+    }
+  }
+
   /**
    * Internal: create a run entity (called from events.create for run_created
    * and the resilient-start bootstrap). The run_created event and the run
@@ -704,6 +961,7 @@ export function createStorage(
     data: RunCreatedEventRequest['eventData'],
     specVersion: number,
     body: EventBody,
+    companionDocs: CosmosDoc[] = [],
   ): Promise<{ run: WorkflowRun; eventDoc: CosmosDoc }> {
     const run = buildRunDoc(runId, data, specVersion, new Date(body.createdAt));
 
@@ -711,6 +969,10 @@ export function createStorage(
     try {
       eventDoc = await commitEventAtNextSlot(body, () => [
         { operationType: BulkOperationType.Create, resourceBody: toResourceBody(run) },
+        ...companionDocs.map((doc) => ({
+          operationType: BulkOperationType.Create,
+          resourceBody: toResourceBody(doc),
+        })),
       ]);
     } catch (error: unknown) {
       // Classify by re-reading the entity: if the run exists, this was a
@@ -1389,17 +1651,33 @@ export function createStorage(
 
   /** Release a hook's token claim, finishing a pending takeover instead of dropping it. */
   async function releaseTokenClaim(token: string, runId: string, hookId: string): Promise<void> {
-    const claim = await readHookTokenDoc(token);
-    if (!claim) return;
-    if (claim.transfer) {
-      await completeTokenTransfer(claim);
-      return;
+    for (let attempt = 0; attempt < MAX_TRANSITION_ATTEMPTS; attempt++) {
+      const claim = await readHookTokenDoc(token);
+      if (!claim) return;
+      if (claim.transfer) {
+        await completeTokenTransfer(claim);
+        return;
+      }
+      if (claim.runId !== runId || claim.hookId !== hookId) return;
+      // Behind the etag: a claim another run just took must survive this release.
+      if (await deleteTokenDoc(token, claim._etag)) return;
     }
-    if (claim.runId !== runId || claim.hookId !== hookId) return;
+    throw new WorkflowWorldError(`Hook token contention on "${token}"`, { status: 500 });
+  }
+
+  /** Delete the token document behind its etag; false when another writer moved it. */
+  async function deleteTokenDoc(token: string, etag: unknown): Promise<boolean> {
     try {
-      await withCosmosRetry(() => hooksByTokenContainer.item(token, token).delete());
+      await withCosmosRetry(() =>
+        hooksByTokenContainer.item(token, token).delete({
+          accessCondition: { type: 'IfMatch', condition: String(etag) },
+        }),
+      );
+      return true;
     } catch (error: unknown) {
-      if (!isNotFoundError(error)) throw error;
+      if (isNotFoundError(error)) return true;
+      if (isPreconditionFailedError(error)) return false;
+      throw error;
     }
   }
 
@@ -1611,7 +1889,9 @@ export function createStorage(
       }
 
       let forceRefusedReason: string | undefined;
-      if (data.force === true) {
+      // A start claim whose run does not exist yet is a reservation, not a hook.
+      const reservedClaim = claim.startClaim === true && !(await getRunDoc(claim.runId as string));
+      if (data.force === true && !reservedClaim) {
         // A replayed create must not take the token back from a later claimer.
         if (await hasHookCreatedEvent(runId, hookId)) {
           throw new EntityConflictError(`Hook "${hookId}" already created`);
@@ -1707,16 +1987,15 @@ export function createStorage(
       if (!ownerRun || !isTerminalWorkflowRunStatus(ownerRun.status as string)) return false;
       if (retentionActive(claim.tokenRetentionUntil, Date.now())) return false;
       const ownerHookId = claim.hookId as string;
-      for (const remove of [
-        () => container.item(`hook:${ownerRunId}:${ownerHookId}`, ownerRunId).delete(),
-        () => hooksByTokenContainer.item(data.token, data.token).delete(),
-      ]) {
-        try {
-          await withCosmosRetry(remove);
-        } catch (error: unknown) {
-          if (!isNotFoundError(error)) throw error;
-        }
+      try {
+        await withCosmosRetry(() =>
+          container.item(`hook:${ownerRunId}:${ownerHookId}`, ownerRunId).delete(),
+        );
+      } catch (error: unknown) {
+        if (!isNotFoundError(error)) throw error;
       }
+      // A lost etag means another run already reclaimed it; claimToken re-reads.
+      await deleteTokenDoc(data.token, claim._etag);
       return true;
     }
 
@@ -2211,12 +2490,32 @@ export function createStorage(
     // Entity creation: run_created writes the run and its creation event in
     // one batch; a duplicate throws EntityConflictError everywhere.
     if (data.eventType === 'run_created') {
-      const { run, eventDoc } = await createRunWithEvent(
-        effectiveRunId,
-        data.eventData,
-        effectiveSpecVersion,
-        body,
-      );
+      let created: { run: WorkflowRun; eventDoc: CosmosDoc };
+      if (data.eventData.startHook === undefined) {
+        created = await createRunWithEvent(
+          effectiveRunId,
+          data.eventData,
+          effectiveSpecVersion,
+          body,
+        );
+      } else {
+        const admission = await admitStartHook(
+          effectiveRunId,
+          data.eventData.startHook,
+          effectiveSpecVersion,
+        );
+        created =
+          admission.kind === 'replay'
+            ? await replayStartCandidate(effectiveRunId)
+            : await createStartCandidate(
+                effectiveRunId,
+                data.eventData,
+                effectiveSpecVersion,
+                body,
+                admission,
+              );
+      }
+      const { run, eventDoc } = created;
       return {
         event: toEvent(eventDoc, resolveData),
         run: filterRunData(run, resolveData),
@@ -2237,29 +2536,49 @@ export function createStorage(
         runInputData.workflowName &&
         runInputData.input !== undefined
       ) {
-        try {
-          await createRunWithEvent(effectiveRunId, runInputData, effectiveSpecVersion, {
-            runId: effectiveRunId,
-            eventType: 'run_created',
-            specVersion: effectiveSpecVersion,
-            createdAt: now.toISOString(),
-            eventData: encodeCbor({
-              deploymentId: runInputData.deploymentId,
-              workflowName: runInputData.workflowName,
-              input: runInputData.input,
-              executionContext: runInputData.executionContext,
-              ...(runInputData.attributes !== undefined && {
-                attributes: runInputData.attributes,
-              }),
-              ...(runInputData.allowReservedAttributes !== undefined && {
-                allowReservedAttributes: runInputData.allowReservedAttributes,
-              }),
-              ...(runInputData.encryptionPublicKey !== undefined && {
-                encryptionPublicKey: runInputData.encryptionPublicKey,
-              }),
-              ...(runInputData.startHook !== undefined && { startHook: runInputData.startHook }),
+        const admission =
+          runInputData.startHook === undefined
+            ? undefined
+            : await admitStartHook(effectiveRunId, runInputData.startHook, effectiveSpecVersion);
+        const bootstrapBody: EventBody = {
+          runId: effectiveRunId,
+          eventType: 'run_created',
+          specVersion: effectiveSpecVersion,
+          createdAt: now.toISOString(),
+          eventData: encodeCbor({
+            deploymentId: runInputData.deploymentId,
+            workflowName: runInputData.workflowName,
+            input: runInputData.input,
+            executionContext: runInputData.executionContext,
+            ...(runInputData.attributes !== undefined && {
+              attributes: runInputData.attributes,
             }),
-          });
+            ...(runInputData.allowReservedAttributes !== undefined && {
+              allowReservedAttributes: runInputData.allowReservedAttributes,
+            }),
+            ...(runInputData.encryptionPublicKey !== undefined && {
+              encryptionPublicKey: runInputData.encryptionPublicKey,
+            }),
+            ...(runInputData.startHook !== undefined && { startHook: runInputData.startHook }),
+          }),
+        };
+        try {
+          if (admission === undefined) {
+            await createRunWithEvent(
+              effectiveRunId,
+              runInputData,
+              effectiveSpecVersion,
+              bootstrapBody,
+            );
+          } else if (admission.kind === 'create') {
+            await createStartCandidate(
+              effectiveRunId,
+              runInputData,
+              effectiveSpecVersion,
+              bootstrapBody,
+              admission,
+            );
+          }
         } catch (error: unknown) {
           // A concurrent run_created won the race; the run exists, which is
           // all the bootstrap needs.
@@ -2423,6 +2742,12 @@ export function createStorage(
           tokenRetentionUntil?: unknown;
         };
 
+        if (correlationId && isStartHookId(effectiveRunId, correlationId)) {
+          throw new WorkflowWorldError(
+            `Hook id "${correlationId}" belongs to the start hook of run "${effectiveRunId}"`,
+            { status: 400 },
+          );
+        }
         if (!correlationId) {
           console.error('[hook_created] Missing correlationId');
         }

@@ -7,8 +7,11 @@
 import { CosmosClient } from '@azure/cosmos';
 import type { Container } from '@azure/cosmos';
 import { EntityConflictError, HookForceClaimedError } from '@workflow/errors';
-import type { Event } from '@workflow/world';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { START_HOOK_CANDIDATE_MAX_AGE_MS } from '@workflow/world';
+import type { Event, WorldCapabilities } from '@workflow/world';
+import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
+import { ulid } from 'ulid';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createStorage } from '../src/storage.js';
 
 const IS_WINDOWS = process.platform === 'win32';
@@ -381,6 +384,82 @@ describe.skipIf(IS_WINDOWS)('hookForceClaim (real Cosmos DB emulator)', () => {
       const taken = await createHook(storage(), claimer, 'hc', token, true);
       expect(taken.hook?.claimedFrom?.runId).toBe(owner);
       expect((await storage().hooks.getByToken(token)).runId).toBe(claimer);
+    });
+  });
+
+  const declared: WorldCapabilities = {
+    hookForceClaim: true,
+    hookRetention: { active: true },
+    atomicStartHook: { active: true },
+  };
+  const actualNow = Date.now;
+  atomicStartHookConformance({
+    name: 'azure',
+    storage: () => storage(),
+    capabilities: () => declared,
+    newRunId: () => `wrun_${ulid(Date.now())}`,
+    secondEvents: () => newStorage().events,
+    retentionReadsAdvanceClock: true,
+    advanceClock(ms) {
+      if (ms === 0) vi.useRealTimers();
+      else {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(actualNow() + ms);
+      }
+    },
+  });
+
+  describe('atomicStartHook crash recovery', () => {
+    const candidate = (token: string) => ({
+      eventType: 'run_created' as const,
+      eventData: {
+        deploymentId: DEPLOYMENT,
+        workflowName: `sh-${n++}`,
+        input: [],
+        startHook: { token },
+      },
+    });
+
+    it('lets a fresh instance admit the same candidate after a crash between claim and run', async () => {
+      const token = `sh-crash-${n++}`;
+      const runId = `wrun_${ulid()}`;
+      const crashing = newStorage(
+        crashOnBatch(runsContainer, (ops) => createsEvent('run_created')(ops)),
+        hooksContainer,
+      );
+      await expect(crashing.events.create(runId, candidate(token))).rejects.toThrow(
+        'simulated crash',
+      );
+      const retried = await storage().events.create(runId, candidate(token));
+      expect(retried.run?.runId).toBe(runId);
+      expect(retried.run?.startHook?.token).toBe(token);
+      const hook = await storage().hooks.getByToken(token);
+      expect(hook.runId).toBe(runId);
+    });
+
+    it('holds an orphaned claim against a rival, then gives the token up past the bound', async () => {
+      const token = `sh-rival-${n++}`;
+      const orphanId = `wrun_${ulid()}`;
+      const crashing = newStorage(
+        crashOnBatch(runsContainer, (ops) => createsEvent('run_created')(ops)),
+        hooksContainer,
+      );
+      await expect(crashing.events.create(orphanId, candidate(token))).rejects.toThrow(
+        'simulated crash',
+      );
+      await expect(
+        storage().events.create(`wrun_${ulid()}`, candidate(token)),
+      ).rejects.toMatchObject({ conflictingRunId: orphanId });
+      try {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(actualNow() + START_HOOK_CANDIDATE_MAX_AGE_MS + 60_000);
+        const rivalId = `wrun_${ulid(Date.now())}`;
+        const rival = await storage().events.create(rivalId, candidate(token));
+        expect(rival.run?.runId).toBe(rivalId);
+        expect((await storage().hooks.getByToken(token)).runId).toBe(rivalId);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });
