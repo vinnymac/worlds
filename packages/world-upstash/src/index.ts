@@ -1,4 +1,5 @@
-import type { Storage, World, WorldCapabilities } from '@workflow/world';
+import type { Storage, World } from '@workflow/world';
+import { capabilities } from './capabilities.js';
 import {
   mintedSpecVersion,
   SPEC_VERSION_ENV_VAR,
@@ -49,17 +50,6 @@ function specVersionFor(env: Record<string, string | undefined>) {
   }
   return mintedSpecVersion(env);
 }
-
-/** Only what this World enforces; every absent capability fails closed. */
-const capabilities: WorldCapabilities = {
-  // run_created and the resilient run_started store the code on the run.
-  dynamicWorkflowCode: true,
-  // The token transfer, the owner's disposal and the claimer's creation
-  // commit in one script; a delivery commits only while its hook exists.
-  hookForceClaim: true,
-  // A run's end keeps a hook whose retention runs on, expiring it then.
-  hookRetention: { active: true },
-};
 
 export function createWorld(config: UpstashWorldConfig = {}): World {
   const redisUrl = config.redisUrl || process.env.UPSTASH_REDIS_REST_URL;

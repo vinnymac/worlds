@@ -1,5 +1,6 @@
 import {
   EntityConflictError,
+  HookConflictError,
   HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
@@ -48,6 +49,7 @@ import {
   HookSchema,
   isChildEntityCreationEvent,
   isHookEventRequiringExistence,
+  isStartHookId,
   isStepEventType,
   isTerminalRunEventType,
   isTerminalStepStatus,
@@ -56,6 +58,10 @@ import {
   readRunRetention,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
+  START_HOOK_ADMISSION_REJECTED_CODE,
+  START_HOOK_CANDIDATE_MAX_AGE_MS,
+  StartHookSchema,
+  startHookId,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   StepSchema,
@@ -163,23 +169,38 @@ function filterRunData(
  * Core gates both on the capability, so reaching here means a caller skipped
  * the gate; dropping the field would lose user data silently.
  */
-function refuseUndeclaredStartFields(eventData: {
-  dynamicWorkflowCodeRef?: string;
-  startHook?: unknown;
-}): void {
+function refuseUndeclaredStartFields(eventData: { dynamicWorkflowCodeRef?: string }): void {
   if (eventData.dynamicWorkflowCodeRef !== undefined) {
     throw new WorkflowWorldError(
       'This World does not support deferred dynamic workflow code refs; send the code inline',
       { status: 400 },
     );
   }
-  if (eventData.startHook !== undefined) {
-    throw new WorkflowWorldError(
-      'This World does not declare atomicStartHook, so a run cannot carry a start Hook',
-      { status: 400 },
-    );
-  }
 }
+
+/** A permanent refusal of a start Hook request. */
+function startHookRejected(message: string, reason: string): WorkflowWorldError {
+  return new WorkflowWorldError(message, {
+    status: 400,
+    code: START_HOOK_ADMISSION_REJECTED_CODE,
+    reason,
+  });
+}
+
+/** Whether a candidate run id was minted past the orphan bound. */
+function startCandidateExpired(runId: string, nowMs: number): boolean {
+  let minted: number;
+  try {
+    minted = decodeTime(runId.replace(/^wrun_/, ''));
+  } catch {
+    throw startHookRejected(`Start Hook candidate "${runId}" has no ULID time`, 'invalid');
+  }
+  return nowMs - minted > START_HOOK_CANDIDATE_MAX_AGE_MS;
+}
+
+/** How long a refused candidate's decision is kept: past the orphan bound
+ * every later attempt is refused by age instead. */
+const START_HOOK_DECISION_TTL_MS = START_HOOK_CANDIDATE_MAX_AGE_MS + 60 * 60 * 1000;
 
 // ============================================================
 // Lua Scripts for Atomic Multi-Key Writes
@@ -317,10 +338,14 @@ end
 
 /**
  * Atomically create a run entity with all its indexes AND its creation
- * event. SETNX arbitrates duplicates: when the run already exists, NO
- * index or event write happens (a replayed run_created must not reset
- * index scores, re-insert the run into the pending status index, or
- * append a second creation event).
+ * event. An existing run arbitrates duplicates: NO index or event write
+ * happens (a replayed run_created must not reset index scores, re-insert the
+ * run into the pending status index, or append a second creation event).
+ *
+ * With a start Hook (ARGV[8]) the same execution admits it: a candidate
+ * refused before stays refused (KEYS[10]); a token whose holder is live or
+ * retained refuses it and records that; otherwise the start Hook takes the
+ * token (replacing a lapsed holder) alongside the run.
  *
  * KEYS[1] = run key
  * KEYS[2] = runs index key
@@ -328,20 +353,56 @@ end
  * KEYS[4] = runs by status key (pending)
  * KEYS[5] = events by run index key
  * KEYS[6] = events by correlation index key (or placeholder)
+ * KEYS[7] = start hook key
+ * KEYS[8] = start hook token key
+ * KEYS[9] = the run's hooks index key
+ * KEYS[10] = refused-candidate decision key
  * ARGV[1] = run JSON
  * ARGV[2] = run ID
- * ARGV[3] = score (timestamp)
+ * ARGV[3] = score (timestamp, also now for the holder's state)
  * ARGV[4] = event JSON (placeholder id)
  * ARGV[5] = placeholder
  * ARGV[6] = has correlation ("1" or "0")
  * ARGV[7] = event key prefix
- * Returns: [1, '', eventId] when created, [0, runJson, ''] on replay
+ * ARGV[8] = start hook JSON ('' = no start hook)
+ * ARGV[9] = start hook ID
+ * ARGV[10] = hook key prefix
+ * ARGV[11] = run key prefix
+ * ARGV[12] = hooks index key prefix
+ * ARGV[13] = refused decision TTL (ms)
+ * Returns: [1, '', eventId] when created, [0, runJson, ''] on replay,
+ *          [3, holderRunId, ''] when the start Hook is refused
  */
-const LUA_CREATE_RUN_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
-  local wasCreated = redis.call('SETNX', KEYS[1], ARGV[1])
-  if wasCreated == 0 then
-    return {0, redis.call('GET', KEYS[1]), ''}
+const LUA_CREATE_RUN_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_HOOK_OWNER_STATE_FN}
+  local existing = redis.call('GET', KEYS[1])
+  if existing then
+    return {0, existing, ''}
   end
+  if ARGV[8] ~= '' then
+    local refusedBy = redis.call('GET', KEYS[10])
+    if refusedBy then
+      return {3, refusedBy, ''}
+    end
+    local holder = redis.call('GET', KEYS[8])
+    if holder and string.sub(holder, 1, 1) == '{' then
+      holder = cjson.decode(holder)['hookId']
+    end
+    local holderJson = holder and redis.call('GET', ARGV[10] .. holder)
+    if holderJson then
+      local holderRunId = cjson.decode(holderJson)['runId']
+      local state = hookOwnerState(holderJson, redis.call('GET', ARGV[11] .. holderRunId), ARGV[3])
+      if state ~= 'free' then
+        redis.call('SET', KEYS[10], holderRunId, 'PX', ARGV[13])
+        return {3, holderRunId, ''}
+      end
+      redis.call('DEL', ARGV[10] .. holder)
+      redis.call('ZREM', ARGV[12] .. holderRunId, holder)
+    end
+    redis.call('SET', KEYS[8], ARGV[9])
+    redis.call('SET', KEYS[7], ARGV[8])
+    redis.call('ZADD', KEYS[9], tonumber(ARGV[3]), ARGV[9])
+  end
+  redis.call('SET', KEYS[1], ARGV[1])
   local score = tonumber(ARGV[3])
   redis.call('ZADD', KEYS[2], score, ARGV[2])
   redis.call('ZADD', KEYS[3], score, ARGV[2])
@@ -1398,6 +1459,91 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
 
   /** The token's current owner and what the create should do about it, or
    * undefined when the owner moved between reads (the caller re-plans). */
+  const startHookRefusedKey = (runId: string) => `${keyPrefix}start_hook:refused:${runId}`;
+
+  /** A start Hook request, checked and shaped for the run-create script. */
+  interface StartHookAdmission {
+    token: string;
+    hookId: string;
+    /** What run.startHook and the stored run_created carry. */
+    echo: { token: string; hookId: string; tokenRetentionUntil?: Date };
+    hookJson: string;
+  }
+
+  function prepareStartHook(
+    runId: string,
+    request: unknown,
+    specVersion: number,
+    now: Date,
+  ): StartHookAdmission {
+    const parsed = StartHookSchema.safeParse(request);
+    const hookId = startHookId(runId);
+    if (
+      !parsed.success ||
+      !parsed.data.token ||
+      (parsed.data.hookId !== undefined && parsed.data.hookId !== hookId) ||
+      (parsed.data.tokenRetentionUntil?.getTime() ?? 0) > now.getTime() + HOOK_RETENTION_LIMIT_MS
+    ) {
+      throw startHookRejected('Invalid start Hook or retention beyond the limit', 'invalid');
+    }
+    const { token, tokenRetentionUntil, metadata } = parsed.data;
+    const retention = tokenRetentionUntil ? { tokenRetentionUntil } : {};
+    const hook: Hook = {
+      runId,
+      hookId,
+      token,
+      ownerId: '',
+      projectId: '',
+      environment: '',
+      metadata,
+      isWebhook: false,
+      specVersion,
+      createdAt: now,
+      ...retention,
+    };
+    return {
+      token,
+      hookId,
+      echo: { token, hookId, ...retention },
+      hookJson: stringify(storedHook(hook)),
+    };
+  }
+
+  /** KEYS of the run-create script. */
+  function runCreationKeys(
+    runId: string,
+    workflowName: string,
+    correlationId: string | undefined,
+    admission: StartHookAdmission | undefined,
+  ): string[] {
+    return [
+      runKey(runId),
+      runsIndexKey(),
+      runsByNameKey(workflowName),
+      runsByStatusKey('pending'),
+      eventsIndexKey(runId),
+      correlationId ? eventsByCorrelationKey(runId, correlationId) : '__unused__',
+      admission ? hookKey(admission.hookId) : '__unused__',
+      admission ? hooksByTokenKey(admission.token) : '__unused__',
+      admission ? hooksIndexKey(runId) : '__unused__',
+      admission ? startHookRefusedKey(runId) : '__unused__',
+    ];
+  }
+
+  /** The start Hook ARGV tail of the run-create script. */
+  function startHookArgs(admission: StartHookAdmission | undefined): string[] {
+    return admission
+      ? [
+          admission.hookJson,
+          admission.hookId,
+          hookKey(''),
+          runKey(''),
+          hooksIndexKey(''),
+          String(START_HOOK_DECISION_TTL_MS),
+        ]
+      : ['', '', '', '', '', ''];
+  }
+
   async function planHookCreate(
     token: string,
     hookId: string,
@@ -1920,6 +2066,14 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       );
     }
 
+    // The queued copy of an admitted start must name the start Hook its run
+    // was admitted with.
+    if (data.eventType === 'run_started' && validationRun && data.eventData?.startHook) {
+      if (validationRun.value.startHook?.token !== data.eventData.startHook.token) {
+        throw startHookRejected('No matching start Hook admission', 'token_mismatch');
+      }
+    }
+
     // ============================================================
     // RESILIENT START: Bootstrap run from run_started eventData
     // ============================================================
@@ -1935,6 +2089,18 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           Object.entries(runInputData.attributes ?? {}).map(([key, value]) => ({ key, value })),
           { allowReservedAttributes: runInputData.allowReservedAttributes === true },
         );
+        let admission: StartHookAdmission | undefined;
+        if (runInputData.startHook !== undefined) {
+          admission = prepareStartHook(
+            effectiveRunId,
+            runInputData.startHook,
+            effectiveSpecVersion,
+            now,
+          );
+          if (startCandidateExpired(effectiveRunId, now.getTime())) {
+            throw startHookRejected('Start Hook candidate is too old', 'expired');
+          }
+        }
         const newRun = {
           runId: effectiveRunId,
           deploymentId: runInputData.deploymentId,
@@ -1950,6 +2116,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           attributes: runInputData.attributes ?? {},
           encryptionPublicKey: runInputData.encryptionPublicKey,
           dynamicWorkflowCode: runInputData.dynamicWorkflowCode,
+          ...(admission ? { startHook: admission.echo } : {}),
           createdAt: now,
           updatedAt: now,
         };
@@ -1968,6 +2135,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             attributes: runInputData.attributes,
             allowReservedAttributes: runInputData.allowReservedAttributes,
             encryptionPublicKey: runInputData.encryptionPublicKey,
+            ...(admission ? { startHook: admission.echo } : {}),
           },
           runId: effectiveRunId,
           eventId: placeholder,
@@ -1976,14 +2144,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         };
         const result = await redis.eval<string[], [number, unknown, string]>(
           LUA_CREATE_RUN_WITH_EVENT,
-          [
-            runKey(effectiveRunId),
-            runsIndexKey(),
-            runsByNameKey(runInputData.workflowName),
-            runsByStatusKey('pending'),
-            eventsIndexKey(effectiveRunId),
-            '__unused__',
-          ],
+          runCreationKeys(effectiveRunId, runInputData.workflowName, undefined, admission),
           [
             stringify(newRun),
             effectiveRunId,
@@ -1992,8 +2153,12 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
             placeholder,
             '0',
             eventKeyPrefix(effectiveRunId),
+            ...startHookArgs(admission),
           ],
         );
+        if (result[0] === 3 && admission) {
+          throw new HookConflictError(admission.token, String(result[1]), { kind: 'start' });
+        }
         if (result[0] === 1) {
           currentRun = { status: 'pending', specVersion: effectiveSpecVersion };
           validationRun = null;
@@ -2160,6 +2325,15 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         Object.entries(eventData.attributes ?? {}).map(([key, value]) => ({ key, value })),
         { allowReservedAttributes: eventData.allowReservedAttributes === true },
       );
+      // The orphan bound answers first, even for a decided candidate: start()
+      // retries only with a new candidate, so nothing waits on it past there.
+      const admission =
+        eventData.startHook === undefined
+          ? undefined
+          : prepareStartHook(effectiveRunId, eventData.startHook, effectiveSpecVersion, now);
+      if (admission && startCandidateExpired(effectiveRunId, now.getTime())) {
+        throw startHookRejected('Start Hook candidate is too old', 'expired');
+      }
 
       const newRun = {
         runId: effectiveRunId,
@@ -2178,14 +2352,22 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         // Kept on the run only: every replay reads it from runs.get, and a
         // second copy in the log would double what retention has to purge.
         dynamicWorkflowCode: eventData.dynamicWorkflowCode,
+        ...(admission ? { startHook: admission.echo } : {}),
         createdAt: now,
         updatedAt: now,
       };
-      const { dynamicWorkflowCode: _code, ...eventDataWithoutCode } = eventData;
+      const {
+        dynamicWorkflowCode: _code,
+        startHook: _startHook,
+        ...eventDataWithoutCode
+      } = eventData;
       const placeholder = eventIdPlaceholder();
       const event = {
         ...data,
-        eventData: eventDataWithoutCode,
+        // The start Hook's metadata lives on the Hook, not in the log.
+        eventData: admission
+          ? { ...eventDataWithoutCode, startHook: admission.echo }
+          : eventDataWithoutCode,
         runId: effectiveRunId,
         eventId: placeholder,
         createdAt: now,
@@ -2194,16 +2376,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
 
       const result = await redis.eval<string[], [number, unknown, string]>(
         LUA_CREATE_RUN_WITH_EVENT,
-        [
-          runKey(effectiveRunId),
-          runsIndexKey(),
-          runsByNameKey(eventData.workflowName),
-          runsByStatusKey('pending'),
-          eventsIndexKey(effectiveRunId),
-          data.correlationId
-            ? eventsByCorrelationKey(effectiveRunId, data.correlationId)
-            : '__unused__',
-        ],
+        runCreationKeys(effectiveRunId, eventData.workflowName, data.correlationId, admission),
         [
           stringify(newRun),
           effectiveRunId,
@@ -2212,10 +2385,20 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           placeholder,
           data.correlationId ? '1' : '0',
           eventKeyPrefix(effectiveRunId),
+          ...startHookArgs(admission),
         ],
       );
 
+      if (result[0] === 3 && admission) {
+        throw new HookConflictError(admission.token, String(result[1]), { kind: 'start' });
+      }
       if (result[0] === 0) {
+        // An admitted candidate's retry gets its run back: the start Hook
+        // decision for it is the run itself.
+        const existing = parse<WorkflowRun>(result[1]);
+        if (admission && existing.startHook?.token === admission.token) {
+          return { run: WorkflowRunSchema.parse(compact(existing)), maxEvents: maxEventsPerRun };
+        }
         throw new EntityConflictError(`Workflow run "${effectiveRunId}" already exists`);
       }
 
@@ -2291,6 +2474,9 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     if (data.eventType === 'hook_created') {
       const eventData = data.eventData;
       refuseRetentionBeyondLimit(eventData.tokenRetentionUntil, now.getTime());
+      if (isStartHookId(effectiveRunId, data.correlationId)) {
+        throw new WorkflowWorldError('The start Hook id is reserved', { status: 400 });
+      }
 
       const newHook: Hook = {
         runId: effectiveRunId,
