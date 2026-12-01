@@ -1,3 +1,4 @@
+import { tokenIndex } from './token-index.js';
 import { finishRate, planRate, type RateIntent } from './rate.js';
 import { projectRun, projectStep } from './projections.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -129,7 +130,7 @@ function kvValueToString(value: string | Uint8Array): string {
  * is a DEL/PURGE marker, so a plain truthiness check would treat deleted
  * keys as live and then crash parsing the empty tombstone value.
  */
-async function getLiveEntry(bucket: KV, key: string): Promise<KvEntry | null> {
+async function getLiveEntry(bucket: Pick<KV, 'get'>, key: string): Promise<KvEntry | null> {
   const entry = await bucket.get(key);
   if (!entry || entry.operation !== 'PUT') return null;
   return entry;
@@ -1079,7 +1080,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
   let runsBucket: KV;
   let stepsBucket: KV;
   let hooksBucket: KV;
-  let hooksTokenBucket: KV;
+  let hooksTokenBucket: Awaited<ReturnType<typeof tokenIndex>>;
   let waitsBucket: KV;
   // Secondary index buckets
   let runsByStatusBucket: KV;
@@ -1115,9 +1116,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       hooksBucket = await new Kvm(jetstream).create(`${keyPrefix}hooks`, {
         history: 10,
       });
-      hooksTokenBucket = await new Kvm(jetstream).create(`${keyPrefix}hooks_by_token`, {
-        history: 1,
-      });
+      hooksTokenBucket = await tokenIndex(jetstream, keyPrefix);
       waitsBucket = await new Kvm(jetstream).create(`${keyPrefix}waits`, {
         history: 1,
       });
@@ -2824,7 +2823,7 @@ export function createStepsStorage(config: NatsStorageConfig): Storage['steps'] 
 export function createHooksStorage(config: NatsStorageConfig): Storage['hooks'] {
   const { getJetStream, keyPrefix } = config;
   let hooksBucket: KV;
-  let hooksTokenBucket: KV;
+  let hooksTokenBucket: Awaited<ReturnType<typeof tokenIndex>>;
   let hooksByRunBucket: KV;
 
   let bucketsReady: Promise<void> | undefined;
@@ -2834,9 +2833,7 @@ export function createHooksStorage(config: NatsStorageConfig): Storage['hooks'] 
       hooksBucket = await new Kvm(jetstream).create(`${keyPrefix}hooks`, {
         history: 10,
       });
-      hooksTokenBucket = await new Kvm(jetstream).create(`${keyPrefix}hooks_by_token`, {
-        history: 1,
-      });
+      hooksTokenBucket = await tokenIndex(jetstream, keyPrefix);
       hooksByRunBucket = await new Kvm(jetstream).create(`${keyPrefix}hooks_by_run`, {
         history: 1,
       });
@@ -2957,9 +2954,7 @@ export async function compactTerminalRuns(config: NatsStorageConfig): Promise<nu
   const hooksByRunBucket = await new Kvm(jetstream).create(`${keyPrefix}hooks_by_run`, {
     history: 1,
   });
-  const hooksTokenBucket = await new Kvm(jetstream).create(`${keyPrefix}hooks_by_token`, {
-    history: 1,
-  });
+  const hooksTokenBucket = await tokenIndex(jetstream, keyPrefix);
   const eventsBucket = await new Kvm(jetstream).create(`${keyPrefix}events`, { history: 10 });
   const waitsBucket = await new Kvm(jetstream).create(`${keyPrefix}waits`, { history: 1 });
   const eventCountsBucket = await new Kvm(jetstream).create(`${keyPrefix}event_counts`, {
