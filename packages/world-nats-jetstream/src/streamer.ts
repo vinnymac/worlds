@@ -18,7 +18,14 @@ import type {
   JetStreamManager,
   StoredMsg,
 } from '@nats-io/jetstream';
-import { AckPolicy, DeliverPolicy, DiscardPolicy, RetentionPolicy } from '@nats-io/jetstream';
+import {
+  JetStreamApiError,
+  JetStreamApiCodes,
+  AckPolicy,
+  DeliverPolicy,
+  DiscardPolicy,
+  RetentionPolicy,
+} from '@nats-io/jetstream';
 import type { KV } from '@nats-io/kv';
 import { Kvm } from '@nats-io/kv';
 import { headers as createHeaders } from '@nats-io/transport-node';
@@ -181,12 +188,48 @@ export function createStreamer(
     return { dataCount: done ? messages - 1 : messages, done };
   }
 
-  async function publishChunk(streamName: string, data: Uint8Array, eof: boolean): Promise<void> {
+  async function publishChunk(
+    streamName: string,
+    data: Uint8Array,
+    eof: boolean,
+    writer?: { id: string; seq: number; last: number },
+  ) {
+    const js = await getJetStream();
+    const manager = await getManager();
     const h = createHeaders();
     h.set('X-Content-Type', 'application/octet-stream');
-    h.set('X-EOF', eof ? 'true' : 'false');
-    const jetstream = await getJetStream();
-    await jetstream.publish(`${streamName}.data`, data, { headers: h });
+    h.set('X-EOF', String(eof));
+    if (writer) {
+      h.set('Workflow-Writer', writer.id);
+      h.set('Workflow-Writer-Seq', String(writer.seq));
+    }
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const tail = await manager.streams.getMessage(streamName, {
+        last_by_subj: streamName + '.data',
+      });
+      if (tail && isEofMessage(tail)) {
+        if (eof) return tail.seq;
+        throw new Error('Cannot write to a closed stream');
+      }
+      const last = tail?.seq ?? 0;
+      if (writer && last !== writer.last) return null;
+      try {
+        return (
+          await js.publish(streamName + '.data', data, {
+            headers: h,
+            expect: { lastSequence: last },
+          })
+        ).seq;
+      } catch (error) {
+        if (
+          !(error instanceof JetStreamApiError) ||
+          error.code !== JetStreamApiCodes.StreamWrongLastSequence
+        )
+          throw error;
+        if (writer) return null;
+      }
+    }
+    throw new Error('Stream tail changed during append');
   }
 
   async function write(runId: string, name: string, chunk: string | Uint8Array): Promise<void> {
@@ -204,6 +247,67 @@ export function createStreamer(
   }
 
   const streams: Streamer['streams'] = {
+    createWriteSession(runId, name, { writerId }) {
+      let scanned = 0;
+      let next = 0;
+      let pending = Promise.resolve();
+      async function group(seq: number, chunks: (string | Uint8Array)[]) {
+        if (!Number.isSafeInteger(seq) || seq < 0)
+          throw new RangeError('Invalid stream writer sequence');
+        const target = await ensureStream(runId, name);
+        await registerStreamForRun(runId, name);
+        const manager = await getManager();
+        for (let attempt = 0; attempt < 16; attempt++) {
+          await assertLive(runId);
+          const info = await manager.streams.info(target);
+          while (scanned < info.state.last_seq) {
+            const item = await manager.streams.getMessage(target, { seq: scanned + 1 });
+            if (!item) throw new Error('Writer history has expired');
+            if (isEofMessage(item)) throw new Error('Cannot write to a closed stream');
+            if (item.header.get('Workflow-Writer') === writerId) {
+              if (Number(item.header.get('Workflow-Writer-Seq')) !== next)
+                throw new Error('Writer sequence gap');
+              next++;
+            }
+            scanned++;
+          }
+          if (seq > next) throw new RangeError('Invalid stream writer sequence');
+          while (next < seq + chunks.length) {
+            const chunk = chunks[next - seq];
+            const data = typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk;
+            const slot = await publishChunk(target, data, false, {
+              id: writerId,
+              seq: next,
+              last: scanned,
+            });
+            if (slot === null) break;
+            scanned = slot;
+            next++;
+          }
+          if (next >= seq + chunks.length) {
+            try {
+              await assertLive(runId);
+            } catch (error) {
+              if (RunExpiredError.is(error)) await manager.streams.purge(target);
+              throw error;
+            }
+            return;
+          }
+        }
+        throw new Error('Stream writer contention');
+      }
+      return {
+        write(seq, chunks) {
+          const write = () => group(seq, chunks);
+          pending = pending.then(write, write);
+          return pending;
+        },
+        close() {
+          pending = pending.then(() => streams.close(runId, name));
+          return pending;
+        },
+      };
+    },
     write,
 
     async writeMulti(runId: string, name: string, chunks: (string | Uint8Array)[]): Promise<void> {
