@@ -96,12 +96,19 @@ Declared capabilities:
   never taken from: the claimer gets a `hook_conflict` with
   `forceRefusedReason: 'victim-spec-version'`.
 
+- `hookRetention`: `tokenRetentionUntil` is stored on the hook and its token
+  document and capped at 30 days (`WORKFLOW_FIRESTORE_HOOK_RETENTION_LIMIT_DAYS`;
+  a longer request is a 400). When the run ends, hooks with a running retention
+  stay readable, take no deliveries (`RunExpiredError`) and hold the token; once
+  it passes, the hook is hidden from reads and the token can be claimed. A
+  `hook_disposed` frees the token at once.
+
 Not declared:
 
-| Capability                         | Why                                |
-| ---------------------------------- | ---------------------------------- |
-| `hookRetention`, `atomicStartHook` | Not implemented.                   |
-| `inBandFence`, `rateLimits`        | Spec 9 and 10 are not implemented. |
+| Capability                  | Why                                |
+| --------------------------- | ---------------------------------- |
+| `atomicStartHook`           | Not implemented.                   |
+| `inBandFence`, `rateLimits` | Spec 9 and 10 are not implemented. |
 
 ### Queue authentication
 

@@ -116,7 +116,12 @@ export function createWorld(
 
     // Not declared: hookRetention, atomicStartHook, inBandFence and rateLimits.
     // dynamicWorkflowCode is inline only, and every delivery is authenticated.
-    capabilities: { hookResumeDedup: true, hookForceClaim: true, dynamicWorkflowCode: true },
+    capabilities: {
+      hookResumeDedup: true,
+      hookForceClaim: true,
+      hookRetention: { active: true },
+      dynamicWorkflowCode: true,
+    },
 
     async start() {
       // Finish any retention purge a crashed process left half-done.
