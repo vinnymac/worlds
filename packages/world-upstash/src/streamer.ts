@@ -1,8 +1,10 @@
 import type {
+  CreateStreamWriteSessionOptions,
   GetChunksOptions,
   StreamChunksResponse,
   StreamInfoResponse,
   Streamer,
+  StreamWriteSession,
 } from '@workflow/world';
 import type { Redis } from '@upstash/redis';
 import { debug } from './util.js';
@@ -74,6 +76,19 @@ const LUA_PUSH_CHUNKS = `
 `;
 
 /**
+ * Mark a stream closed and index it under its run in one request, so a
+ * stream closed before any chunk was written still shows in streams.list.
+ *
+ * KEYS[1] = closed marker, KEYS[2] = streams by run set
+ * ARGV[1] = stream name
+ */
+const LUA_CLOSE_STREAM = `
+  redis.call('SET', KEYS[1], '1')
+  redis.call('SADD', KEYS[2], ARGV[1])
+  return 1
+`;
+
+/**
  * Create a streamer for Upstash world using Redis lists as storage.
  *
  * Because Upstash Redis is HTTP-based, there is no long-lived connection for
@@ -105,33 +120,54 @@ export function createStreamer(config: UpstashStreamerConfig): Streamer {
     }
   }
 
+  const writeChunks = async (runId: string, name: string, chunks: (string | Uint8Array)[]) => {
+    if (chunks.length > 0) await pushChunks(runId, name, chunks);
+  };
+  const closeStream = async (runId: string, name: string) => {
+    await redis.eval<string[], number>(
+      LUA_CLOSE_STREAM,
+      [streamClosedKey(runId, name), streamsByRunKey(runId)],
+      [name],
+    );
+  };
+
+  /** One writer lifetime: chunks commit in writer order, close after them. */
+  function createWriteSession(
+    runId: string,
+    name: string,
+    _options: CreateStreamWriteSessionOptions,
+  ): StreamWriteSession {
+    let nextSequence = 0;
+    let pending = Promise.resolve();
+    let closing: Promise<void> | undefined;
+    return {
+      async write(chunkSeq, chunks) {
+        if (closing) throw new Error('Stream writer is closed');
+        if (chunkSeq !== nextSequence) {
+          throw new Error(`Expected stream chunk sequence ${nextSequence}, got ${chunkSeq}`);
+        }
+        nextSequence += chunks.length;
+        pending = pending.then(() => writeChunks(runId, name, chunks));
+        await pending;
+      },
+      close() {
+        closing ??= pending.then(() => closeStream(runId, name));
+        return closing;
+      },
+    };
+  }
+
   return {
     // Deliberate coalescing: every flush is a billed HTTP request on this
     // transport, so trade 10ms of first-chunk latency for batched writeMulti.
     streamFlushIntervalMs: 10,
 
     streams: {
-      async write(runId: string, name: string, chunk: string | Uint8Array): Promise<void> {
-        await pushChunks(runId, name, [chunk]);
-      },
-
-      async writeMulti(
-        runId: string,
-        name: string,
-        chunks: (string | Uint8Array)[],
-      ): Promise<void> {
-        if (chunks.length === 0) {
-          return;
-        }
-        await pushChunks(runId, name, chunks);
-      },
-
-      async close(runId: string, name: string): Promise<void> {
-        await redis.set(streamClosedKey(runId, name), '1');
-        // A stream closed before any chunk was written still needs its run
-        // index entry, or streams.list would never surface it.
-        await redis.sadd(streamsByRunKey(runId), name);
-      },
+      createWriteSession,
+      write: (runId: string, name: string, chunk: string | Uint8Array) =>
+        writeChunks(runId, name, [chunk]),
+      writeMulti: writeChunks,
+      close: closeStream,
 
       async get(
         runId: string,

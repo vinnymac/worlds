@@ -106,7 +106,15 @@ export async function POST(request: Request) {
 
 ## Real-time Streaming
 
-This world does not support real-time event streaming via `streamEvents()`. For serverless environments, use polling instead:
+This world does not offer `events.subscribe`: the Upstash REST API has no
+long-lived connection to push over, so the runtime tails the event log by
+polling. `streams.get` polls the same way.
+
+`streams.createWriteSession` and `streams.writeMulti` append a group of chunks
+in one request. A session refuses a chunk sequence gap and closes only after
+its earlier writes are durable.
+
+To follow a run from your own code, poll:
 
 ```typescript
 // Poll for events

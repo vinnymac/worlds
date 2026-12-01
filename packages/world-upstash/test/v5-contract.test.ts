@@ -234,6 +234,68 @@ describe('stable v5 contract (Upstash Redis integration)', () => {
     });
   });
 
+  describe('streams.createWriteSession', () => {
+    it('orders session chunks across two writers and closes after them', async () => {
+      const run = await startedRun();
+      const second = createStreamer({ redis, keyPrefix, pollIntervalMs: 25 });
+      const writer = streamer.streams.createWriteSession?.(run.runId, 'ordered', {
+        writerId: 'wrtr_a',
+      });
+      const other = second.streams.createWriteSession?.(run.runId, 'ordered', {
+        writerId: 'wrtr_b',
+      });
+      if (!writer || !other) throw new Error('Stream write sessions are unavailable');
+
+      const first = writer.write(0, [bytes(1), bytes(2)]);
+      const parallel = other.write(0, [bytes(4), bytes(5)]);
+      await Promise.all([first, parallel]);
+      const last = writer.write(2, [bytes(3)]);
+      await Promise.all([last, writer.close()]);
+      const chunks = await streamer.streams.getChunks(run.runId, 'ordered');
+      expect(chunks.done).toBe(true);
+      const seen = chunks.data.flatMap((c) => [...c.data]);
+      expect(seen).toHaveLength(5);
+      expect(seen.filter((value) => value <= 3)).toEqual([1, 2, 3]);
+      expect(seen.filter((value) => value > 3)).toEqual([4, 5]);
+      await expect(writer.write(3, ['closed'])).rejects.toThrow('closed');
+    });
+
+    it('refuses a chunk sequence gap and writes nothing for it', async () => {
+      const run = await startedRun();
+      const writer = streamer.streams.createWriteSession?.(run.runId, 'gap', {
+        writerId: 'wrtr_gap',
+      });
+      if (!writer) throw new Error('Stream write sessions are unavailable');
+      await writer.write(0, [bytes(1)]);
+      await expect(writer.write(2, [bytes(3)])).rejects.toThrow('Expected stream chunk sequence 1');
+      await writer.write(1, [bytes(2)]);
+      await writer.close();
+      const chunks = await streamer.streams.getChunks(run.runId, 'gap');
+      expect(chunks.done).toBe(true);
+      expect(chunks.data.map((c) => [...c.data])).toEqual([[1], [2]]);
+    });
+
+    it('closes an empty stream in one request and still lists it', async () => {
+      const run = await startedRun();
+      let requests = 0;
+      const counted = new Proxy(redis, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop, target);
+          if (typeof value !== 'function') return value;
+          return (...args: unknown[]) => {
+            requests++;
+            return (value as (...a: unknown[]) => unknown).apply(target, args);
+          };
+        },
+      });
+      const counting = createStreamer({ redis: counted, keyPrefix });
+      await counting.streams.close(run.runId, 'empty');
+      expect(requests).toBe(1);
+      expect(await streamer.streams.list(run.runId)).toEqual(['empty']);
+      expect((await streamer.streams.getChunks(run.runId, 'empty')).done).toBe(true);
+    });
+  });
+
   describe('dynamic workflow code', () => {
     it('persists inline code on the run and keeps it out of the event log', async () => {
       const created = await events.create(null, {
