@@ -96,6 +96,14 @@ interface QueueMessageBody {
    * tracked separately and bounded only by {@link MAX_SOFT_REPUBLISHES}.
    */
   republishCount?: number;
+  /** Every delivery made before this publish, failed or soft. Feeds the
+   * handler's `deliveryCount`; bodies from older publishers fall back to
+   * `deliveryCount + republishCount`. */
+  deliveries?: number;
+  /** Epoch ms of the first enqueue, carried across republishes. */
+  createdAt?: number;
+  /** The caller's `QueueOptions.headers`, re-sent on every republish. */
+  headers?: Record<string, string>;
 }
 
 /**
@@ -293,7 +301,19 @@ export function createQueue(config: QStashQueueConfig): Queue {
         })
       : null;
 
+  // The handler verifies the QStash signature before the runtime sees a
+  // delivery, so the platform guarantee 'skip' needs holds only then. Without
+  // signing keys nothing authenticates the flow route; loopback mode would
+  // need a key source from @workflow/utils, which this package lacks.
+  const queueAuthMode = queueMode === 'qstash' && receiver ? ('skip' as const) : undefined;
+  if (queueMode === 'qstash' && !receiver) {
+    console.warn(
+      '[world-upstash] QSTASH_CURRENT_SIGNING_KEY and QSTASH_NEXT_SIGNING_KEY are unset, so the flow route accepts unsigned deliveries.',
+    );
+  }
+
   return {
+    ...(queueAuthMode ? { queueAuthMode } : {}),
     async getDeploymentId(): Promise<string> {
       return deploymentId;
     },
@@ -306,7 +326,13 @@ export function createQueue(config: QStashQueueConfig): Queue {
       const messageId = `wmsg_${ulid()}` as MessageId;
 
       await publishBody(
-        { queueName, payload: message, messageId },
+        {
+          queueName,
+          payload: message,
+          messageId,
+          createdAt: Date.now(),
+          ...(opts.headers ? { headers: opts.headers } : {}),
+        },
         {
           delaySeconds: opts.delaySeconds,
           headers: opts.headers,
@@ -328,13 +354,17 @@ export function createQueue(config: QStashQueueConfig): Queue {
         message: unknown,
         meta: {
           attempt: number;
+          deliveryCount?: number;
+          createdAt?: Date;
           queueName: ValidQueueName;
           messageId: MessageId;
           requestId?: string;
+          invocationStartedAt?: number;
         },
-      ) => Promise<void | { timeoutSeconds: number }>,
+      ) => Promise<unknown>,
     ): (req: Request) => Promise<Response> {
       return async (req: Request): Promise<Response> => {
+        const invocationStartedAt = Date.now();
         try {
           // QStash signature verification
           if (receiver) {
@@ -375,7 +405,16 @@ export function createQueue(config: QStashQueueConfig): Queue {
             console.error(detail);
             return new Response(detail, { status: 500 });
           }
-          const { queueName, payload, messageId, deliveryCount, republishCount } = body;
+          const {
+            queueName,
+            payload,
+            messageId,
+            deliveryCount,
+            republishCount,
+            createdAt,
+            headers,
+          } = body;
+          const priorDeliveries = body.deliveries ?? (deliveryCount ?? 0) + (republishCount ?? 0);
 
           const retried = Number.parseInt(req.headers.get('upstash-retried') || '0', 10);
           // 1-based delivery counter (matches world-local's
@@ -386,9 +425,12 @@ export function createQueue(config: QStashQueueConfig): Queue {
 
           const result = await handler(payload, {
             attempt,
+            deliveryCount: priorDeliveries + retried + 1,
+            ...(typeof createdAt === 'number' ? { createdAt: new Date(createdAt) } : {}),
             queueName,
             messageId,
             requestId,
+            invocationStartedAt,
           });
 
           // { timeoutSeconds } is core's retry/sleep signal: the message must
@@ -399,7 +441,12 @@ export function createQueue(config: QStashQueueConfig): Queue {
           // no deduplicationId here; the redelivery must not be swallowed
           // by QStash dedup. If the republish fails, the thrown error falls
           // through to the 500 below and QStash redelivers this attempt.
-          if (result && typeof result.timeoutSeconds === 'number') {
+          if (
+            typeof result === 'object' &&
+            result !== null &&
+            'timeoutSeconds' in result &&
+            typeof result.timeoutSeconds === 'number'
+          ) {
             const timeoutSeconds = Math.min(
               Math.max(0, Math.ceil(result.timeoutSeconds)),
               MAX_REDELIVERY_DELAY_SECONDS,
@@ -424,8 +471,11 @@ export function createQueue(config: QStashQueueConfig): Queue {
                 // so it must not push `attempt` toward MAX_QUEUE_DELIVERIES.
                 deliveryCount: (deliveryCount ?? 0) + retried,
                 republishCount: republishes,
+                deliveries: priorDeliveries + retried + 1,
+                ...(typeof createdAt === 'number' ? { createdAt } : {}),
+                ...(headers ? { headers } : {}),
               },
-              { delaySeconds: timeoutSeconds },
+              { delaySeconds: timeoutSeconds, headers },
             );
           }
 

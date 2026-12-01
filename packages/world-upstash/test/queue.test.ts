@@ -18,9 +18,12 @@ interface PublishedBody {
 
 interface HandlerMeta {
   attempt: number;
+  deliveryCount?: number;
+  createdAt?: Date;
   queueName: ValidQueueName;
   messageId: MessageId;
   requestId?: string;
+  invocationStartedAt?: number;
 }
 
 function makeQueue() {
@@ -229,6 +232,37 @@ describe('QStash queue', () => {
       expect(publishedRequest(publishSpy, 2).body.deliveryCount).toBe(2);
     });
 
+    it('counts every delivery and keeps createdAt and caller headers across republishes', async () => {
+      const { queue, publishSpy } = makeQueue();
+      const before = Date.now();
+      await queue.queue(QUEUE_NAME, { runId: 'wrun_1' } as QueuePayload, {
+        headers: { 'x-trace': 't1' },
+      });
+      const metas: HandlerMeta[] = [];
+      const httpHandler = queue.createQueueHandler(QUEUE_PREFIX, async (_message, meta) => {
+        metas.push(meta);
+        return { timeoutSeconds: 0 };
+      });
+
+      await httpHandler(
+        deliveryRequest(String(publishedRequest(publishSpy).request.body), {
+          'upstash-retried': '1',
+        }),
+      );
+      await httpHandler(deliveryRequest(String(publishedRequest(publishSpy, 1).request.body)));
+
+      // Two deliveries of the first publish, then one of the republish.
+      expect(metas.map((m) => [m.attempt, m.deliveryCount])).toEqual([
+        [2, 2],
+        [2, 3],
+      ]);
+      const createdAt = metas[0]!.createdAt!.getTime();
+      expect(createdAt).toBeGreaterThanOrEqual(before);
+      expect(metas[1]!.createdAt!.getTime()).toBe(createdAt);
+      expect(metas[0]!.invocationStartedAt).toBeGreaterThanOrEqual(createdAt);
+      expect(publishedRequest(publishSpy, 1).request.headers).toMatchObject({ 'x-trace': 't1' });
+    });
+
     it('fails the delivery once a message exceeds the soft-republish safety limit', async () => {
       const { queue, publishSpy } = makeQueue();
       await queue.queue(QUEUE_NAME, { runId: 'wrun_1' } as QueuePayload);
@@ -312,6 +346,41 @@ describe('QStash queue', () => {
       expect(payload.runInput.input[0]).toBeInstanceOf(Uint8Array);
       expect(Array.from(payload.runInput.input[0] as Uint8Array)).toEqual([9, 8, 7]);
     });
+  });
+});
+
+describe('queueAuthMode', () => {
+  it("declares 'skip' only when the handler verifies QStash signatures", () => {
+    const signed = createQueue({
+      client: new Client({ token: 'test-token' }),
+      token: 'test-token',
+      targetUrl: TARGET_URL,
+      currentSigningKey: 'current',
+      nextSigningKey: 'next',
+    });
+    expect(signed.queueAuthMode).toBe('skip');
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { queue: unsigned } = makeQueue();
+    expect(unsigned.queueAuthMode).toBeUndefined();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('accepts unsigned deliveries'));
+    warn.mockRestore();
+  });
+
+  it('refuses an unsigned delivery when signing keys are set', async () => {
+    const queue = createQueue({
+      client: new Client({ token: 'test-token' }),
+      token: 'test-token',
+      targetUrl: TARGET_URL,
+      currentSigningKey: 'current',
+      nextSigningKey: 'next',
+    });
+    const handler = vi.fn(async () => undefined);
+    const response = await queue.createQueueHandler(QUEUE_PREFIX, handler)(
+      deliveryRequest(stringify({ queueName: QUEUE_NAME, payload: {}, messageId: 'wmsg_1' })),
+    );
+    expect(response.status).toBe(401);
+    expect(handler).not.toHaveBeenCalled();
   });
 });
 
