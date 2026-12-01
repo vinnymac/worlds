@@ -433,7 +433,7 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
     // Rebuild as a 4.x database: files 0000-0007, no v5 migration.
     await connection.query('DROP SCHEMA IF EXISTS `workflow`');
     const migrationsDir = join(__dirname, '..', 'migrations');
-    for (const file of MIGRATION_FILES.slice(0, -1)) {
+    for (const file of MIGRATION_FILES.slice(0, -2)) {
       const raw = await readFile(join(migrationsDir, file), 'utf8');
       const statements = raw
         .split('\n')
@@ -489,7 +489,9 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
     const [tags] = await connection.query<RowDataPacket[]>(
       'SELECT `tag` FROM `workflow`.`__migrations` ORDER BY `tag`',
     );
-    expect(tags.map((t) => t.tag)).toContain('0008_workflow_v5_slot_identity');
+    expect(tags.map((t) => t.tag)).toEqual(
+      MIGRATION_FILES.map((file) => file.replace(/\.sql$/, '')),
+    );
 
     // Legacy data reads through v5 storage; appends keep minting ULIDs.
     for (const { id } of legacyRuns) {
