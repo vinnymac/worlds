@@ -120,8 +120,9 @@ Bulk and waiting reads: `runs.getMany` reads every run in one `MGET`;
 `runs.waitForTerminalStatus` re-reads the run when its channel reports a new
 event, with a one second safety poll, and returns the live snapshot at its
 budget; `runs.cancelMany` cancels each run through the atomic cancel script and
-reports a per-run outcome; `queue.queueBatch` pipelines every enqueue script in
-one round trip and reports a malformed entry without failing the batch.
+reports a per-run outcome; `queue.queueBatch` adds every valid message in one
+BullMQ `addBulk` transaction and reports a malformed entry without failing
+the batch.
 
 ## Data Retention
 
