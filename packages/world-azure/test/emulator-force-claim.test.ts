@@ -369,6 +369,50 @@ describe.skipIf(IS_WINDOWS)('hookForceClaim (real Cosmos DB emulator)', () => {
     });
   });
 
+  describe('runs.getMany and runs.waitForTerminalStatus', () => {
+    async function newRun() {
+      const created = await storage().events.create(null, {
+        eventType: 'run_created',
+        eventData: { deploymentId: DEPLOYMENT, workflowName: `gm-${n++}`, input: ['x'] },
+      });
+      if (!created.run) throw new Error('run not created');
+      return created.run;
+    }
+
+    it('returns runs in input order with null for a missing id and repeats kept', async () => {
+      const s = storage();
+      const a = await newRun();
+      const b = await newRun();
+      const out = await s.runs.getMany!([b.runId, 'wrun_missing', a.runId, b.runId], {
+        resolveData: 'none',
+      });
+      expect(out.map((run) => run?.runId ?? null)).toEqual([b.runId, null, a.runId, b.runId]);
+      expect(out[0]).not.toHaveProperty('input');
+    });
+
+    it('returns a non-terminal snapshot at the deadline', async () => {
+      const run = await newRun();
+      const started = Date.now();
+      const snapshot = await storage().runs.waitForTerminalStatus!(run.runId, { timeoutMs: 400 });
+      expect(snapshot.status).toBe('pending');
+      expect(Date.now() - started).toBeGreaterThanOrEqual(350);
+    });
+
+    it('resolves as soon as the run ends and fails for a missing run', async () => {
+      const s = storage();
+      const run = await newRun();
+      await s.events.create(run.runId, { eventType: 'run_started' });
+      const waiting = s.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 10_000 });
+      setTimeout(() => {
+        void s.events.create(run.runId, { eventType: 'run_completed', eventData: { output: [] } });
+      }, 300);
+      expect((await waiting).status).toBe('completed');
+      await expect(
+        s.runs.waitForTerminalStatus!('wrun_missing', { timeoutMs: 10 }),
+      ).rejects.toSatisfy((err) => WorkflowRunNotFoundError.is(err));
+    });
+  });
+
   describe('events.subscribe', () => {
     async function waitFor(condition: () => boolean, label: string) {
       const deadline = Date.now() + 20_000;
