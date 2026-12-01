@@ -134,6 +134,42 @@ export async function POST(request: Request) {
 }
 ```
 
+## Workflow Spec Version
+
+The World mints spec version 8, the stable Workflow SDK v5 contract. It
+honours `WORKFLOW_SPEC_VERSION` from 6 to 8 and refuses to start at 9 or
+above, which need the in-band writer fence this World does not implement.
+
+Declared capabilities: `dynamicWorkflowCode` (inline code only; a deferred
+`dynamicWorkflowCodeRef` is refused with a 400). Not declared:
+`hookRetention`, `atomicStartHook`, `hookForceClaim`, `hookResumeDedup`,
+`inBandFence`, `rateLimits`, `maxConcurrency`.
+
+Every entity change commits in one Lua `EVAL` together with its event, so a
+run or step never changes state without the matching event in the log.
+
+## Data Retention
+
+A run started with `retention: 0` (the `$retention` attribute set to `"0"`)
+has its user data deleted when it finishes, in the same `EVAL` as the
+terminal event: run input, output, error and dynamic code; step input,
+output and error; every event's `eventData`; and stream chunk data. Run,
+step and event metadata stay, and the run gains `expiredAt`. A step write
+or stream chunk that lands after the purge is stored without its data. Any
+other `$retention` value keeps the data and logs a warning.
+
+`runs.deleteDataMany({ runIds })` deletes the same data from finished runs
+on demand and reports one outcome per run.
+
+## Queue Authentication
+
+With `QSTASH_CURRENT_SIGNING_KEY` and `QSTASH_NEXT_SIGNING_KEY` set, the
+handler verifies the QStash signature before the runtime sees a delivery,
+and the queue declares `queueAuthMode: 'skip'`. Without them the flow route
+accepts unsigned requests: the queue leaves `queueAuthMode` undeclared and
+logs a warning at startup. Set the signing keys in production. Loopback
+mode does not authenticate deliveries.
+
 ## Comparison with Other Worlds
 
 | Feature             | world-upstash     | world-redis-bullmq | world-firestore-tasks       |
