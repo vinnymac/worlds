@@ -40,6 +40,7 @@ import type {
   StepWithoutData,
   Storage,
   Wait,
+  WaitForTerminalRunStatusParams,
   WorkflowRun,
   WorkflowRunWithoutData,
 } from '@workflow/world';
@@ -436,6 +437,11 @@ function readHookRetentionLimitMs(): number {
   }
   return days * DAY_MS;
 }
+
+/** Runs read at once by getMany. */
+const GET_MANY_CONCURRENCY = 25;
+/** Re-read interval of waitForTerminalStatus. */
+const RUN_STATUS_POLL_INTERVAL_MS = 250;
 
 /** Whether a token retention still runs at `now`. */
 function retentionActive(until: unknown, now: number): boolean {
@@ -3200,6 +3206,45 @@ export function createStorage(
       async get(runId: string, params?: GetWorkflowRunParams) {
         const run = await getRun(runId);
         return filterRunData(run, params?.resolveData);
+      },
+
+      async getMany(ids: readonly string[], params?: GetWorkflowRunParams) {
+        const found = new Map<string, WorkflowRun | null>();
+        const unique = [...new Set(ids)];
+        for (let from = 0; from < unique.length; from += GET_MANY_CONCURRENCY) {
+          await Promise.all(
+            unique.slice(from, from + GET_MANY_CONCURRENCY).map(async (runId) => {
+              try {
+                found.set(runId, await getRun(runId));
+              } catch (error) {
+                if (!WorkflowRunNotFoundError.is(error)) throw error;
+                found.set(runId, null);
+              }
+            }),
+          );
+        }
+        return ids.map((runId) => {
+          const run = found.get(runId);
+          return run ? filterRunData(run, params?.resolveData) : null;
+        });
+      },
+
+      async waitForTerminalStatus(id: string, params?: WaitForTerminalRunStatusParams) {
+        const deadline = Date.now() + (params?.timeoutMs ?? 0);
+        for (;;) {
+          const run = await getRun(id);
+          const remainingMs = deadline - Date.now();
+          if (
+            isTerminalWorkflowRunStatus(run.status) ||
+            remainingMs <= 0 ||
+            params?.signal?.aborted
+          ) {
+            return filterRunData(run, params?.resolveData);
+          }
+          await new Promise((resolve) =>
+            setTimeout(resolve, Math.min(remainingMs, RUN_STATUS_POLL_INTERVAL_MS)),
+          );
+        }
       },
 
       async deleteDataMany(request: DeleteRunsDataRequest): Promise<DeleteRunsDataResult> {
