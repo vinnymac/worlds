@@ -98,6 +98,20 @@ describe('Storage (NATS JetStream integration)', () => {
     expect((await waiting).status).toBe('cancelled');
   });
 
+  it('stores a snapshot envelope atomically and deletes it with retained data', async () => {
+    const run = await createRun();
+    const snapshots = world.experimental_snapshots!;
+    const metadata = { eventsCursor: null, createdAt: new Date(), clockMs: 17 };
+    const data = new Uint8Array([0, 1, 255]);
+    await snapshots.save(run.runId, new Uint8Array([99]), { ...metadata, clockMs: 0 });
+    await snapshots.save(run.runId, data, metadata);
+    expect(await snapshots.load(run.runId)).toEqual({ metadata, data });
+    await world.events.create(run.runId, { eventType: 'run_cancelled' });
+    await world.runs.deleteDataMany!({ runIds: [run.runId] });
+    expect(await snapshots.load(run.runId)).toBeNull();
+    await expect(snapshots.save(run.runId, data, metadata)).rejects.toThrow();
+    await snapshots.delete(run.runId);
+  });
   it('purges retained KV revisions, streams and late step results', async () => {
     const { run } = await world.events.create(null, {
       eventType: 'run_created',
