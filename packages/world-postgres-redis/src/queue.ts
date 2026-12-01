@@ -1,6 +1,12 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { MessageId, type Queue, QueuePayloadSchema, type ValidQueueName } from '@workflow/world';
-import { createWorkflowUrl } from '@workflow/utils';
+import {
+  createWorkflowUrl,
+  getQueueAuthKey,
+  isWellFormedQueueAuthKey,
+  QUEUE_AUTH_HEADER,
+  setQueueAuthKeySource,
+} from '@workflow/utils';
 import { eq } from 'drizzle-orm';
 import type { Redis } from 'ioredis';
 import { monotonicFactory } from 'ulid';
@@ -11,6 +17,7 @@ import { createEventsStorage } from './storage.js';
 import { debug } from './util.js';
 
 interface MessageEnvelope {
+  createdAt?: number;
   messageId: string;
   idempotencyKey?: string;
   queueName: ValidQueueName;
@@ -183,6 +190,7 @@ export function createQueue(
     }
 
     const envelope: MessageEnvelope = {
+      createdAt: Date.now(),
       messageId,
       idempotencyKey,
       queueName,
@@ -225,6 +233,15 @@ export function createQueue(
     return { messageId };
   };
 
+  const queueAuthKey = process.env.WORKFLOW_QUEUE_AUTH_KEY ?? getQueueAuthKey();
+  if (!isWellFormedQueueAuthKey(queueAuthKey)) {
+    throw new Error('WORKFLOW_QUEUE_AUTH_KEY must be a base64url-encoded 32-byte key');
+  }
+  setQueueAuthKeySource('fantasticfour/workflow-queue', {
+    current: () => queueAuthKey,
+    reload: async () => queueAuthKey,
+  });
+
   const createQueueHandler: Queue['createQueueHandler'] = (queueNamePrefix, handler) => {
     return async (req) => {
       const reqQueueName = req.headers.get('x-vqs-queue-name') as ValidQueueName | null;
@@ -239,16 +256,27 @@ export function createQueue(
       }
 
       const attempt = Number.parseInt(attemptStr, 10);
+      const invocationStartedAt = Date.now();
+      const createdAt = req.headers.get('x-workflow-message-created-at');
+      const deliveryCount = req.headers.get('x-workflow-message-delivery-count');
       try {
         // Binary-safe transport: revive tagged Uint8Array values (e.g. the
         // resilient-start runInput.input) before handing off to the runtime.
-        const body = QueuePayloadSchema.parse(JSON.parse(await req.text(), binaryReviver));
+        const body: unknown = JSON.parse(await req.text(), binaryReviver);
         const result = await handler(body, {
           attempt,
+          invocationStartedAt,
+          ...(createdAt ? { createdAt: new Date(createdAt) } : {}),
+          ...(deliveryCount ? { deliveryCount: Number(deliveryCount) } : {}),
           queueName: reqQueueName,
           messageId: reqMessageId,
         });
-        if (result && typeof result.timeoutSeconds === 'number') {
+        if (
+          result !== null &&
+          typeof result === 'object' &&
+          'timeoutSeconds' in result &&
+          typeof result.timeoutSeconds === 'number'
+        ) {
           return Response.json({ timeoutSeconds: result.timeoutSeconds }, { status: 503 });
         }
         return Response.json({ ok: true });
@@ -259,16 +287,21 @@ export function createQueue(
     };
   };
 
-  async function dispatch(envelope: MessageEnvelope): Promise<Response> {
+  async function dispatch(envelope: MessageEnvelope, deliveryCount: number): Promise<Response> {
     const baseUrl = resolveBaseUrl(config);
     const url = createWorkflowUrl(baseUrl, { type: 'flow' });
     return fetch(url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
+        [QUEUE_AUTH_HEADER]: queueAuthKey,
         'x-vqs-queue-name': envelope.queueName,
         'x-vqs-message-id': envelope.messageId,
         'x-vqs-message-attempt': String(envelope.attempt),
+        'x-workflow-message-delivery-count': String(deliveryCount),
+        ...(envelope.createdAt === undefined
+          ? {}
+          : { 'x-workflow-message-created-at': new Date(envelope.createdAt).toISOString() }),
       },
       // The message was parsed without the binary reviver, so any tagged
       // Uint8Array values round-trip verbatim; the queue handler revives them.
@@ -350,7 +383,14 @@ export function createQueue(
     };
 
     try {
-      const response = await dispatch(envelope);
+      const deliveryKey = `${listKey}:delivery-count:${envelope.messageId}`;
+      const count = await workerRedis.eval(
+        "local count = redis.call('INCR', KEYS[1]); redis.call('EXPIRE', KEYS[1], 2678400); return count",
+        1,
+        deliveryKey,
+      );
+      if (typeof count !== 'number') throw new Error('Invalid Redis delivery count');
+      const response = await dispatch(envelope, count);
 
       if (response.ok) {
         if (envelope.idempotencyKey) {
@@ -522,6 +562,7 @@ export function createQueue(
   }
 
   return {
+    queueAuthMode: 'loopback' as const,
     createQueueHandler,
     getDeploymentId,
     queue,

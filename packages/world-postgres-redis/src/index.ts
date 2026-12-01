@@ -1,5 +1,5 @@
 import type { Storage, World } from '@workflow/world';
-import { reenqueueActiveRuns, SPEC_VERSION_CURRENT } from '@workflow/world';
+import { mintedSpecVersion, reenqueueActiveRuns, SPEC_VERSION_CURRENT } from '@workflow/world';
 import { Redis } from 'ioredis';
 import createPostgres from 'postgres';
 import type { PostgresWorldConfig } from './config.js';
@@ -48,6 +48,11 @@ export function createWorld(
   getHealth(): Promise<PostgresRedisHealthResult>;
   subscribeToRunUpdates(listener: RunUpdateListener): () => void;
 } {
+  const requestedSpec = Number(process.env.WORKFLOW_SPEC_VERSION);
+  if (Number.isInteger(requestedSpec) && requestedSpec > SPEC_VERSION_CURRENT) {
+    throw new Error(`Postgres + Redis World cannot mint Workflow spec ${requestedSpec}`);
+  }
+
   // Create Redis client for queue
   // Batches commands issued in the same event-loop tick into one write;
   // a win under concurrency, neutral for a single serial caller. Blocking
@@ -80,7 +85,12 @@ export function createWorld(
     // Event ids are slot-numbered and allocated at the commit inside the
     // INSERT, so this World is current-spec compliant by construction (no
     // pre-assigned positions, no noop sealing needed).
-    specVersion: SPEC_VERSION_CURRENT,
+    specVersion: mintedSpecVersion(),
+    capabilities: {
+      hookRetention: { active: true },
+      hookForceClaim: true,
+      dynamicWorkflowCode: true,
+    },
     ...storage,
     ...streamer,
     ...queue,

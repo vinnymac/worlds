@@ -1,10 +1,17 @@
+import { ulid } from 'ulid';
+import { createStreamer } from '../src/streamer.js';
 import { execSync } from 'node:child_process';
 import { setTimeout } from 'node:timers/promises';
 import { asEventRequest, expectEventType, expectRejectedWith } from '@fantasticfour/testing';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { EntityConflictError, TooEarlyError, WorkflowRunNotFoundError } from '@workflow/errors';
 import type { Hook, Step, WorkflowRun } from '@workflow/world';
-import { eventIdToSlot, FIRST_EVENT_SLOT, slotToEventId } from '@workflow/world';
+import {
+  eventIdToSlot,
+  FIRST_EVENT_SLOT,
+  RETENTION_ATTRIBUTE,
+  slotToEventId,
+} from '@workflow/world';
 import postgres from 'postgres';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
 import { createClient } from '../src/drizzle/index.js';
@@ -127,6 +134,126 @@ describe('Storage (Postgres integration)', () => {
   let steps: ReturnType<typeof createStepsStorage>;
   let hooks: ReturnType<typeof createHooksStorage>;
   let events: ReturnType<typeof createEventsStorage>;
+
+  it('bootstraps run_started at slot one and retains the creation payload', async () => {
+    const runId = `wrun_${ulid()}`;
+    const startHook = { token: 'stable-start-hook', metadata: new Uint8Array([7]) };
+    const code = new Uint8Array([1, 3, 5]);
+    const result = await events.create(runId, {
+      eventType: 'run_started',
+      eventData: {
+        deploymentId: 'stable',
+        workflowName: 'stable-workflow',
+        input: new Uint8Array([0]),
+        dynamicWorkflowCode: code,
+        startHook,
+      },
+    });
+    expect(result.event?.eventId).toBe(slotToEventId(FIRST_EVENT_SLOT));
+    expect(result.run).toMatchObject({ status: 'running', dynamicWorkflowCode: code, startHook });
+    expect((await events.list({ runId })).data).toEqual([result.event]);
+    expect((await runs.get(runId, { resolveData: 'none' })).dynamicWorkflowCode).toBeUndefined();
+  });
+
+  it('purges both possible orderings of a late outcome and a zero-retention finish', async () => {
+    const { run } = await events.create(null, {
+      eventType: 'run_created',
+      eventData: {
+        deploymentId: 'test',
+        workflowName: 'retention',
+        input: ['secret'],
+        attributes: { [RETENTION_ATTRIBUTE]: '0' },
+        allowReservedAttributes: true,
+      },
+    });
+    if (!run) throw new Error('Expected a run');
+    const stream = createStreamer(sql, drizzle).streams;
+    await stream.write(run.runId, 'stable-purge', 'secret');
+    await createStep(events, run.runId, {
+      stepId: 'retention-racing',
+      stepName: 'retention',
+      input: ['secret'],
+    });
+    await createStep(events, run.runId, {
+      stepId: 'retention-late',
+      stepName: 'retention',
+      input: ['secret'],
+    });
+    await Promise.all([
+      events.create(run.runId, {
+        eventType: 'run_completed',
+        eventData: { output: ['finished'] },
+      }),
+      events.create(run.runId, {
+        eventType: 'step_completed',
+        correlationId: 'retention-racing',
+        eventData: { result: ['secret'] },
+      }),
+    ]);
+    await events.create(run.runId, {
+      eventType: 'step_failed',
+      correlationId: 'retention-late',
+      eventData: { error: new Uint8Array([1, 2, 3]) },
+    });
+    await stream.write(run.runId, 'stable-purge', 'late secret');
+    const expired = await runs.get(run.runId);
+    expect(expired.status).toBe('completed');
+    expect(expired.expiredAt).toBeInstanceOf(Date);
+    expect(expired.input).toBeUndefined();
+    expect(expired.output).toBeUndefined();
+    expect((await steps.get(run.runId, 'retention-racing')).output).toBeUndefined();
+    expect((await steps.get(run.runId, 'retention-late')).error).toBeUndefined();
+    const log = await events.list({ runId: run.runId });
+    expect(log.data).toHaveLength(6);
+    expect(
+      log.data.every((event) => !('eventData' in event) || event.eventData === undefined),
+    ).toBe(true);
+    expect(await stream.getChunks!(run.runId, 'stable-purge')).toMatchObject({ data: [] });
+    expect(await stream.list(run.runId)).toEqual([]);
+    expect((await runs.deleteDataMany!({ runIds: [run.runId] })).summary.alreadyDeleted).toBe(1);
+  });
+
+  it('transfers hook ownership and directs an in-flight resume to the winner', async () => {
+    const victim = await createRun(events, {
+      deploymentId: 'stable',
+      workflowName: 'stable',
+      input: [],
+    });
+    const winner = await createRun(events, {
+      deploymentId: 'stable',
+      workflowName: 'stable',
+      input: [],
+    });
+    const token = 'stable-takeover';
+    await events.create(victim.runId, {
+      eventType: 'hook_created',
+      correlationId: 'victim-hook',
+      eventData: { token },
+    });
+    const claimed = await events.create(winner.runId, {
+      eventType: 'hook_created',
+      correlationId: 'winner-hook',
+      eventData: { token, force: true },
+    });
+    const from = { runId: victim.runId, hookId: 'victim-hook' };
+    expect(claimed.hook?.claimedFrom).toMatchObject(from);
+    expect(claimed.event).toMatchObject({ eventData: { forceClaimedFrom: from } });
+    expect(await hooks.getByToken(token)).toMatchObject({
+      runId: winner.runId,
+      hookId: 'winner-hook',
+    });
+    expect((await events.list({ runId: victim.runId })).data.at(-1)).toMatchObject({
+      eventType: 'hook_disposed',
+      eventData: { forceClaimedBy: { runId: winner.runId, hookId: 'winner-hook' } },
+    });
+    await expect(
+      events.create(victim.runId, {
+        eventType: 'hook_received',
+        correlationId: 'victim-hook',
+        eventData: { token, payload: ['resume'] },
+      }),
+    ).rejects.toMatchObject({ name: 'HookForceClaimedError', claimedByRunId: winner.runId });
+  });
 
   async function truncateTables() {
     await sql`TRUNCATE TABLE workflow.workflow_events, workflow.workflow_event_slots, workflow.workflow_steps, workflow.workflow_hooks, workflow.workflow_waits, workflow.workflow_runs, workflow.workflow_stream_chunks RESTART IDENTITY CASCADE`;
@@ -913,11 +1040,9 @@ describe('Storage (Postgres integration)', () => {
         expect(result.data[3].eventType).toBe('hook_disposed');
       });
 
-      const sharedCorrelationId = 'hook-shared-correlation';
+      const sharedCorrelationId = 'wait-shared-correlation';
 
-      // A hook is addressable from any run, so two runs can emit events under
-      // one correlation id. Interleave them three apiece so an unscoped lookup
-      // alternates between the runs.
+      // Both runs can create a wait with the same correlation ID.
       async function seedInterleavedRuns() {
         const runA = await createRun(events, {
           deploymentId: 'deployment-a',
@@ -931,36 +1056,32 @@ describe('Storage (Postgres integration)', () => {
         });
 
         const a1 = await events.create(runA.runId, {
-          eventType: 'hook_created' as const,
+          eventType: 'wait_created' as const,
           correlationId: sharedCorrelationId,
-          eventData: { token: 'token-shared-correlation' },
+          eventData: { resumeAt: new Date() },
         });
         const b1 = await events.create(runB.runId, {
-          eventType: 'hook_received' as const,
+          eventType: 'wait_created' as const,
           correlationId: sharedCorrelationId,
-          eventData: { payload: { request: 1 } },
+          eventData: { resumeAt: new Date() },
         });
-        await setTimeout(2);
         const a2 = await events.create(runA.runId, {
-          eventType: 'hook_received' as const,
+          eventType: 'wait_completed' as const,
           correlationId: sharedCorrelationId,
-          eventData: { payload: { request: 2 } },
         });
         const b2 = await events.create(runB.runId, {
-          eventType: 'hook_received' as const,
+          eventType: 'wait_completed' as const,
           correlationId: sharedCorrelationId,
-          eventData: { payload: { request: 3 } },
         });
-        await setTimeout(2);
         const a3 = await events.create(runA.runId, {
-          eventType: 'hook_received' as const,
+          eventType: 'attr_set' as const,
           correlationId: sharedCorrelationId,
-          eventData: { payload: { request: 4 } },
+          eventData: { writer: { type: 'workflow' }, changes: [{ key: 'test', value: 'a' }] },
         });
         const b3 = await events.create(runB.runId, {
-          eventType: 'hook_received' as const,
+          eventType: 'attr_set' as const,
           correlationId: sharedCorrelationId,
-          eventData: { payload: { request: 5 } },
+          eventData: { writer: { type: 'workflow' }, changes: [{ key: 'test', value: 'b' }] },
         });
 
         return {
@@ -1669,10 +1790,8 @@ describe('Storage (Postgres integration)', () => {
 
       // Committed at the next free slot instead of rejecting.
       expect(eventIdToSlot(result.event!.eventId)).toBe(4);
-      // The skipped span (slots 2 and 3) rides the success response, with no
-      // cursor so the caller's read position does not advance.
       expect(result.events?.map((e) => e.eventId)).toEqual([slotToEventId(2), slotToEventId(3)]);
-      expect(result.cursor).toBeNull();
+      expect(result.cursor).toBe(slotToEventId(3));
       expect(result.hasMore).toBe(false);
     });
 
@@ -1758,11 +1877,13 @@ describe('Storage (Postgres integration)', () => {
       expect(result.run?.runId).toBe(runId);
       expect(result.run?.status).toBe('running');
 
-      // The synthetic run_created must sort before run_started
-      const eventList = await events.list({ runId, pagination: { sortOrder: 'asc' } });
-      const types = eventList.data.map((e) => e.eventType);
-      expect(types.indexOf('run_created')).toBeGreaterThanOrEqual(0);
-      expect(types.indexOf('run_created')).toBeLessThan(types.indexOf('run_started'));
+      const eventList = await events.list({ runId });
+      expect(eventList.data).toEqual([
+        expect.objectContaining({
+          eventType: 'run_started',
+          eventId: slotToEventId(FIRST_EVENT_SLOT),
+        }),
+      ]);
     });
   });
 });

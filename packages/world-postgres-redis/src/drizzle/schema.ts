@@ -91,6 +91,8 @@ export const runs = schema.table(
     completedAt: timestamp('completed_at'),
     startedAt: timestamp('started_at'),
     specVersion: integer('spec_version'),
+    dynamicWorkflowCode: Cbor<WorkflowRun['dynamicWorkflowCode']>()('dynamic_workflow_code'),
+    startHook: Cbor<NonNullable<WorkflowRun['startHook']>>()('start_hook'),
     expiredAt: timestamp('expired_at'),
   } satisfies DrizzlishOfType<
     Cborized<
@@ -156,7 +158,7 @@ export const steps = schema.table(
     status: stepStatus('status').notNull(),
     /** @deprecated */
     inputJson: jsonb('input').$type<SerializedContent>(),
-    input: Cbor<SerializedContent>()('input_cbor').notNull(),
+    input: Cbor<SerializedContent>()('input_cbor'),
     /** @deprecated */
     outputJson: jsonb('output').$type<SerializedContent>(),
     output: Cbor<SerializedContent>()('output_cbor'),
@@ -196,6 +198,7 @@ export const hooks = schema.table(
     specVersion: integer('spec_version'),
     isWebhook: boolean('is_webhook'),
     isSystem: boolean('is_system').default(false),
+    claimedFrom: Cbor<NonNullable<Hook['claimedFrom']>>()('claimed_from'),
     // `resumeContext` / `resumeCapabilities` are response-only surfaces this
     // world does not persist, so they must not become columns.
   } satisfies DrizzlishOfType<

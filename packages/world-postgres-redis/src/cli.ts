@@ -26,6 +26,7 @@ const MIGRATION_FILES = [
   '0005_runs_state_updated_at.sql',
   '0006_events_entity_creation_unique.sql',
   '0007_workflow_v5_slots.sql',
+  '0008_stable_v5.sql',
 ];
 
 // Files that must run OUTSIDE a transaction, statement by statement: 0006
