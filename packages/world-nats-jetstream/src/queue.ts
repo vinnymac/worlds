@@ -125,16 +125,17 @@ function resolveBaseUrl(config: NatsJetStreamWorldConfig): string {
 export function createQueue(
   getJetStream: () => Promise<JetStreamClient>,
   config: NatsJetStreamWorldConfig,
-): Queue & { start(): Promise<void>; getHealth(): WorkerHealth } {
+): Queue & { start(): Promise<void>; close(): void; getHealth(): WorkerHealth } {
   const generateMessageId = monotonicFactory();
   const httpTimeoutMs = config.httpTimeoutMs ?? 300_000;
 
   const prefix = config.jobPrefix || 'workflow_';
   const sharedKey = process.env.WORKFLOW_NATS_QUEUE_AUTH_KEY;
-  if (sharedKey !== undefined) {
+  const authSourceId = sharedKey ? `nats:${prefix}:${crypto.randomUUID()}` : undefined;
+  if (sharedKey !== undefined && authSourceId !== undefined) {
     if (!isWellFormedQueueAuthKey(sharedKey))
       throw new Error('Invalid WORKFLOW_NATS_QUEUE_AUTH_KEY');
-    setQueueAuthKeySource('nats:' + prefix, {
+    setQueueAuthKeySource(authSourceId, {
       current: () => sharedKey,
       reload: async () => sharedKey,
     });
@@ -564,6 +565,9 @@ export function createQueue(
 
   return {
     queueAuthMode: 'loopback',
+    close() {
+      if (authSourceId) setQueueAuthKeySource(authSourceId, undefined);
+    },
     createQueueHandler,
     getDeploymentId,
     queue,

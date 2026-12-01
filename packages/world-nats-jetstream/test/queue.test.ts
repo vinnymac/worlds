@@ -1,6 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { GenericContainer, type StartedTestContainer } from 'testcontainers';
+import { getQueueAuthKey, isQueueAuthKey, QUEUE_AUTH_HEADER } from '@workflow/utils';
 import type { Queue } from '@workflow/world';
 import { ValidQueueName } from '@workflow/world';
 import { afterAll, beforeAll, describe, expect, it, test, vi } from 'vitest';
@@ -21,7 +22,12 @@ describe('Queue (NATS JetStream integration)', () => {
   let world: ReturnType<typeof createWorld>;
   let server: Server;
 
-  const received: { attempt: number; queueName: string }[] = [];
+  const received: {
+    attempt: number;
+    queueName: string;
+    authenticated: boolean;
+    deliveryCount: number;
+  }[] = [];
 
   beforeAll(async () => {
     container = await new GenericContainer('nats:2.10-alpine')
@@ -33,6 +39,11 @@ describe('Queue (NATS JetStream integration)', () => {
       req.resume();
       req.on('end', () => {
         received.push({
+          authenticated: isQueueAuthKey(
+            String(req.headers[QUEUE_AUTH_HEADER]),
+            process.env.WORKFLOW_NATS_QUEUE_AUTH_KEY ?? getQueueAuthKey(),
+          ),
+          deliveryCount: Number(req.headers['x-vqs-delivery-count']),
           attempt: Number(req.headers['x-vqs-message-attempt']),
           queueName: String(req.headers['x-vqs-queue-name']),
         });
@@ -76,7 +87,7 @@ describe('Queue (NATS JetStream integration)', () => {
       interval: 250,
     });
 
-    expect(received[0]).toEqual({ attempt: 1, queueName });
-    expect(received[1]).toEqual({ attempt: 2, queueName });
+    expect(received[0]).toEqual({ attempt: 1, queueName, authenticated: true, deliveryCount: 1 });
+    expect(received[1]).toEqual({ attempt: 2, queueName, authenticated: true, deliveryCount: 2 });
   }, 60_000);
 });

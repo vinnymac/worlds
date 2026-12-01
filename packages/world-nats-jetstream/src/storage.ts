@@ -54,6 +54,7 @@ import {
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
   slotToEventId,
+  mintedSpecVersion,
   SPEC_VERSION_CURRENT,
   StepSchema,
   stripEventDataRefs,
@@ -336,7 +337,7 @@ function parseStoredEvent(event: Event): Event {
 function shouldPurge(run: WorkflowRun) {
   return (
     isTerminalWorkflowRunStatus(run.status) &&
-    ((run.expiredAt !== undefined && run.expiredAt.getTime() <= Date.now()) ||
+    ((run.expiredAt !== undefined && new Date(run.expiredAt).getTime() <= Date.now()) ||
       purgesUserDataOnFinish(run.attributes))
   );
 }
@@ -374,7 +375,7 @@ async function purgeData(config: NatsStorageConfig, runId: string): Promise<Dele
     const run = parse<WorkflowRun>(entry.string());
     if (!isTerminalWorkflowRunStatus(run.status))
       return { runId, outcome: 'skipped', reason: 'run_not_terminal', status: run.status };
-    if (run.expiredAt && run.expiredAt <= new Date()) {
+    if (run.expiredAt && new Date(run.expiredAt).getTime() <= Date.now()) {
       outcome = 'already_deleted';
       break;
     }
@@ -1275,7 +1276,15 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       effectiveRunId = runId;
     }
 
-    const effectiveSpecVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
+    if (
+      (data.eventType === 'run_created' || data.eventType === 'run_started') &&
+      data.eventData?.dynamicWorkflowCodeRef !== undefined
+    ) {
+      throw new WorkflowWorldError('This world requires inline dynamicWorkflowCode', {
+        status: 422,
+      });
+    }
+    const effectiveSpecVersion = data.specVersion ?? mintedSpecVersion();
 
     let run: WorkflowRun | undefined;
     let step: Step | undefined;

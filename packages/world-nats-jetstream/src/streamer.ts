@@ -87,7 +87,7 @@ export function createStreamer(
     const run = parse<WorkflowRun>(entry.string());
     if (
       isTerminalWorkflowRunStatus(run.status) &&
-      ((run.expiredAt && run.expiredAt.getTime() <= Date.now()) ||
+      ((run.expiredAt && new Date(run.expiredAt).getTime() <= Date.now()) ||
         purgesUserDataOnFinish(run.attributes))
     )
       throw new RunExpiredError('Run stream data has been purged');
