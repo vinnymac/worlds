@@ -1,13 +1,20 @@
-import type {
+import {
   MessageId,
-  Queue,
-  QueueOptions,
-  QueuePayload,
-  QueuePrefix,
+  type Queue,
+  type QueueOptions,
+  type QueuePayload,
+  type QueuePrefix,
   ValidQueueName,
 } from '@workflow/world';
 import { Client, Receiver } from '@upstash/qstash';
+import {
+  createLogLimiter,
+  isQueueAuthRefusal,
+  QUEUE_AUTH_HEADER,
+  setQueueAuthKeySource,
+} from '@workflow/utils';
 import { monotonicFactory } from 'ulid';
+import type { QueueAuthKeyStore } from './queue-auth.js';
 import { debug, parse, stringify } from './util.js';
 
 interface QStashQueueConfig {
@@ -22,6 +29,20 @@ interface QStashQueueConfig {
    */
   currentSigningKey?: string;
   nextSigningKey?: string;
+  /**
+   * Accept unsigned QStash deliveries when no signing keys are configured.
+   * Anyone who can reach the flow route can then drive runs, so this is for
+   * local development only. Without it, the qstash transport refuses to
+   * start unless signing keys are set.
+   * @default false
+   */
+  dangerouslyAcceptUnsignedDeliveries?: boolean;
+  /**
+   * Where the loopback transport keeps the app's queue auth key. Required
+   * for `'loopback'`, which attaches the key to every delivery and lets the
+   * runtime refuse any delivery without it.
+   */
+  queueAuthKeys?: QueueAuthKeyStore;
   /**
    * Enable QStash deduplication via `deduplicationId` on publish.
    * When enabled, `opts.idempotencyKey` (sent by core on every step
@@ -47,8 +68,8 @@ interface QStashQueueConfig {
   retries?: number;
   /**
    * Queue transport. `'qstash'` (default) publishes via hosted QStash.
-   * `'loopback'` delivers in-process by POSTing the QStash wire body straight
-   * to the target app's flow route (for tests and local development, where
+   * `'loopback'` POSTs each message straight to the target app's flow route
+   * in world-local's wire format (for tests and local development, where
    * hosted QStash cannot reach the app). Also selectable via
    * `WORKFLOW_UPSTASH_QUEUE_MODE=loopback`.
    */
@@ -104,6 +125,140 @@ interface QueueMessageBody {
   createdAt?: number;
   /** The caller's `QueueOptions.headers`, re-sent on every republish. */
   headers?: Record<string, string>;
+}
+
+/** A delivery as the handler sees it, whichever transport carried it. */
+interface Delivery {
+  queueName: ValidQueueName;
+  payload: unknown;
+  messageId: MessageId;
+  /** Failed deliveries before this one; `attempt` is this plus one. */
+  failedBefore: number;
+  /** Every delivery before this one, failed or soft. */
+  deliveriesBefore: number;
+  republishCount: number;
+  createdAt?: number;
+  headers?: Record<string, string>;
+}
+
+/** Counters the world-local wire format has no header for. */
+const LOOPBACK_STATE_HEADER = 'x-upstash-loopback-state';
+
+interface LoopbackState {
+  republishCount: number;
+  headers?: Record<string, string>;
+}
+
+/** World-local's wire format, which the runtime's flow route speaks: the
+ * payload is the body and the delivery counters ride in `x-vqs-*` headers. */
+function loopbackHeaders(body: QueueMessageBody, retry: number): Record<string, string> {
+  const failedBefore = (body.deliveryCount ?? 0) + retry;
+  const deliveriesBefore =
+    (body.deliveries ?? (body.deliveryCount ?? 0) + (body.republishCount ?? 0)) + retry;
+  const state: LoopbackState = {
+    republishCount: body.republishCount ?? 0,
+    ...(body.headers ? { headers: body.headers } : {}),
+  };
+  return {
+    'x-vqs-queue-name': body.queueName,
+    'x-vqs-message-id': body.messageId,
+    'x-vqs-message-attempt': String(failedBefore + 1),
+    'x-vqs-message-delivery-count': String(deliveriesBefore + 1),
+    ...(body.createdAt !== undefined
+      ? { 'x-vqs-message-created-at': new Date(body.createdAt).toISOString() }
+      : {}),
+    [LOOPBACK_STATE_HEADER]: JSON.stringify(state),
+  };
+}
+
+function positiveIntHeader(req: Request, name: string): number {
+  const raw = req.headers.get(name);
+  const value = Number(raw);
+  if (raw === null || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`[world-upstash] loopback delivery has an invalid ${name} header: ${raw}`);
+  }
+  return value;
+}
+
+function parseCreatedAt(raw: string): number {
+  const ms = Date.parse(raw);
+  if (Number.isNaN(ms)) {
+    throw new Error(`[world-upstash] loopback delivery has an invalid created-at header: ${raw}`);
+  }
+  return ms;
+}
+
+function parseLoopbackState(raw: string | null): LoopbackState {
+  if (raw === null) return { republishCount: 0 };
+  const parsed: unknown = JSON.parse(raw);
+  if (
+    typeof parsed !== 'object' ||
+    parsed === null ||
+    !('republishCount' in parsed) ||
+    typeof parsed.republishCount !== 'number'
+  ) {
+    throw new Error(`[world-upstash] malformed ${LOOPBACK_STATE_HEADER} header`);
+  }
+  const headers = 'headers' in parsed ? parsed.headers : undefined;
+  if (
+    headers !== undefined &&
+    (typeof headers !== 'object' ||
+      headers === null ||
+      !Object.values(headers).every((v) => typeof v === 'string'))
+  ) {
+    throw new Error(`[world-upstash] malformed headers in ${LOOPBACK_STATE_HEADER}`);
+  }
+  return {
+    republishCount: parsed.republishCount,
+    ...(headers ? { headers: Object.fromEntries(Object.entries(headers)) } : {}),
+  };
+}
+
+/** Reads a loopback delivery; anything malformed throws, failing it with a 500. */
+function loopbackDelivery(req: Request, text: string): Delivery {
+  const createdAt = req.headers.get('x-vqs-message-created-at');
+  const state = parseLoopbackState(req.headers.get(LOOPBACK_STATE_HEADER));
+  return {
+    queueName: ValidQueueName.parse(req.headers.get('x-vqs-queue-name')),
+    payload: parse(text),
+    messageId: MessageId.parse(req.headers.get('x-vqs-message-id')),
+    failedBefore: positiveIntHeader(req, 'x-vqs-message-attempt') - 1,
+    deliveriesBefore: positiveIntHeader(req, 'x-vqs-message-delivery-count') - 1,
+    republishCount: state.republishCount,
+    ...(createdAt ? { createdAt: parseCreatedAt(createdAt) } : {}),
+    ...(state.headers ? { headers: state.headers } : {}),
+  };
+}
+
+/** Reads a QStash delivery: the envelope is the body, and `upstash-retried`
+ * counts redeliveries since the last publish. */
+function qstashDelivery(req: Request, text: string): Delivery | Response {
+  const body = parse<QueueMessageBody>(text);
+  // Envelope shape guard: the v4 wire format carried the workflow payload
+  // under `message`; delivering such a body would hand the handler
+  // `undefined` and ACK the message for good. Refuse with a named non-2xx
+  // error instead so the delivery stays visible in the QStash retry/DLQ path.
+  if (typeof body !== 'object' || body === null || !('payload' in body)) {
+    const detail =
+      `[world-upstash] InvalidQueueEnvelopeError: queue body has no 'payload' field ` +
+      `(a v4 'message' envelope?). Drain in-flight 4.x messages before upgrading.`;
+    console.error(detail);
+    return new Response(detail, { status: 500 });
+  }
+  const retried = Number.parseInt(req.headers.get('upstash-retried') || '0', 10);
+  const failed = body.deliveryCount ?? 0;
+  const republishCount = body.republishCount ?? 0;
+  return {
+    queueName: body.queueName,
+    payload: body.payload,
+    messageId: body.messageId,
+    // upstash-retried resets on every publish, so the body carries the rest.
+    failedBefore: failed + retried,
+    deliveriesBefore: (body.deliveries ?? failed + republishCount) + retried,
+    republishCount,
+    ...(typeof body.createdAt === 'number' ? { createdAt: body.createdAt } : {}),
+    ...(body.headers ? { headers: body.headers } : {}),
+  };
 }
 
 /**
@@ -164,7 +319,7 @@ class Semaphore {
   }
 }
 
-export function createQueue(config: QStashQueueConfig): Queue {
+export function createQueue(config: QStashQueueConfig): Queue & { close(): Promise<void> } {
   const queueMode =
     config.queueMode ??
     (process.env.WORKFLOW_UPSTASH_QUEUE_MODE === 'loopback' ? 'loopback' : 'qstash');
@@ -185,6 +340,21 @@ export function createQueue(config: QStashQueueConfig): Queue {
   }
 
   const client = queueMode === 'qstash' ? config.client || new Client({ token: token! }) : null;
+
+  // Loopback deliveries are ordinary requests to an app route, so each one
+  // carries the app's key and the runtime refuses any without it.
+  const authKeys = queueMode === 'loopback' ? config.queueAuthKeys : undefined;
+  if (queueMode === 'loopback' && !authKeys) {
+    throw new Error('[world-upstash] the loopback queue needs a queue auth key store.');
+  }
+  const authSourceId = `@fantasticfour/world-upstash//${deploymentId}//${ulid()}`;
+  if (authKeys) {
+    setQueueAuthKeySource(authSourceId, {
+      current: authKeys.current,
+      reload: () => authKeys.reload(),
+    });
+  }
+  const logAuthRefusal = createLogLimiter();
 
   /** Loopback delivery target, resolved lazily per publish: the
    * world-testing harness binds its port (and sets `process.env.PORT`) only
@@ -209,14 +379,13 @@ export function createQueue(config: QStashQueueConfig): Queue {
     config.loopbackConcurrency ?? DEFAULT_LOOPBACK_CONCURRENCY,
   );
 
-  /** Fire-and-forget delivery of the QStash wire body to the target app,
-   * honouring the publish delay and reporting the redelivery count via the
-   * `upstash-retried` header exactly as QStash would. */
+  /** Fire-and-forget delivery to the target app in world-local's wire
+   * format, honouring the publish delay and retrying non-2xx responses. */
   function scheduleLoopbackDelivery(
     body: QueueMessageBody,
     opts: { delaySeconds?: number; headers?: Record<string, string>; deduplicationId?: string },
   ): void {
-    const payload = stringify(body);
+    const payload = stringify(body.payload);
     void (async () => {
       if (opts.delaySeconds) {
         await new Promise((resolve) => setTimeout(resolve, opts.delaySeconds! * 1000));
@@ -230,16 +399,38 @@ export function createQueue(config: QStashQueueConfig): Queue {
       for (let attempt = 0; attempt < LOOPBACK_MAX_DELIVERIES; attempt++) {
         await loopbackSemaphore.acquire();
         try {
-          const res = await fetch(loopbackUrl(), {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'upstash-retried': String(attempt),
-              ...opts.headers,
-            },
-            body: payload,
-          });
+          let sentKey = await authKeys!.get();
+          const send = () =>
+            fetch(loopbackUrl(), {
+              method: 'POST',
+              headers: {
+                ...opts.headers,
+                'Content-Type': 'application/json',
+                ...loopbackHeaders(body, attempt),
+                [QUEUE_AUTH_HEADER]: sentKey,
+              },
+              body: payload,
+            });
+          let res = await send();
+          // Another process may have written a new key: retry once with it
+          // without spending a delivery.
+          if (isQueueAuthRefusal(res)) {
+            const reloaded = await authKeys!.reload(true);
+            if (reloaded !== undefined && reloaded !== sentKey) {
+              await res.body?.cancel();
+              sentKey = reloaded;
+              res = await send();
+            }
+          }
           if (res.ok) return;
+          if (isQueueAuthRefusal(res)) {
+            logAuthRefusal((refusedSinceLastLog) =>
+              console.error(
+                `[world-upstash] the app refused loopback delivery ${body.messageId} as unauthenticated. Every process must share the queue auth key in the same Upstash database.`,
+                { refusedSinceLastLog },
+              ),
+            );
+          }
           debug(`loopback delivery got ${res.status} for ${body.messageId}`);
         } catch (err) {
           debug('loopback delivery failed', err);
@@ -293,8 +484,9 @@ export function createQueue(config: QStashQueueConfig): Queue {
   const currentSigningKey = config.currentSigningKey || process.env.QSTASH_CURRENT_SIGNING_KEY;
   const nextSigningKey = config.nextSigningKey || process.env.QSTASH_NEXT_SIGNING_KEY;
 
+  // Loopback deliveries never carry a QStash signature; the queue key covers them.
   const receiver =
-    currentSigningKey || nextSigningKey
+    queueMode === 'qstash' && (currentSigningKey || nextSigningKey)
       ? new Receiver({
           currentSigningKey: currentSigningKey ?? '',
           nextSigningKey: nextSigningKey ?? '',
@@ -302,18 +494,25 @@ export function createQueue(config: QStashQueueConfig): Queue {
       : null;
 
   // The handler verifies the QStash signature before the runtime sees a
-  // delivery, so the platform guarantee 'skip' needs holds only then. Without
-  // signing keys nothing authenticates the flow route; loopback mode would
-  // need a key source from @workflow/utils, which this package lacks.
-  const queueAuthMode = queueMode === 'qstash' && receiver ? ('skip' as const) : undefined;
+  // delivery, so the platform guarantee 'skip' needs holds only then.
   if (queueMode === 'qstash' && !receiver) {
+    if (!config.dangerouslyAcceptUnsignedDeliveries) {
+      throw new Error(
+        '[world-upstash] QSTASH_CURRENT_SIGNING_KEY and QSTASH_NEXT_SIGNING_KEY are unset, so the flow route could not tell QStash deliveries from forged ones. Set the signing keys, or pass dangerouslyAcceptUnsignedDeliveries: true for local development.',
+      );
+    }
     console.warn(
-      '[world-upstash] QSTASH_CURRENT_SIGNING_KEY and QSTASH_NEXT_SIGNING_KEY are unset, so the flow route accepts unsigned deliveries.',
+      '[world-upstash] dangerouslyAcceptUnsignedDeliveries is set: the flow route accepts unsigned deliveries.',
     );
   }
+  const queueAuthMode =
+    queueMode === 'loopback' ? ('loopback' as const) : receiver ? ('skip' as const) : undefined;
 
   return {
     ...(queueAuthMode ? { queueAuthMode } : {}),
+    async close(): Promise<void> {
+      if (authKeys) setQueueAuthKeySource(authSourceId, undefined);
+    },
     async getDeploymentId(): Promise<string> {
       return deploymentId;
     },
@@ -392,40 +591,26 @@ export function createQueue(config: QStashQueueConfig): Queue {
             }
           }
 
-          const body = parse<QueueMessageBody>(await req.text());
-          // Envelope shape guard: the v4 wire format carried the workflow
-          // payload under `message`; delivering such a body would hand the
-          // handler `undefined` and ACK the message for good. Refuse with a
-          // named non-2xx error instead so the delivery stays visible in the
-          // QStash retry/DLQ path.
-          if (typeof body !== 'object' || body === null || !('payload' in body)) {
-            const detail =
-              `[world-upstash] InvalidQueueEnvelopeError: queue body has no 'payload' field ` +
-              `(a v4 'message' envelope?). Drain in-flight 4.x messages before upgrading.`;
-            console.error(detail);
-            return new Response(detail, { status: 500 });
-          }
+          const text = await req.text();
+          const delivery =
+            queueMode === 'loopback' ? loopbackDelivery(req, text) : qstashDelivery(req, text);
+          if (delivery instanceof Response) return delivery;
           const {
             queueName,
             payload,
             messageId,
-            deliveryCount,
+            failedBefore,
+            deliveriesBefore,
             republishCount,
             createdAt,
             headers,
-          } = body;
-          const priorDeliveries = body.deliveries ?? (deliveryCount ?? 0) + (republishCount ?? 0);
-
-          const retried = Number.parseInt(req.headers.get('upstash-retried') || '0', 10);
-          // 1-based delivery counter (matches world-local's
-          // x-vqs-message-attempt), carried across self-republishes via the
-          // body since upstash-retried resets on each publish.
-          const attempt = (deliveryCount ?? 0) + retried + 1;
+          } = delivery;
           const requestId = req.headers.get('x-request-id') || undefined;
 
           const result = await handler(payload, {
-            attempt,
-            deliveryCount: priorDeliveries + retried + 1,
+            // 1-based, matching world-local's x-vqs-message-attempt.
+            attempt: failedBefore + 1,
+            deliveryCount: deliveriesBefore + 1,
             ...(typeof createdAt === 'number' ? { createdAt: new Date(createdAt) } : {}),
             queueName,
             messageId,
@@ -451,7 +636,7 @@ export function createQueue(config: QStashQueueConfig): Queue {
               Math.max(0, Math.ceil(result.timeoutSeconds)),
               MAX_REDELIVERY_DELAY_SECONDS,
             );
-            const republishes = (republishCount ?? 0) + 1;
+            const republishes = republishCount + 1;
             if (republishes > MAX_SOFT_REPUBLISHES) {
               // Refuse to keep the soft loop going. Throwing lands on the 500
               // below, which QStash redelivers as a hard failure, so core's
@@ -469,9 +654,9 @@ export function createQueue(config: QStashQueueConfig): Queue {
                 // Carry only the failed-delivery total. A soft republish is
                 // core asking to be re-invoked, not a delivery that failed,
                 // so it must not push `attempt` toward MAX_QUEUE_DELIVERIES.
-                deliveryCount: (deliveryCount ?? 0) + retried,
+                deliveryCount: failedBefore,
                 republishCount: republishes,
-                deliveries: priorDeliveries + retried + 1,
+                deliveries: deliveriesBefore + 1,
                 ...(typeof createdAt === 'number' ? { createdAt } : {}),
                 ...(headers ? { headers } : {}),
               },

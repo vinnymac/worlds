@@ -46,6 +46,15 @@ export interface UpstashWorldConfig {
   qstashNextSigningKey?: string;
 
   /**
+   * Accept unsigned QStash deliveries when no signing keys are set. Anyone
+   * who can reach the flow route could then drive runs, so this is for local
+   * development only. Without it, a `'qstash'` World with no signing keys
+   * throws at construction.
+   * @default false
+   */
+  dangerouslyAcceptUnsignedDeliveries?: boolean;
+
+  /**
    * Enable QStash deduplication via `deduplicationId` on publish.
    * When enabled, the caller-provided `idempotencyKey` (sent by the workflow
    * runtime on every step enqueue) is passed as the deduplication ID, so
@@ -73,8 +82,10 @@ export interface UpstashWorldConfig {
   maxEventsPerRun?: number;
 
   /** Queue transport. `'qstash'` (default) publishes via hosted QStash;
-   * `'loopback'` delivers in-process by POSTing the QStash wire body straight
-   * to the target app's flow route (for tests and local development).
+   * `'loopback'` POSTs each message straight to the target app's flow route
+   * in world-local's wire format (for tests and local development).
+   * Loopback deliveries carry the app's queue auth key, stored at
+   * `<keyPrefix>queue-auth-key`, and the runtime refuses any without it.
    * Also selectable via `WORKFLOW_UPSTASH_QUEUE_MODE=loopback`. */
   queueMode?: 'qstash' | 'loopback';
 

@@ -2,7 +2,9 @@ import type { MessageId, QueuePayload, QueuePrefix, ValidQueueName } from '@work
 import { Client } from '@upstash/qstash';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parse, stringify } from '../src/util.js';
+import { QUEUE_AUTH_HEADER, QUEUE_AUTH_REFUSED_HEADER } from '@workflow/utils';
 import { createQueue } from '../src/queue.js';
+import type { QueueAuthKeyStore } from '../src/queue-auth.js';
 
 const QUEUE_NAME = '__wkf_workflow_test' as ValidQueueName;
 const QUEUE_PREFIX = '__wkf_workflow_' as QueuePrefix;
@@ -35,8 +37,27 @@ function makeQueue() {
     client,
     token: 'test-token',
     targetUrl: TARGET_URL,
+    dangerouslyAcceptUnsignedDeliveries: true,
   });
   return { queue, publishSpy };
+}
+
+/** An in-memory key store whose key a test can rotate. */
+function keyStore(initial: string) {
+  const state = { key: initial, stored: initial };
+  const store: QueueAuthKeyStore = {
+    current: () => state.key,
+    get: async () => state.key,
+    reload: async () => {
+      state.key = state.stored;
+      return state.key;
+    },
+  };
+  return { store, state };
+}
+
+function loopbackQueue(store = keyStore('key-1').store) {
+  return createQueue({ queueMode: 'loopback', targetUrl: TARGET_URL, queueAuthKeys: store });
 }
 
 function publishedRequest(publishSpy: ReturnType<typeof makeQueue>['publishSpy'], call = 0) {
@@ -120,6 +141,7 @@ describe('QStash queue', () => {
         client,
         token: 'test-token',
         targetUrl: TARGET_URL,
+        dangerouslyAcceptUnsignedDeliveries: true,
         retries: 10,
       });
 
@@ -367,6 +389,23 @@ describe('queueAuthMode', () => {
     warn.mockRestore();
   });
 
+  it('refuses to start the QStash transport without signing keys unless opted out', () => {
+    expect(() =>
+      createQueue({
+        client: new Client({ token: 'test-token' }),
+        token: 'test-token',
+        targetUrl: TARGET_URL,
+      }),
+    ).toThrow(/dangerouslyAcceptUnsignedDeliveries/);
+  });
+
+  it("declares 'loopback' and refuses to start loopback without a key store", () => {
+    expect(loopbackQueue().queueAuthMode).toBe('loopback');
+    expect(() => createQueue({ queueMode: 'loopback', targetUrl: TARGET_URL })).toThrow(
+      /queue auth key store/,
+    );
+  });
+
   it('refuses an unsigned delivery when signing keys are set', async () => {
     const queue = createQueue({
       client: new Client({ token: 'test-token' }),
@@ -403,7 +442,7 @@ describe('loopback queue', () => {
     // Keep the expected permanent-failure log out of the test output.
     vi.spyOn(console, 'error').mockImplementation(() => {});
 
-    const queue = createQueue({ queueMode: 'loopback', targetUrl: TARGET_URL });
+    const queue = loopbackQueue();
 
     await queue.queue(QUEUE_NAME, { runId: 'wrun_1' } as QueuePayload, {
       idempotencyKey: 'step-abc',
@@ -427,7 +466,7 @@ describe('loopback queue', () => {
     const fetchMock = vi.fn().mockResolvedValue(new Response('OK', { status: 200 }));
     vi.stubGlobal('fetch', fetchMock);
 
-    const queue = createQueue({ queueMode: 'loopback', targetUrl: TARGET_URL });
+    const queue = loopbackQueue();
 
     await queue.queue(QUEUE_NAME, { runId: 'wrun_1' } as QueuePayload, {
       idempotencyKey: 'step-abc',
@@ -438,5 +477,90 @@ describe('loopback queue', () => {
     await vi.advanceTimersByTimeAsync(1_000);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('attaches the queue auth key to every loopback delivery', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockResolvedValue(new Response('OK', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await loopbackQueue().queue(QUEUE_NAME, { runId: 'wrun_1' } as QueuePayload);
+    await vi.advanceTimersByTimeAsync(10);
+
+    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    expect(new Headers(init.headers).get(QUEUE_AUTH_HEADER)).toBe('key-1');
+  });
+
+  it('retries a refused delivery once with a key another process wrote', async () => {
+    vi.useFakeTimers();
+    const { store, state } = keyStore('stale');
+    state.stored = 'fresh';
+    const refusal = () =>
+      new Response('refused', { status: 401, headers: { [QUEUE_AUTH_REFUSED_HEADER]: '1' } });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(refusal())
+      .mockResolvedValueOnce(new Response('OK', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await loopbackQueue(store).queue(QUEUE_NAME, { runId: 'wrun_1' } as QueuePayload);
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const sent = fetchMock.mock.calls.map(([, init]) =>
+      new Headers((init as RequestInit).headers).get(QUEUE_AUTH_HEADER),
+    );
+    expect(sent).toEqual(['stale', 'fresh']);
+  });
+
+  it('delivers in the world-local wire format and keeps counters across a republish', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockResolvedValue(new Response('OK', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const queue = loopbackQueue();
+
+    await queue.queue(QUEUE_NAME, { runId: 'wrun_1' } as QueuePayload, {
+      headers: { 'x-caller': 'kept' },
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const sent = new Headers(init.headers);
+    expect(parse(String(init.body))).toEqual({ runId: 'wrun_1' });
+    expect(sent.get('x-vqs-queue-name')).toBe(QUEUE_NAME);
+    expect(sent.get('x-vqs-message-attempt')).toBe('1');
+    expect(sent.get('x-caller')).toBe('kept');
+
+    // The handler answers with a soft retry: the redelivery is not a failure.
+    const metas: HandlerMeta[] = [];
+    const handle = queue.createQueueHandler(QUEUE_PREFIX, async (_message, meta) => {
+      metas.push(meta);
+      return { timeoutSeconds: 0 };
+    });
+    const response = await handle(new Request(url, init));
+    expect(response.status).toBe(200);
+    expect(metas[0]).toMatchObject({ attempt: 1, deliveryCount: 1, queueName: QUEUE_NAME });
+
+    await vi.advanceTimersByTimeAsync(10);
+    const redelivered = new Headers((fetchMock.mock.calls[1][1] as RequestInit).headers);
+    expect(redelivered.get('x-vqs-message-attempt')).toBe('1');
+    expect(redelivered.get('x-vqs-message-delivery-count')).toBe('2');
+    expect(redelivered.get('x-caller')).toBe('kept');
+  });
+
+  it('fails a loopback delivery with malformed counters instead of guessing', async () => {
+    const handler = vi.fn(async () => undefined);
+    const response = await loopbackQueue().createQueueHandler(
+      QUEUE_PREFIX,
+      handler,
+    )(
+      deliveryRequest('{}', {
+        'x-vqs-queue-name': QUEUE_NAME,
+        'x-vqs-message-id': 'msg_1',
+        'x-vqs-message-attempt': 'zero',
+        'x-vqs-message-delivery-count': '1',
+      }),
+    );
+    expect(response.status).toBe(500);
+    expect(handler).not.toHaveBeenCalled();
   });
 });

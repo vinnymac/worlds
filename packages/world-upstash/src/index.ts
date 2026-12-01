@@ -7,6 +7,7 @@ import {
 import { Redis } from '@upstash/redis';
 import type { UpstashWorldConfig } from './config.js';
 import { createQueue } from './queue.js';
+import { createQueueAuthKeyStore } from './queue-auth.js';
 import {
   createEventsStorage,
   createHooksStorage,
@@ -81,6 +82,8 @@ export function createWorld(config: UpstashWorldConfig = {}): World {
     targetUrl: config.qstashTargetUrl,
     currentSigningKey: config.qstashCurrentSigningKey,
     nextSigningKey: config.qstashNextSigningKey,
+    dangerouslyAcceptUnsignedDeliveries: config.dangerouslyAcceptUnsignedDeliveries,
+    queueAuthKeys: createQueueAuthKeyStore(rawRedis, `${keyPrefix}queue-auth-key`),
     enableDeduplication: config.enableDeduplication,
     retries: config.qstashRetries,
     queueMode: config.queueMode,
