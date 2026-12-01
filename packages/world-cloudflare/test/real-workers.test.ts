@@ -71,6 +71,40 @@ describe('Real Cloudflare Durable Objects', () => {
     });
   });
 
+  it('appends a fenced late wait completion through the batch API', async () => {
+    const world = createWorld({ env });
+    const { run } = await world.events.create(null, {
+      eventType: 'run_created',
+      specVersion: 9,
+      eventData: { workflowName: 'wait', deploymentId: 'd', input: [] },
+    });
+    if (!run || !world.events.createBatch) throw new Error('Missing batch support');
+    await world.events.create(run.runId, {
+      eventType: 'wait_created',
+      correlationId: 'w',
+      eventData: { resumeAt: new Date() },
+    });
+    await world.events.create(run.runId, { eventType: 'run_cancelled' });
+    const items = [
+      { event: { eventType: 'wait_completed' as const, correlationId: 'w', eventData: {} } },
+    ];
+    const write = (expectedSeqInBand: number) =>
+      world.events.createBatch!(run.runId, items, {
+        inBand: true,
+        expectedSeqInBand,
+        eventCount: 3,
+      });
+    expect(await world.events.createBatch(run.runId, items)).toMatchObject({
+      allocated: 0,
+      results: [{ status: 409, error: 'wait-completion-in-band-only' }],
+    });
+    await expect(write(0)).rejects.toMatchObject({ status: 412 });
+    const result = await write(1);
+    expect(result.allocated).toBe(1);
+    expect(eventIdToSlot(result.results[0]!.event!.eventId)).toBe(4);
+    expect(await write(2)).toMatchObject({ allocated: 0, results: [{ status: 409 }] });
+  });
+
   const runCreated = (): ApplyEventRequest => ({
     runId,
     data: {
