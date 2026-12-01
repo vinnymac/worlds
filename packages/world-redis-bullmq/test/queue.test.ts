@@ -149,6 +149,42 @@ describe('BullMQ queue audit', () => {
     }
   }, 30_000);
 
+  test('queueBatch adds valid messages in one transaction and reports a bad entry', async () => {
+    const mark = since();
+    responder = (_d, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+    };
+    const { redis, world } = makeWorld('aud_qbatch_');
+    try {
+      await world.start();
+      const results = await world.queueBatch?.(wf('wrun_qb'), [
+        { message: payload, opts: { idempotencyKey: 'qb-a' } },
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a malformed entry on purpose
+        { message: { nope: true } as unknown as QueuePayload },
+        { message: payload, opts: { idempotencyKey: 'qb-b' } },
+      ]);
+      expect(results).toHaveLength(3);
+      expect(results?.[1]).toEqual({
+        messageId: null,
+        error: 'Invalid queue payload',
+        retryable: false,
+      });
+      const ids = [results?.[0]?.messageId, results?.[2]?.messageId];
+      const deadline = Date.now() + 15_000;
+      while (newSince(mark).length < 2 && Date.now() < deadline) await sleep(100);
+      await sleep(300);
+      expect(
+        newSince(mark)
+          .map((d) => d.messageId)
+          .sort(),
+      ).toEqual([...ids].sort());
+    } finally {
+      await world.close();
+      redis.disconnect();
+    }
+  }, 30_000);
+
   test('worker crash (lost lock) redelivers with the SAME messageId', async () => {
     const mark = since();
     let first: Delivery | undefined;
