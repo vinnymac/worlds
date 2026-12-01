@@ -63,10 +63,13 @@ if (shouldSkipTests) {
     const delivery = vi.spyOn(globalThis, 'fetch');
     try {
       await sender.start();
-      await sender.queue('__wkf_workflow_healthCheck', {
-        __healthCheck: true,
-        correlationId: randomUUID(),
-      });
+      if (!sender.queueBatch) throw new Error('Queue batches are unavailable');
+      const result = await sender.queueBatch('__wkf_workflow_healthCheck', [
+        {
+          message: { __healthCheck: true, correlationId: randomUUID() },
+        },
+      ]);
+      expect(result[0]?.messageId).toMatch(/^msg_/);
       await vi.waitFor(() => expect(delivery).toHaveBeenCalled(), { timeout: 10_000 });
       const [input, init] = delivery.mock.calls[0];
       const request = new Request(input, init);

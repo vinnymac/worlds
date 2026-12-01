@@ -221,6 +221,40 @@ describe('Storage (MySQL integration)', () => {
     }
   });
 
+  it('returns ordered outcomes and preserves the reason for bulk cancellation', async () => {
+    const running = await createRun();
+    const completed = await createRun();
+    const missing = `wrun_${ulid()}`;
+    await events.create(completed.runId, { eventType: 'run_started' });
+    await events.create(completed.runId, {
+      eventType: 'run_completed',
+      eventData: { output: new Uint8Array([1]) },
+    });
+    if (!runs.cancelMany) throw new Error('Bulk cancellation is unavailable');
+    const request = {
+      runIds: [running.runId, missing, completed.runId],
+      cancelReason: 'test reason',
+    };
+    const result = await runs.cancelMany(request);
+    expect(result.results).toEqual([
+      { runId: running.runId, outcome: 'cancelled' },
+      { runId: missing, outcome: 'not_found' },
+      { runId: completed.runId, outcome: 'not_cancellable', status: 'completed' },
+    ]);
+    expect(result.summary).toMatchObject({
+      requested: 3,
+      cancelled: 1,
+      notFound: 1,
+      notCancellable: 1,
+    });
+    expect((await runs.cancelMany(request)).results[0]?.outcome).toBe('already_cancelled');
+    const log = await events.list({ runId: running.runId });
+    expect(log.data.at(-1)).toMatchObject({
+      eventType: 'run_cancelled',
+      eventData: { cancelReason: 'test reason' },
+    });
+  });
+
   describeStorageContract(() => ({ events, runs, steps }));
 
   it('matches status arrays and strips only step inputs from create and list', async () => {
@@ -365,7 +399,7 @@ describe('Storage (MySQL integration)', () => {
       log.data.every((event) => !('eventData' in event) || event.eventData === undefined),
     ).toBe(true);
     expect(await stream.getChunks!(run.runId, 'stable-purge')).toMatchObject({ data: [] });
-    expect(await stream.list(run.runId)).toEqual([]);
+    expect(await stream.list(run.runId)).toEqual(['stable-purge']);
     expect((await runs.deleteDataMany!({ runIds: [run.runId] })).summary.alreadyDeleted).toBe(1);
   });
 
