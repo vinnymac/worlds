@@ -3,7 +3,7 @@ import { parse, stringify } from '@fantasticfour/shared';
 import type { Firestore } from '@google-cloud/firestore';
 import type { CloudTasksClient } from '@google-cloud/tasks';
 import { createWorkflowUrl, getQueueAuthKey, QUEUE_AUTH_HEADER } from '@workflow/utils';
-import type { Queue } from '@workflow/world';
+import type { Queue, QueueBatchResult } from '@workflow/world';
 import { MessageId, type QueuePayload, type ValidQueueName } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
 import { refuseUnauthenticated, registerQueueAuthKey, resolveQueueAuthKey } from './queue-auth.js';
@@ -241,6 +241,9 @@ function createTestPump(config: CloudTasksConfig) {
   };
 }
 
+/** Sends in flight at once during a batched fan-out. */
+const QUEUE_BATCH_CONCURRENCY = 10;
+
 export function createQueue(config: CloudTasksConfig): Queue & {
   start(): Promise<void>;
   close(): Promise<void>;
@@ -401,74 +404,105 @@ export function createQueue(config: CloudTasksConfig): Queue & {
     };
   };
 
+  const enqueue: Queue['queue'] = async (name, message, opts) => {
+    if (isTestMode()) {
+      if (opts?.idempotencyKey) {
+        const existing = testPump.getInflight(opts.idempotencyKey);
+        if (existing) {
+          return { messageId: MessageId.parse(existing) };
+        }
+      }
+      const messageId = MessageId.parse(`msg_${generateMessageId()}`);
+      testPump.push(
+        {
+          messageId,
+          queueName: name,
+          attempt: 1,
+          message,
+          createdAt: new Date(),
+          idempotencyKey: opts?.idempotencyKey,
+        },
+        opts?.delaySeconds,
+      );
+      return { messageId };
+    }
+
+    // Production: Cloud Tasks. Sanitized idempotency key doubles as task
+    // name for dedup (ALREADY_EXISTS = dedup hit within ~1h of completion).
+    if (!client) throw new Error('Cloud Tasks client not initialized');
+
+    const sanitizedKey = opts?.idempotencyKey ? sanitizeTaskName(opts.idempotencyKey) : undefined;
+    const task = {
+      httpRequest: {
+        url: `${targetUrl}/queue/${name}`,
+        httpMethod: 'POST' as const,
+        headers: taskHeaders(),
+        // Tagged-JSON transport: preserves Uint8Array payloads (runInput)
+        // across the queue boundary, required for SPEC_VERSION_CURRENT.
+        body: Buffer.from(stringify(message)).toString('base64'),
+      },
+      name: sanitizedKey ? client.taskPath(project, location, queueName, sanitizedKey) : undefined,
+      scheduleTime: opts?.delaySeconds
+        ? { seconds: Math.floor(Date.now() / 1000) + opts.delaySeconds }
+        : undefined,
+    };
+
+    try {
+      const [response] = await client.createTask({ parent, task });
+
+      // projects/PROJECT/locations/LOCATION/queues/QUEUE/tasks/TASK_ID
+      const taskId = (response.name || '').split('/').pop() || '';
+      const messageId = MessageId.parse(`msg_${taskId}`);
+
+      return { messageId };
+    } catch (err) {
+      if (isAlreadyExistsError(err)) {
+        debug('duplicate task name (dedup hit)', { idempotencyKey: opts?.idempotencyKey });
+        const messageId = MessageId.parse(`msg_${sanitizedKey || 'dedup'}`);
+        return { messageId };
+      }
+      throw err;
+    }
+  };
+
+  // Neither transport has a batch send, so the fan-out runs the single sends
+  // with bounded concurrency and reports each outcome in input order.
+  const queueBatch: NonNullable<Queue['queueBatch']> = async (name, messages) => {
+    const results: (QueueBatchResult | undefined)[] = Array.from({ length: messages.length });
+    let next = 0;
+    const worker = async () => {
+      for (let index = next++; index < messages.length; index = next++) {
+        const { message, opts } = messages[index]!;
+        try {
+          const { messageId } = await enqueue(name, message, opts);
+          results[index] = { messageId };
+        } catch (error) {
+          results[index] = {
+            messageId: null,
+            error: error instanceof Error ? error.message : String(error),
+            retryable: true,
+          };
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(QUEUE_BATCH_CONCURRENCY, messages.length) }, worker),
+    );
+    return results.map((result) => {
+      if (!result) throw new Error('queueBatch left a message without a result');
+      return result;
+    });
+  };
+
   return {
     // Test: the pump delivers over loopback with the process key. Production:
     // every task carries the shared WORKFLOW_QUEUE_AUTH_KEY, which the runtime
     // checks through the key source registered above.
     queueAuthMode: 'loopback',
 
-    async queue(name, message, opts) {
-      if (isTestMode()) {
-        if (opts?.idempotencyKey) {
-          const existing = testPump.getInflight(opts.idempotencyKey);
-          if (existing) {
-            return { messageId: MessageId.parse(existing) };
-          }
-        }
-        const messageId = MessageId.parse(`msg_${generateMessageId()}`);
-        testPump.push(
-          {
-            messageId,
-            queueName: name,
-            attempt: 1,
-            message,
-            createdAt: new Date(),
-            idempotencyKey: opts?.idempotencyKey,
-          },
-          opts?.delaySeconds,
-        );
-        return { messageId };
-      }
+    queue: enqueue,
 
-      // Production: Cloud Tasks. Sanitized idempotency key doubles as task
-      // name for dedup (ALREADY_EXISTS = dedup hit within ~1h of completion).
-      if (!client) throw new Error('Cloud Tasks client not initialized');
-
-      const sanitizedKey = opts?.idempotencyKey ? sanitizeTaskName(opts.idempotencyKey) : undefined;
-      const task = {
-        httpRequest: {
-          url: `${targetUrl}/queue/${name}`,
-          httpMethod: 'POST' as const,
-          headers: taskHeaders(),
-          // Tagged-JSON transport: preserves Uint8Array payloads (runInput)
-          // across the queue boundary, required for SPEC_VERSION_CURRENT.
-          body: Buffer.from(stringify(message)).toString('base64'),
-        },
-        name: sanitizedKey
-          ? client.taskPath(project, location, queueName, sanitizedKey)
-          : undefined,
-        scheduleTime: opts?.delaySeconds
-          ? { seconds: Math.floor(Date.now() / 1000) + opts.delaySeconds }
-          : undefined,
-      };
-
-      try {
-        const [response] = await client.createTask({ parent, task });
-
-        // projects/PROJECT/locations/LOCATION/queues/QUEUE/tasks/TASK_ID
-        const taskId = (response.name || '').split('/').pop() || '';
-        const messageId = MessageId.parse(`msg_${taskId}`);
-
-        return { messageId };
-      } catch (err) {
-        if (isAlreadyExistsError(err)) {
-          debug('duplicate task name (dedup hit)', { idempotencyKey: opts?.idempotencyKey });
-          const messageId = MessageId.parse(`msg_${sanitizedKey || 'dedup'}`);
-          return { messageId };
-        }
-        throw err;
-      }
-    },
+    queueBatch,
 
     createQueueHandler,
 
