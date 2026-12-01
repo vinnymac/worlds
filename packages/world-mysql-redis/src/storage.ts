@@ -41,7 +41,6 @@ import {
   entityResolveData,
   eventIdToSlot,
   FIRST_EVENT_SLOT,
-  getMaxEventsPerRun,
   HookSchema,
   isChildEntityCreationEvent,
   isChildEntityCreationEventType,
@@ -396,17 +395,12 @@ function applyCborFallbackStep(value: any): any {
 
 const nullPayload = sql`NULL`;
 
-async function purgeRunData(
-  drizzle: Drizzle,
-  runId: string,
-  automatic = false,
-): Promise<DeleteRunDataResult> {
+async function purgeRunData(drizzle: Drizzle, runId: string): Promise<DeleteRunDataResult> {
   return drizzle.transaction(async (tx): Promise<DeleteRunDataResult> => {
     const [run] = await tx
       .select({
         status: schema.runs.status,
         expiredAt: schema.runs.expiredAt,
-        attributes: schema.runs.attributes,
       })
       .from(schema.runs)
       .where(eq(schema.runs.runId, runId))
@@ -414,9 +408,6 @@ async function purgeRunData(
     if (!run) return { runId, outcome: 'not_found' };
     if (!isTerminalWorkflowRunStatus(run.status)) {
       return { runId, outcome: 'skipped', reason: 'run_not_terminal', status: run.status };
-    }
-    if (automatic && !purgesUserDataOnFinish(run.attributes)) {
-      return { runId, outcome: 'skipped', reason: 'retention_disabled', status: run.status };
     }
     await tx
       .update(schema.runs)
@@ -461,8 +452,45 @@ async function purgeRunData(
       })
       .where(eq(schema.hooks.runId, runId));
     await tx.delete(schema.streams).where(eq(schema.streams.runId, runId));
+    await tx.delete(schema.pendingPurges).where(eq(schema.pendingPurges.runId, runId));
     return { runId, outcome: run.expiredAt ? 'already_deleted' : 'deleted' };
   }, SLOT_INSERT_TRANSACTION);
+}
+
+async function purgeFinishedRun(drizzle: Drizzle, runId: string) {
+  try {
+    await purgeRunData(drizzle, runId);
+  } catch (error) {
+    console.error(`Could not purge data for run "${runId}"`, error);
+  }
+}
+
+export function startPurgeBackstop(drizzle: Drizzle): () => Promise<void> {
+  let pending: Promise<void> | undefined;
+  function tick() {
+    if (pending) return;
+    pending = (async () => {
+      const jobs = await drizzle
+        .select({ runId: schema.pendingPurges.runId })
+        .from(schema.pendingPurges)
+        .limit(100);
+      for (const job of jobs) await purgeFinishedRun(drizzle, job.runId);
+    })()
+      .catch((error: unknown) => {
+        console.error('Could not load pending Workflow data purges', error);
+      })
+      .finally(() => {
+        pending = undefined;
+      });
+  }
+
+  const timer = setInterval(tick, 30_000);
+  timer.unref();
+  tick();
+  return async () => {
+    clearInterval(timer);
+    await pending;
+  };
 }
 
 async function parseStoredEvents(
@@ -992,7 +1020,7 @@ export function createEventsStorage(
         purgesUserDataOnFinish(currentRun.attributes) &&
         !currentRun.expiredAt
       ) {
-        await purgeRunData(drizzle, effectiveRunId, true);
+        await purgeFinishedRun(drizzle, effectiveRunId);
       }
       if (data.eventType === 'run_cancelled' && currentRun.status === 'cancelled') {
         return { run: await fetchRun(drizzle, effectiveRunId, entityResolveData(resolveData)) };
@@ -1130,12 +1158,27 @@ export function createEventsStorage(
     // Entity creation/updates based on event type
     // ============================================================
 
-    async function lockRun(tx: DrizzleOrTx, allowTerminal = false, required = true) {
+    async function lockRun(
+      tx: DrizzleOrTx,
+      {
+        allowTerminal = false,
+        required = true,
+        lock = 'update',
+      }: {
+        allowTerminal?: boolean;
+        required?: boolean;
+        lock?: 'update' | 'share';
+      } = {},
+    ) {
       const [row] = await tx
-        .select()
+        .select({
+          status: schema.runs.status,
+          attributes: schema.runs.attributes,
+          expiredAt: schema.runs.expiredAt,
+        })
         .from(schema.runs)
         .where(eq(schema.runs.runId, effectiveRunId))
-        .for('update');
+        .for(lock);
       if (!row && required) throw new WorkflowRunNotFoundError(effectiveRunId);
       if (row && !allowTerminal && isTerminalWorkflowRunStatus(row.status)) {
         throw new RunExpiredError(
@@ -1294,7 +1337,7 @@ export function createEventsStorage(
       const terminal = data;
       let purge = false;
       value = await drizzle.transaction(async (tx) => {
-        const existing = await lockRun(tx, true);
+        const existing = await lockRun(tx, { allowTerminal: true });
         if (existing && isTerminalWorkflowRunStatus(existing.status)) {
           throw new EntityConflictError(
             `Cannot transition run from terminal state "${existing.status}"`,
@@ -1319,12 +1362,15 @@ export function createEventsStorage(
           .delete(schema.hooks)
           .where(and(eq(schema.hooks.runId, effectiveRunId), hookRetentionEnded));
         await tx.delete(schema.waits).where(eq(schema.waits.runId, effectiveRunId));
+        if (purge) {
+          await tx.insert(schema.pendingPurges).values({ runId: effectiveRunId });
+        }
         const inserted = await appendInTransaction(tx);
         run = await fetchRun(tx, effectiveRunId, entityResolveData(resolveData));
         return inserted;
       }, SLOT_INSERT_TRANSACTION);
       if (purge) {
-        await purgeRunData(drizzle, effectiveRunId, true);
+        await purgeFinishedRun(drizzle, effectiveRunId);
       }
     }
 
@@ -1397,7 +1443,7 @@ export function createEventsStorage(
     if (data.eventType === 'step_started') {
       const started = data.eventData;
       value = await drizzle.transaction(async (tx) => {
-        await lockRun(tx);
+        await lockRun(tx, { lock: 'share' });
         if (lazyStepStart && typeof started?.stepName === 'string') {
           // The step INSERT is the ownership claim: only the caller that
           // inserts the row gets to run the step body inline.
@@ -1537,7 +1583,7 @@ export function createEventsStorage(
     ) {
       const termination = data;
       value = await drizzle.transaction(async (tx) => {
-        const owner = await lockRun(tx, true, false);
+        const owner = await lockRun(tx, { allowTerminal: true, required: false, lock: 'share' });
         const expired = !!owner?.expiredAt;
         const stepId = termination.correlationId;
         const outcome: MySqlUpdateSetSource<typeof schema.steps> =
@@ -1714,11 +1760,11 @@ export function createEventsStorage(
     // Handle hook_disposed: delete the hook and append the disposal in ONE
     // transaction. The delete takes the hook row's lock and the transaction
     // holds it until the hook_disposed row exists, so a concurrent resume
-    // cannot land its hook_received AFTER the disposal (vercel/workflow#2781).
+    // cannot land its hook_received after the disposal.
     if (data.eventType === 'hook_disposed' && data.correlationId) {
       const disposedHookId = data.correlationId;
       value = await drizzle.transaction(async (tx) => {
-        await lockRun(tx, true, false);
+        await lockRun(tx, { allowTerminal: true, required: false, lock: 'share' });
         const [deleted] = await tx
           .delete(schema.hooks)
           .where(
@@ -1808,7 +1854,7 @@ export function createEventsStorage(
     if (data.eventType === 'wait_created') {
       const waitId = `${effectiveRunId}-${data.correlationId}`;
       value = await drizzle.transaction(async (tx) => {
-        await lockRun(tx, false, false);
+        await lockRun(tx, { required: false, lock: 'share' });
         try {
           await tx.insert(schema.waits).values({
             waitId,
@@ -1915,7 +1961,7 @@ export function createEventsStorage(
           // Step + event commit atomically; a crash cannot leave a mutated
           // entity without the corresponding event.
           const created = await drizzle.transaction(async (tx) => {
-            await lockRun(tx, false, false);
+            await lockRun(tx, { required: false, lock: 'share' });
             let stepValue: Step | undefined;
             try {
               await tx.insert(schema.steps).values({
@@ -2128,7 +2174,7 @@ export function createEventsStorage(
     async list(params: ListEventsParams): Promise<EventListResponse> {
       // No explicit limit means "every remaining event": page internally so
       // a full-log read is not truncated at one page.
-      const limit = params.pagination?.limit ?? getMaxEventsPerRun();
+      const limit = params.pagination?.limit;
       const sortOrder = params.pagination?.sortOrder ?? 'asc';
       const order =
         sortOrder === 'desc'
@@ -2140,8 +2186,7 @@ export function createEventsStorage(
       let hasMore = false;
       do {
         params.signal?.throwIfAborted();
-        const pageLimit =
-          params.pagination?.limit === undefined ? Math.min(500, limit - data.length) : limit;
+        const pageLimit = limit ?? 500;
         const rows = await drizzle
           .select()
           .from(events)
@@ -2157,7 +2202,7 @@ export function createEventsStorage(
         data.push(...(await parseStoredEvents(drizzle, page, resolveData)));
         cursor = page.at(-1)?.eventId;
         hasMore = rows.length > pageLimit;
-      } while (params.pagination?.limit === undefined && hasMore && data.length < limit);
+      } while (limit === undefined && hasMore);
       params.signal?.throwIfAborted();
       return {
         data,

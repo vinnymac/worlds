@@ -99,6 +99,10 @@ export const runs = schema.table(
   ],
 );
 
+export const pendingPurges = schema.table('workflow_pending_purges', {
+  runId: varchar('run_id', { length: 255 }).primaryKey(),
+});
+
 export const events = schema.table(
   'workflow_events',
   {
