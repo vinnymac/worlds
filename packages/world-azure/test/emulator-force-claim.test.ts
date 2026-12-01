@@ -307,6 +307,78 @@ describe.skipIf(IS_WINDOWS)('hookForceClaim (real Cosmos DB emulator)', () => {
     expect(disposals[runs.indexOf(owner.runId)]).toBe(0);
   });
 
+  describe('events.subscribe', () => {
+    async function waitFor(condition: () => boolean, label: string) {
+      const deadline = Date.now() + 20_000;
+      while (!condition()) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
+    const feedStorage = () =>
+      createStorage({
+        container: runsContainer,
+        hooksByTokenContainer: hooksContainer,
+        deploymentId: DEPLOYMENT,
+        eventFeedPollIntervalMs: 50,
+      });
+
+    it('replays the tail after a slot, then follows new events in slot order', async () => {
+      const s = feedStorage();
+      const runId = await startRun();
+      const seen: string[] = [];
+      const unsubscribe = s.events.subscribe!(runId, 1, (event) => seen.push(event.eventType));
+      try {
+        await waitFor(() => seen.length === 1, 'replayed run_started');
+        await s.events.create(runId, {
+          eventType: 'step_created',
+          correlationId: 'sub-step',
+          eventData: { stepName: 's', input: [] },
+        });
+        await s.events.create(runId, { eventType: 'run_completed', eventData: { output: [] } });
+        await waitFor(() => seen.length === 3, 'later events');
+        expect(seen).toEqual(['run_started', 'step_created', 'run_completed']);
+      } finally {
+        unsubscribe();
+      }
+    });
+
+    it('starts from slot 0 and stops after unsubscribe', async () => {
+      const s = feedStorage();
+      const runId = await startRun();
+      const seen: string[] = [];
+      const unsubscribe = s.events.subscribe!(runId, 0, (event) => seen.push(event.eventType));
+      await waitFor(() => seen.length === 2, 'run_created and run_started');
+      expect(seen).toEqual(['run_created', 'run_started']);
+      unsubscribe();
+      unsubscribe();
+      await s.events.create(runId, { eventType: 'run_completed', eventData: { output: [] } });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(seen).toHaveLength(2);
+    });
+
+    it('reports a failing consumer through onError and stops', async () => {
+      const s = feedStorage();
+      const runId = await startRun();
+      const errors: unknown[] = [];
+      const unsubscribe = s.events.subscribe!(
+        runId,
+        0,
+        () => {
+          throw new Error('consumer failed');
+        },
+        { onError: (error) => errors.push(error) },
+      );
+      try {
+        await waitFor(() => errors.length === 1, 'onError');
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(errors).toHaveLength(1);
+      } finally {
+        unsubscribe();
+      }
+    });
+  });
+
   describe('hookRetention', () => {
     const DAY = 24 * 60 * 60 * 1000;
     const createRetained = (runId: string, hookId: string, token: string, until?: Date) =>

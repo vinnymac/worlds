@@ -161,6 +161,13 @@ Declared capabilities:
   on a spec 9 run is a 409, and a lazy `step_started` on one records creation on
   itself. The world mints spec 9; forcing spec 10 is refused at construction.
 
+- `events.subscribe`: reads the run partition's change feed, pinned to now
+  before the tail after the given slot is replayed from a query, so no event
+  falls between the two. Events reach the consumer once, in slot order; a
+  skipped slot, a failing consumer or a feed error ends it through `onError`.
+  The feed is polled every 250 ms (`eventFeedPollIntervalMs`), and an idle poll
+  costs about one request unit.
+
 Not declared:
 
 | Capability   | Why                         |
