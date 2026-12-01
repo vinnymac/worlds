@@ -6,12 +6,50 @@ import {
   type QueuePayload,
   type ValidQueueName,
 } from '@workflow/world';
-import { createWorkflowUrl } from '@workflow/utils';
-import { DelayedError, type ConnectionOptions, type Job, Queue, Worker } from 'bullmq';
+import {
+  createLogLimiter,
+  createWorkflowUrl,
+  isQueueAuthRefusal,
+  QUEUE_AUTH_HEADER,
+  setQueueAuthKeySource,
+} from '@workflow/utils';
+import {
+  DelayedError,
+  type ConnectionOptions,
+  type Job,
+  Queue,
+  UnrecoverableError,
+  Worker,
+} from 'bullmq';
 import type { Redis } from 'ioredis';
 import { monotonicFactory } from 'ulid';
 import type { RedisWorldConfig } from './config.js';
+import { createQueueAuthKeyStore } from './queue-auth.js';
 import { debug } from './util.js';
+
+/** Auth refusals of one job, with no new key to retry with, after which it
+ * fails (matches world-local). */
+const MAX_QUEUE_AUTH_REFUSALS = 5;
+/** Immediate retries after a refusal that a freshly reloaded key fixes. */
+const MAX_UNCOUNTED_KEY_ROTATIONS = 16;
+/** Headers only the worker sets; a caller cannot supply them. */
+const RESERVED_HEADERS = new Set([
+  QUEUE_AUTH_HEADER,
+  'x-vqs-queue-name',
+  'x-vqs-message-id',
+  'x-vqs-message-attempt',
+  'x-vqs-message-delivery-count',
+  'x-vqs-message-created-at',
+]);
+
+/** Caller headers minus the ones the worker owns. */
+function callerHeaders(headers: Record<string, string> | undefined) {
+  if (!headers) return undefined;
+  const kept = Object.entries(headers).filter(
+    ([name]) => !RESERVED_HEADERS.has(name.toLowerCase()),
+  );
+  return kept.length > 0 ? Object.fromEntries(kept) : undefined;
+}
 
 /**
  * Queue statistics from BullMQ, useful for monitoring and observability.
@@ -39,6 +77,10 @@ interface QueueJobData {
    * serialization of job data.
    */
   message: string;
+  /** caller headers forwarded on every delivery */
+  headers?: Record<string, string>;
+  /** consecutive queue auth refusals with no new key to retry with */
+  authRefusals?: number;
 }
 
 /**
@@ -140,6 +182,13 @@ export function createQueue(
   const bullQueue = new Queue<QueueJobData>(queueName, { connection: connectionOptions });
   let worker: Worker<QueueJobData> | undefined;
 
+  // One key per job prefix, shared through Redis so every process accepts
+  // deliveries from the others.
+  const authKey = createQueueAuthKeyStore(redis, `${prefix}queue-auth-key`);
+  const authSourceId = `@fantasticfour/world-redis-bullmq//${queueName}//${generateMessageId()}`;
+  setQueueAuthKeySource(authSourceId, { current: authKey.current, reload: () => authKey.reload() });
+  const logAuthRefusal = createLogLimiter();
+
   const queue: QueueInterface['queue'] = async (name, message, opts) => {
     const messageId = MessageId.parse(`msg_${generateMessageId()}`);
     const delayMs = opts?.delaySeconds ? Math.max(0, opts.delaySeconds * 1000) : undefined;
@@ -151,7 +200,11 @@ export function createQueue(
     // the run.
     await bullQueue.add(
       name,
-      { queueName: name, message: serializeQueueMessage(message) },
+      {
+        queueName: name,
+        message: serializeQueueMessage(message),
+        headers: callerHeaders(opts?.headers),
+      },
       {
         jobId: messageId,
         delay: delayMs,
@@ -181,21 +234,61 @@ export function createQueue(
     const url = createWorkflowUrl(baseUrl, { type: 'flow' });
     const messageId = job.id ?? `msg_${generateMessageId()}`;
 
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-vqs-queue-name': job.data.queueName,
-        'x-vqs-message-id': messageId,
-        'x-vqs-message-attempt': String(job.attemptsMade + 1),
-      },
-      body: job.data.message,
-      signal: AbortSignal.timeout(httpTimeoutMs),
-    });
+    let sentKey = await authKey.get();
+    const send = () =>
+      fetch(url, {
+        method: 'POST',
+        headers: {
+          ...job.data.headers,
+          'content-type': 'application/json',
+          [QUEUE_AUTH_HEADER]: sentKey,
+          'x-vqs-queue-name': job.data.queueName,
+          'x-vqs-message-id': messageId,
+          'x-vqs-message-attempt': String(job.attemptsMade + 1),
+          // BullMQ counts every move to active, stalls and deferrals included.
+          'x-vqs-message-delivery-count': String(Math.max(job.attemptsStarted, 1)),
+          'x-vqs-message-created-at': new Date(job.timestamp).toISOString(),
+        },
+        body: job.data.message,
+        signal: AbortSignal.timeout(httpTimeoutMs),
+      });
+
+    let response = await send();
+    // Another process may have written a new key (e.g. after a Redis
+    // flush): retry at once with it, without counting a refusal.
+    for (
+      let rotations = 0;
+      isQueueAuthRefusal(response) && rotations < MAX_UNCOUNTED_KEY_ROTATIONS;
+      rotations++
+    ) {
+      const reloaded = await authKey.reload(true);
+      if (reloaded === undefined || reloaded === sentKey) break;
+      await response.body?.cancel();
+      sentKey = reloaded;
+      response = await send();
+    }
 
     if (response.ok) return;
 
     const text = await response.text();
+
+    // A refused delivery touched no run, so it is deferred without spending
+    // an attempt, and failed for good after a few refusals.
+    if (isQueueAuthRefusal(response)) {
+      const authRefusals = (job.data.authRefusals ?? 0) + 1;
+      if (authRefusals < MAX_QUEUE_AUTH_REFUSALS) {
+        await job.updateData({ ...job.data, authRefusals });
+        await job.moveToDelayed(Date.now() + backoffDelayMs * 2 ** (authRefusals - 1), token);
+        throw new DelayedError();
+      }
+      logAuthRefusal((refusedSinceLastLog) =>
+        console.error(
+          `[world-redis-bullmq worker] dropping ${messageId}: the app refused it as unauthenticated ${authRefusals} times. Every sender and the app must share the Redis key ${prefix}queue-auth-key.`,
+          { refusedSinceLastLog },
+        ),
+      );
+      throw new UnrecoverableError(`Queue auth refused ${authRefusals} times`);
+    }
 
     // 503 with { timeoutSeconds } means "retry later without consuming an
     // attempt": defer the job via BullMQ's delayed queue. BullMQ requires
@@ -223,6 +316,7 @@ export function createQueue(
 
   const createQueueHandler: QueueInterface['createQueueHandler'] = (queueNamePrefix, handler) => {
     return async (req) => {
+      const invocationStartedAt = Date.now();
       const name = req.headers.get('x-vqs-queue-name') as ValidQueueName | null;
       const messageId = req.headers.get('x-vqs-message-id') as MessageId | null;
       const attemptStr = req.headers.get('x-vqs-message-attempt');
@@ -235,12 +329,35 @@ export function createQueue(
       }
 
       const attempt = Number.parseInt(attemptStr, 10);
+      const deliveryCountStr = req.headers.get('x-vqs-message-delivery-count');
+      const createdAtStr = req.headers.get('x-vqs-message-created-at');
+      const deliveryCount = deliveryCountStr ? Number.parseInt(deliveryCountStr, 10) : attempt;
+      const createdAt = createdAtStr ? new Date(createdAtStr) : undefined;
+      if (
+        !Number.isInteger(attempt) ||
+        !Number.isInteger(deliveryCount) ||
+        (createdAt && Number.isNaN(createdAt.getTime()))
+      ) {
+        return Response.json({ error: 'Malformed delivery headers' }, { status: 400 });
+      }
 
       try {
         const body = deserializeQueueMessage(await req.text());
-        const result = await handler(body, { attempt, queueName: name, messageId });
+        const result = await handler(body, {
+          attempt,
+          deliveryCount,
+          ...(createdAt && { createdAt }),
+          invocationStartedAt,
+          queueName: name,
+          messageId,
+        });
 
-        if (result && typeof result.timeoutSeconds === 'number') {
+        if (
+          typeof result === 'object' &&
+          result !== null &&
+          'timeoutSeconds' in result &&
+          typeof result.timeoutSeconds === 'number'
+        ) {
           return Response.json({ timeoutSeconds: result.timeoutSeconds }, { status: 503 });
         }
         return Response.json({ ok: true });
@@ -297,11 +414,13 @@ export function createQueue(
     createQueueHandler,
     getDeploymentId,
     queue,
+    queueAuthMode: 'loopback' as const,
     getQueueStats,
     async start() {
       await startWorker();
     },
     async close() {
+      setQueueAuthKeySource(authSourceId, undefined);
       if (worker) {
         await worker.close();
         worker = undefined;
