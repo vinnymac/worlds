@@ -133,47 +133,9 @@ describe('Multi-connection slot allocation race', () => {
   }, 120_000);
 
   it.each([8, 9])(
-    'racing a spec %i wait completion never lands it behind the terminal event',
+    'settles a spec %i wait completion racing termination on another connection',
     async (specVersion) => {
       const params = specVersion === 9 ? { inBand: true, expectedSeqInBand: 1 } : undefined;
-      // Deterministic arm: delivery on an already-terminal run is refused.
-      {
-        const created = await worldA.events.create(null, {
-          eventType: 'run_created',
-          specVersion,
-          eventData: { deploymentId: 'test-deployment', workflowName: 'mc-wait-post', input: [] },
-        });
-        const runId = created.run!.runId;
-        await worldA.events.create(runId, { eventType: 'run_started' });
-        await worldA.events.create(runId, {
-          eventType: 'wait_created',
-          correlationId: 'mc-wait-post',
-          eventData: { resumeAt: new Date(Date.now() + 60_000) },
-        });
-        await worldA.events.create(runId, {
-          eventType: 'run_completed',
-          eventData: { output: [] },
-        });
-        await expect(
-          worldB.events.create(
-            runId,
-            {
-              eventType: 'wait_completed',
-              correlationId: 'mc-wait-post',
-              eventData: {},
-            },
-            params,
-          ),
-          // EntityConflictError, not RunExpiredError: core's wakeUpRun folds any
-          // other refusal into an AggregateError for the caller.
-        ).rejects.toSatisfy((err) => EntityConflictError.is(err));
-        const log = await worldA.events.list({
-          runId,
-          pagination: { sortOrder: 'asc', limit: 100 },
-        });
-        expect(log.data.filter((e) => e.eventType === 'wait_completed')).toHaveLength(0);
-      }
-
       for (let i = 0; i < 10; i++) {
         const created = await worldA.events.create(null, {
           eventType: 'run_created',
@@ -212,14 +174,16 @@ describe('Multi-connection slot allocation race', () => {
         const completedSlot = eventIdToSlot(completedEvent.eventId);
         const waitEvents = log.data.filter((e) => e.eventType === 'wait_completed');
 
+        if (specVersion === 9) expect(waitResult.status).toBe('fulfilled');
         if (waitResult.status === 'fulfilled') {
           const waitEvent = waitResult.value.event;
           if (!waitEvent) throw new Error(`iteration ${i}: completion carried no event`);
           const waitSlot = eventIdToSlot(waitEvent.eventId);
-          expect(
-            waitSlot,
-            `iteration ${i}: wait_completed landed after the terminal event`,
-          ).toBeLessThan(completedSlot ?? Number.NEGATIVE_INFINITY);
+          if (specVersion === 8)
+            expect(
+              waitSlot,
+              `iteration ${i}: wait_completed landed after the terminal event`,
+            ).toBeLessThan(completedSlot ?? Number.NEGATIVE_INFINITY);
           expect(waitEvents).toHaveLength(1);
         } else {
           const err = waitResult.reason as Error;

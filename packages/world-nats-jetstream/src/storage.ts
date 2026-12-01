@@ -326,6 +326,8 @@ type Projection =
   | { target: 'hook'; token: string; hookRevision: number; tokenRevision?: number };
 
 export interface StoredEventShape {
+  resumeId?: string;
+  resumePayloadDigest?: string;
   transferId?: string;
   reserved?: boolean;
   projection?: Projection;
@@ -342,8 +344,11 @@ export interface StoredEventShape {
   eventData?: unknown;
 }
 
-/** Events live at `<runId>.<eventId>` so the run's log is one prefix scan
- * and fixed-width slot ids make key order the log order. */
+function resumeKey(runId: string, resumeId: string) {
+  return runId + '.' + transferKeyPart(resumeId) + '.hook_resume';
+}
+
+/** Run prefixes group events; fixed-width slot ids sort in log order. */
 function eventKey(runId: string, eventId: string): string {
   return `${runId}.${eventId}`;
 }
@@ -361,7 +366,7 @@ function eventKey(runId: string, eventId: string): string {
 function parseStoredEvent(event: Event & { payloadsPurged?: boolean }): Event {
   if ('payloadsPurged' in event) {
     const { payloadsPurged: _, ...header } = event;
-    for (const key of ['seqInBand', 'following', 'hookClaim', 'projection'])
+    for (const key of ['seqInBand', 'following', 'hookClaim', 'projection', 'resumePayloadDigest'])
       Reflect.deleteProperty(header, key);
     return header;
   }
@@ -1594,7 +1599,12 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     const { runId, correlationId } = stored;
     const event = EventSchema.parse(stored);
     if (projection.target === 'creation') return persistCreation(event, stored.hookClaim, context);
-    if (projection.target === 'delivery') return;
+    if (projection.target === 'delivery') {
+      if (stored.resumeId) {
+        await tryCreate(creationClaimsBucket, resumeKey(runId, stored.resumeId), stored.eventId);
+      }
+      return;
+    }
     if (projection.target === 'wait') {
       if (!correlationId) throw new Error('Missing wait id');
       await projectWaitCompletion(runId, correlationId, stored.createdAt);
@@ -1952,6 +1962,24 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
     const nextSlot = await recover(effectiveRunId);
     let projection: Projection | undefined;
+    if (data.eventType === 'hook_received' && params?.resumeId) {
+      const claim = await getLiveEntry(
+        creationClaimsBucket,
+        resumeKey(effectiveRunId, params.resumeId),
+      );
+      if (claim) {
+        const row = await getLiveEntry(eventsBucket, eventKey(effectiveRunId, claim.string()));
+        if (!row) throw new Error('Missing committed hook resume event');
+        const prior = parse<Event & { resumePayloadDigest?: string }>(row.string());
+        const digest = prior.resumePayloadDigest;
+        if (
+          prior.correlationId !== data.correlationId ||
+          (digest && params.resumePayloadDigest && digest !== params.resumePayloadDigest)
+        )
+          throw new EntityConflictError('Resume identity already used for a different delivery');
+        return { event: resolveEvent(parseStoredEvent(prior), resolveData) };
+      }
+    }
 
     if (
       (data.eventType === 'run_created' || data.eventType === 'run_started') &&
@@ -2271,6 +2299,11 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           };
           return result;
         }
+        if (data.eventType === 'hook_received' && params?.resumeId)
+          throw new WorkflowWorldError('Legacy event logs cannot deduplicate hook resumes', {
+            status: 409,
+            code: 'HOOK_RESUME_RETRY_REFUSED',
+          });
         return handleLegacyEvent(effectiveRunId, data, currentRun, params);
       }
     }
@@ -2348,12 +2381,10 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
         );
       }
 
-      // Hook deliveries and wait completions must never land behind the
-      // terminal event; the commit-time fence below closes the racing window.
-      // A refused wait completion is EntityConflictError, the only refusal
-      // core's wakeUpRun treats as benign rather than folding into an
-      // AggregateError for the caller.
-      if (data.eventType === 'wait_completed') {
+      if (
+        data.eventType === 'wait_completed' &&
+        effectiveSpecVersion < SPEC_VERSION_SINGLE_ORCHESTRATOR
+      ) {
         throw new EntityConflictError(
           `Cannot complete wait "${data.correlationId}" on run in terminal state "${currentRun.status}"`,
         );
@@ -2791,12 +2822,22 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     if (data.eventType === 'wait_completed') {
       const waitKey = `${effectiveRunId}.${data.correlationId}`;
       const waitEntry = await getLiveEntry(waitsBucket, waitKey);
-      if (!waitEntry) {
+      if (!waitEntry && currentRun && isTerminalWorkflowRunStatus(currentRun.status)) {
+        const history = (await loadEventsForRun(effectiveRunId)).filter(
+          (event) => event.correlationId === data.correlationId,
+        );
+        if (history.some((event) => event.eventType === 'wait_completed'))
+          throw new EntityConflictError('Wait already completed');
+        if (!history.some((event) => event.eventType === 'wait_created'))
+          throw new WorkflowWorldError('Wait not found', { status: 404 });
+      } else if (!waitEntry) {
+        if (await getLiveEntry(eventsBucket, eventKey(effectiveRunId, slotToEventId(nextSlot))))
+          throw new LostProjectionSlot();
         throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, { status: 404 });
       }
       // Core catches EntityConflictError here as "wait already completed,
       // skipping" during replay.
-      if (parse<Wait>(kvValueToString(waitEntry.value)).status === 'completed') {
+      if (waitEntry && parse<Wait>(kvValueToString(waitEntry.value)).status === 'completed') {
         throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
       }
     }
@@ -2808,6 +2849,11 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     // event appended here dominates everything already in the log.
     const eventBody: Omit<StoredEventShape, 'eventId'> = {
       ...data,
+      ...(data.eventType === 'hook_received' &&
+        params?.resumeId && {
+          resumeId: params.resumeId,
+          resumePayloadDigest: params.resumePayloadDigest,
+        }),
       seqInBand,
       runId: effectiveRunId,
       createdAt: now,
@@ -2901,9 +2947,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     const parsed = EventSchema.parse(storedEvent);
 
     // The completion is committed, so project it onto the wait entity. A
-    // wait that vanished in between was reaped by the run's own terminal
-    // cleanup, which is its correct final state; the log still carries the
-    // completion ahead of the terminal event.
+    // wait reaped by terminal cleanup stays absent.
     if (data.eventType === 'wait_completed')
       wait = await projectWaitCompletion(effectiveRunId, data.correlationId, storedEvent.createdAt);
 
