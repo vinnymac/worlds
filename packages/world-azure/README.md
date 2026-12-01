@@ -117,6 +117,10 @@ with a warning, because this world has no in-band fence or rate-limit slots.
 
 Declared capabilities:
 
+- `dynamicWorkflowCode`: stored inline with the run, echoed on create, and returned
+  by `runs.get` with `resolveData: 'all'`. A `dynamicWorkflowCodeRef` is rejected
+  (no upload hook), so code must fit one document. Safe because every delivery
+  is authenticated (see Queue authentication).
 - `hookResumeDedup`: a `hook_received` carrying a `resumeId` commits at most
   once per `(runId, resumeId)`. A `resume:` document is created in the same
   transactional batch as the event, so a redelivery returns the first event.
@@ -127,15 +131,18 @@ Not declared:
 | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `hookForceClaim`                   | The token claim (`hooks_by_token`) and the run log (`workflow_runs`) sit in different containers, and one Cosmos batch cannot span them, so the takeover cannot be atomic. |
 | `hookRetention`, `atomicStartHook` | Not implemented.                                                                                                                                                           |
-| `dynamicWorkflowCode`              | Storage round-trips it, but the production queue route is not authenticated (see below), and a dynamic start must not run on an unauthenticated route.                     |
 | `inBandFence`, `rateLimits`        | Spec 9 and 10 are not implemented.                                                                                                                                         |
 
 ### Queue authentication
 
-Under test (the embedded pump) the world declares `queueAuthMode: 'loopback'`
-and the pump sends the app's queue key. In production Service Bus pushes through
-your host's own trigger glue, which cannot carry the key, so the world declares
-`'skip'`. Restrict the flow route to that trigger at the platform.
+The world always declares `queueAuthMode: 'loopback'`. Under test the embedded
+pump sends the process key. In production every message carries a shared key
+(`queueAuthKey` or `WORKFLOW_QUEUE_AUTH_KEY`, 32 random bytes as base64url;
+generate one with `generateQueueAuthKey()` from `@workflow/utils`) in the
+`x-workflow-auth` application property. Creating the world without a key throws.
+Your Service Bus trigger glue must forward that property as the request header of
+the same name when it posts to the queue route; the runtime then refuses any
+delivery without the key with a 401, and the handler checks it again.
 
 ### Run retention
 

@@ -17,6 +17,9 @@ export interface AzureWorldConfig {
   /** Service Bus queue name. Defaults to 'workflow-queue' */
   queueName?: string;
   deploymentId?: string;
+  /** Shared Service Bus delivery key (32-byte base64url). Required with a
+   * Service Bus client; defaults to `WORKFLOW_QUEUE_AUTH_KEY`. */
+  queueAuthKey?: string;
   /** Per-run event ceiling reported on `run_started`
    * (`EventResult.maxEvents`). Defaults to `WORKFLOW_MAX_EVENTS`, then 25,000. */
   maxEventsPerRun?: number;
@@ -173,6 +176,7 @@ export function createAzureWorld(
     queueName,
     deploymentId,
     connectionString: serviceBusConnectionString,
+    queueAuthKey: config.queueAuthKey,
   });
 
   return {
@@ -183,9 +187,9 @@ export function createAzureWorld(
 
     // Not declared: hookForceClaim (the token claim and the run log live in
     // different containers, so no single batch makes the takeover atomic),
-    // hookRetention, atomicStartHook, inBandFence, rateLimits and
-    // dynamicWorkflowCode (the production queue route is not authenticated).
-    capabilities: { hookResumeDedup: true },
+    // hookRetention, atomicStartHook, inBandFence and rateLimits.
+    // dynamicWorkflowCode is inline only, and every delivery is authenticated.
+    capabilities: { hookResumeDedup: true, dynamicWorkflowCode: true },
 
     get runs() {
       if (!storageInstance) {
