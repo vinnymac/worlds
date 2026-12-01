@@ -44,6 +44,8 @@ import {
   type DeleteRunDataResult,
   type DeleteRunsDataRequest,
   EventSchema,
+  eventIdToSlot,
+  slotToEventId,
   entityResolveData,
   type EventListResponse,
   HookSchema,
@@ -70,6 +72,8 @@ function resolveEvent(event: Event, mode: EventsResolveData): Event {
 }
 
 export interface WorkflowRunDOStub {
+  awaitEvents(cursor?: string): Promise<EventListResponse>;
+  awaitRun(timeoutMs: number): Promise<WorkflowRun | null>;
   saveSnapshot(bytes: Uint8Array): Promise<void>;
   loadSnapshot(): Promise<Uint8Array | null>;
   deleteSnapshot(): Promise<void>;
@@ -314,6 +318,17 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
     },
     runs: {
       get: runsGet,
+      async waitForTerminalStatus(id, params) {
+        const run = await getRunDO(id).awaitRun(
+          params?.signal?.aborted ? 0 : (params?.timeoutMs ?? 0),
+        );
+        if (!run) throw new WorkflowRunNotFoundError(id);
+        return filterData(parseRun(run), params?.resolveData, [
+          'input',
+          'output',
+          'dynamicWorkflowCode',
+        ]);
+      },
 
       async list(
         params?: ListWorkflowRunsParams,
@@ -422,6 +437,29 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
     } as Storage['runs'],
 
     events: {
+      subscribe(runId, afterSlot, onEvent, options) {
+        let active = true;
+        const follow = async () => {
+          const stub = getRunDO(runId);
+          let slot = afterSlot;
+          while (active) {
+            const page = await stub.awaitEvents(slot ? slotToEventId(slot) : undefined);
+            for (const event of page.data) {
+              if (!active) return;
+              if (eventIdToSlot(event.eventId) !== slot + 1)
+                throw new Error('Event feed has a slot gap');
+              onEvent(parseEvent(event));
+              slot++;
+            }
+          }
+        };
+        void follow().catch((error) => {
+          if (active) options?.onError?.(error);
+        });
+        return () => {
+          active = false;
+        };
+      },
       async create(
         runId: string | null,
         data: RunCreatedEventRequest | CreateEventRequest,
