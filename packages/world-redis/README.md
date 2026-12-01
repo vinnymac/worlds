@@ -66,9 +66,10 @@ await world.start();
 
 ## Workflow Spec Version
 
-The World mints spec version 8, the stable Workflow SDK v5 contract. It
-honours `WORKFLOW_SPEC_VERSION` from 6 to 8 and refuses to start at 9 or
-above, which need the in-band writer fence this World does not implement.
+The World mints spec version 9 (single-orchestrator runs) and honours
+`WORKFLOW_SPEC_VERSION` from 6 to 9. Spec 10 needs rate limit reservations,
+which this World does not keep, so a request for it mints spec 9 and a run
+stamped 10 is refused.
 
 Declared capabilities:
 
@@ -81,9 +82,12 @@ Declared capabilities:
   passes. Retentions beyond 30 days are refused.
 - `atomicStartHook`: `run_created` (and the resilient `run_started`) admit the
   start Hook in the script that creates the run.
+- `inBandFence`: each run keeps its in-band count in `in_band:{runId}`. Every
+  append script checks the expected count and advances it in the same
+  script, so a stale orchestrator write is refused before anything is
+  written.
 
-Not declared: `hookResumeDedup`, `inBandFence`, `rateLimits`,
-`maxConcurrency`.
+Not declared: `hookResumeDedup`, `rateLimits`, `maxConcurrency`.
 
 Every entity change commits in one Lua script together with its event, so a
 run or step never changes state without the matching event in the log.

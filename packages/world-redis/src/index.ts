@@ -1,10 +1,6 @@
 import type { Storage, World } from '@workflow/world';
 import { capabilities } from './capabilities.js';
-import {
-  mintedSpecVersion,
-  SPEC_VERSION_ENV_VAR,
-  SPEC_VERSION_SINGLE_ORCHESTRATOR,
-} from '@workflow/world';
+import { mintedSpecVersion } from '@workflow/world';
 import { Redis } from 'ioredis';
 import type { RedisWorldConfig } from './config.js';
 import { createQueue, type QueueStats } from './queue.js';
@@ -29,25 +25,6 @@ function createStorage(
     hooks: createHooksStorage(config),
     steps: createStepsStorage(config),
   };
-}
-
-/**
- * The spec version new runs are stamped with. Spec 9 and later need the
- * in-band writer fence, which this World does not implement, so asking for
- * one fails at startup rather than quietly minting spec 8 runs.
- */
-function specVersionFor(env: Record<string, string | undefined>) {
-  const requested = env[SPEC_VERSION_ENV_VAR]?.trim();
-  if (
-    requested &&
-    /^\d+$/.test(requested) &&
-    Number(requested) >= SPEC_VERSION_SINGLE_ORCHESTRATOR
-  ) {
-    throw new Error(
-      `${SPEC_VERSION_ENV_VAR}=${requested} is not supported by @fantasticfour/world-redis: spec ${SPEC_VERSION_SINGLE_ORCHESTRATOR} and later need the in-band writer fence, which this World does not implement.`,
-    );
-  }
-  return mintedSpecVersion(env);
 }
 
 export interface RedisWorld extends World {
@@ -80,7 +57,7 @@ export function createWorld(
       ? new Redis(config.redis, { enableAutoPipelining: autoPipelining })
       : new Redis({ enableAutoPipelining: autoPipelining, ...config.redis });
 
-  const specVersion = specVersionFor(process.env);
+  const specVersion = mintedSpecVersion(process.env, capabilities);
   const keyPrefix = config.keyPrefix || 'workflow:';
 
   const storage = createStorage(redis, keyPrefix, specVersion, config.maxEventsPerRun);
