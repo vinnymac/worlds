@@ -28,6 +28,7 @@ test('a real queue delivery runs a step, sleep and resumed hook in QuickJS', asy
     await mkdir(dirname(link), { recursive: true });
     await symlink(target, link);
   }
+  await copyFile('example/approval.mjs', join(app, 'approval.mjs'));
   await copyFile('example/worker.mjs', join(app, 'worker.mjs'));
   await copyFile('example/wrangler.toml', join(app, 'wrangler.toml'));
   await copyFile('test/runtime-entry.mjs', join(app, 'entry.mjs'));
