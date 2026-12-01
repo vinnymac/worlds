@@ -15,7 +15,36 @@ import {
 } from '@workflow/world';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
 import { createStorage } from '../src/storage.js';
+import { createStreamer } from '../src/streamer.js';
 import { FIRESTORE_EMULATOR_IMAGE } from './emulator-image.js';
+
+/** A Firestore whose write batches stop committing after `allowed`, as a crash would. */
+function crashingFirestore(real: Firestore, allowed: number): Firestore {
+  let commits = 0;
+  return new Proxy(real, {
+    get(target, prop) {
+      const value: unknown = Reflect.get(target, prop, target);
+      if (prop !== 'batch' || typeof value !== 'function') {
+        return typeof value === 'function' ? value.bind(target) : value;
+      }
+      return () => {
+        const batch = value.call(target) as FirebaseFirestore.WriteBatch;
+        return new Proxy(batch, {
+          get(inner, name) {
+            const member: unknown = Reflect.get(inner, name, inner);
+            if (name === 'commit') {
+              return () =>
+                ++commits > allowed
+                  ? Promise.reject(new Error('simulated crash during purge'))
+                  : inner.commit();
+            }
+            return typeof member === 'function' ? member.bind(inner) : member;
+          },
+        });
+      };
+    },
+  });
+}
 
 describe('stable v5 contract (Firestore integration)', () => {
   if (process.platform === 'win32') {
@@ -402,6 +431,58 @@ describe('stable v5 contract (Firestore integration)', () => {
         .data;
       expect(log.length).toBeGreaterThan(120);
       expect(JSON.stringify(log.map(eventData))).not.toContain('secret-');
+    }, 120_000);
+
+    it('finishes a purge interrupted partway through, from a fresh storage instance', async () => {
+      const crashed = createStorage({
+        firestore: crashingFirestore(firestore, 1),
+        deploymentId: 'v5-deployment',
+      });
+      const run = await createRun(RETENTION_ZERO);
+      await storage.events.create(run.runId, { eventType: 'run_started' });
+      // More steps than one purge page holds, so the crash lands between batches.
+      for (let i = 0; i < 210; i++) {
+        await storage.events.create(run.runId, {
+          eventType: 'step_created',
+          correlationId: `partial-${i}`,
+          eventData: { stepName: 'work', input: [`partial-secret-${i}`] },
+        });
+      }
+      const streamer = createStreamer({ firestore });
+      await streamer.streams.write(run.runId, 'out', 'stream-secret');
+      await expect(
+        crashed.events.create(run.runId, { eventType: 'run_completed', eventData: {} }),
+      ).rejects.toThrow('simulated crash during purge');
+
+      const runRef = firestore.collection('workflow_runs').doc(run.runId);
+      expect(
+        (await runRef.collection('steps').where('purged', '==', true).get()).size,
+      ).toBeGreaterThan(0);
+      const stepCount = async (purged?: true) =>
+        (
+          await (
+            purged
+              ? runRef.collection('steps').where('purged', '==', true)
+              : runRef.collection('steps')
+          ).get()
+        ).size;
+      expect(await stepCount(true)).toBeLessThan(await stepCount());
+      expect((await runRef.get()).data()?.purgePending).toBe(true);
+
+      // A new process starts from nothing but the stored state.
+      const fresh = createStorage({
+        firestore,
+        deploymentId: 'v5-deployment',
+        purgeStreams: (runId) => streamer.purgeRun(runId),
+      });
+      expect(await fresh.resumePendingPurges()).toBeGreaterThanOrEqual(1);
+
+      expect(await stepCount(true)).toBe(await stepCount());
+      expect((await runRef.get()).data()?.purgePending).toBeUndefined();
+      const log = (await fresh.events.list({ runId: run.runId, pagination: { limit: 500 } })).data;
+      expect(JSON.stringify(log.map(eventData))).not.toContain('partial-secret');
+      expect((await fresh.steps.get(run.runId, 'partial-205')).input).toBeUndefined();
+      expect((await streamer.streams.getChunks(run.runId, 'out')).data).toHaveLength(0);
     }, 120_000);
   });
 
