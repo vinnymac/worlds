@@ -6,7 +6,12 @@ import { describeStorageContract } from '@fantasticfour/testing';
 import { Firestore } from '@google-cloud/firestore';
 import type { StartedFirestoreEmulatorContainer } from '@testcontainers/gcloud';
 import { FirestoreEmulatorContainer } from '@testcontainers/gcloud';
-import { EntityConflictError, HookForceClaimedError, RunExpiredError } from '@workflow/errors';
+import {
+  EntityConflictError,
+  HookForceClaimedError,
+  RunExpiredError,
+  WorkflowRunNotFoundError,
+} from '@workflow/errors';
 import type { Event, WorldCapabilities, WorkflowRun } from '@workflow/world';
 import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
 import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
@@ -939,6 +944,43 @@ describe('stable v5 contract (Firestore integration)', () => {
       await expect(session.write(3, ['late'])).rejects.toThrow('Expected stream chunk sequence 0');
       await session.close();
       await expect(session.write(0, ['after'])).rejects.toThrow('closed');
+    });
+  });
+
+  describe('runs.getMany and waitForTerminalStatus', () => {
+    it('answers in input order with null for a missing run and honours resolveData', async () => {
+      const a = await createRun();
+      const b = await createRun();
+      const missing = 'wrun_does_not_exist';
+      const many = await storage.runs.getMany!([b.runId, missing, a.runId, b.runId]);
+      expect(many.map((run) => run?.runId ?? null)).toEqual([b.runId, null, a.runId, b.runId]);
+      const bare = await storage.runs.getMany!([a.runId], { resolveData: 'none' });
+      expect(bare[0]).not.toHaveProperty('input');
+      expect(await storage.runs.getMany!([])).toEqual([]);
+    });
+
+    it('returns a terminal run at once and a running one when the budget ends', async () => {
+      const run = await createRun();
+      const started = Date.now();
+      const snapshot = await storage.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 400 });
+      expect(snapshot.status).toBe('pending');
+      expect(Date.now() - started).toBeGreaterThanOrEqual(350);
+      await storage.events.create(run.runId, { eventType: 'run_started' });
+      const waiting = storage.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 10_000 });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      await storage.events.create(run.runId, {
+        eventType: 'run_completed',
+        eventData: { output: [] },
+      });
+      const done = await waiting;
+      expect(done.status).toBe('completed');
+      expect(Date.now() - started).toBeLessThan(5_000);
+    });
+
+    it('fails like get for a missing run', async () => {
+      await expect(
+        storage.runs.waitForTerminalStatus!('wrun_does_not_exist', { timeoutMs: 100 }),
+      ).rejects.toSatisfy((err) => WorkflowRunNotFoundError.is(err));
     });
   });
 
