@@ -61,6 +61,42 @@ describe('Real Cloudflare Durable Objects', () => {
     stub = getRunStub(runId);
   });
 
+  it('commits a forced transfer between SQLite objects and redirects late deliveries', async () => {
+    const world = createWorld({ env });
+    const token = crypto.randomUUID();
+    const run = async () =>
+      (
+        await world.events.create(null, {
+          eventType: 'run_created',
+          eventData: { workflowName: 'takeover', deploymentId: 'd', input: [] },
+        })
+      ).run!.runId;
+    const victim = await run();
+    const winner = await run();
+    const oldId = 'hook_' + crypto.randomUUID();
+    const newId = 'hook_' + crypto.randomUUID();
+    await world.events.create(victim, {
+      eventType: 'hook_created',
+      correlationId: oldId,
+      eventData: { token },
+    });
+    await world.events.create(winner, {
+      eventType: 'hook_created',
+      correlationId: newId,
+      eventData: { token, force: true },
+    });
+    expect(await world.hooks.getByToken(token)).toMatchObject({
+      runId: winner,
+      claimedFrom: { runId: victim, hookId: oldId },
+    });
+    await expect(
+      world.events.create(victim, {
+        eventType: 'hook_received',
+        correlationId: oldId,
+        eventData: { token, payload: [] },
+      }),
+    ).rejects.toMatchObject({ name: 'HookForceClaimedError', claimedByHookId: newId });
+  });
   it('purges a run with an in-flight step while preserving a namesake stream owned by another run', async () => {
     const world = createWorld({ env, deploymentId: 'd' });
     const { run } = await world.events.create(null, {

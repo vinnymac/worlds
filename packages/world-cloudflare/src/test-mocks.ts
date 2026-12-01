@@ -1,3 +1,10 @@
+import {
+  applyTransfer,
+  releaseTransfer,
+  prepareTransfer,
+  type Transfer,
+  type TransferRole,
+} from './transfer.js';
 import { prepareCandidate, type Candidate } from './admission.js';
 import { RunChange } from './run-change.js';
 import { deleteSnapshot, loadSnapshot, saveSnapshot } from './snapshots.js';
@@ -116,6 +123,17 @@ class MockWorkflowRunDOStub {
     const next = this.writeChain.then(operation, operation);
     this.writeChain = next.catch(() => undefined);
     return next;
+  }
+
+  async prepareTransfer(transfer: Transfer, role: TransferRole, origin?: Hook['claimedFrom']) {
+    return this.serialize(() => prepareTransfer(this.store, transfer, role, origin));
+  }
+  async applyTransfer(id: string) {
+    await this.serialize(() => applyTransfer(this.store, id));
+    this.changes.notify();
+  }
+  async releaseTransfer(id: string) {
+    return this.serialize(() => releaseTransfer(this.store, id));
   }
 
   async prepareAdmission(request: ApplyEventRequest) {

@@ -1,3 +1,10 @@
+import {
+  applyTransfer,
+  releaseTransfer,
+  prepareTransfer,
+  type Transfer,
+  type TransferRole,
+} from '../transfer.js';
 import { prepareCandidate, type Candidate } from '../admission.js';
 import { RunChange } from '../run-change.js';
 import { deleteSnapshot, loadSnapshot, saveSnapshot } from '../snapshots.js';
@@ -146,6 +153,19 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
    * outcomes (not thrown) because typed errors do not survive the RPC
    * boundary with their `name` intact.
    */
+  async prepareTransfer(transfer: Transfer, role: TransferRole, origin?: Hook['claimedFrom']) {
+    return this.ctx.storage.transaction((txn) =>
+      prepareTransfer(storeFrom(txn), transfer, role, origin),
+    );
+  }
+  async applyTransfer(id: string) {
+    await this.ctx.storage.transaction((txn) => applyTransfer(storeFrom(txn), id));
+    this.changes.notify();
+  }
+  async releaseTransfer(id: string) {
+    return this.ctx.storage.transaction((txn) => releaseTransfer(storeFrom(txn), id));
+  }
+
   async prepareAdmission(request: ApplyEventRequest) {
     return this.ctx.storage.transaction((txn) => prepareCandidate(storeFrom(txn), request));
   }

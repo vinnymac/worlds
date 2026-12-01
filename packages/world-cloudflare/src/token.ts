@@ -1,3 +1,4 @@
+import { resumeTransfer, startTransfer } from './transfer.js';
 import { parse } from '@fantasticfour/shared';
 import { requestedStart } from './admission.js';
 import {
@@ -71,6 +72,7 @@ export function tokenCoordinator(
     return null;
   }
   async function owner() {
+    await resumeTransfer(store, env);
     const pending = await store.get<ApplyEventRequest>('pending');
     if (pending) await finish(pending, true);
     await admissionHolder();
@@ -109,6 +111,32 @@ export function tokenCoordinator(
         if (!outcome.ok) await store.delete('admission');
         else await admissionHolder();
         return outcome;
+      }
+      if (
+        existing &&
+        'createdAt' in existing &&
+        request.data.eventType === 'hook_created' &&
+        request.data.eventData.force
+      ) {
+        if (existing.runId === request.runId && existing.hookId === request.data.correlationId) {
+          const hook = await env.WORKFLOW_DB.get(
+            env.WORKFLOW_DB.idFromName(existing.runId),
+          ).getHook(existing.hookId);
+          if (hook?.claimedFrom) return { ok: true as const, hook, releasedHooks: [] };
+        } else {
+          const transferred = await startTransfer(store, env, existing, request);
+          if (!transferred.ok && transferred.code === 'VICTIM_OLD')
+            return apply({
+              ...request,
+              tokenHolder: existing,
+              forceRefusedReason: 'victim-spec-version',
+            });
+          if (!transferred.ok && transferred.code === 'VICTIM_GONE') {
+            await store.put('pending', request);
+            return finish(request);
+          }
+          return transferred;
+        }
       }
       if (existing)
         return apply({
