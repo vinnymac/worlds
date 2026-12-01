@@ -437,6 +437,7 @@ describe('Audit: adversarial v5 migration probes', () => {
     // Legacy data still reads through the v5 storage.
     const admitted = await events.create(null, {
       eventType: 'run_created',
+      specVersion: 10,
       eventData: {
         workflowName: 'upgraded',
         deploymentId: 'upgrade',
@@ -445,6 +446,22 @@ describe('Audit: adversarial v5 migration probes', () => {
       },
     });
     expect(admitted.run?.startHook?.hookId).toMatch(/^hook_/);
+    if (!admitted.run) throw new Error('Expected a migrated run');
+    const reservation = await events.create(
+      admitted.run.runId,
+      {
+        eventType: 'rate_created',
+        correlationId: 'post-migration-rate',
+        eventData: {
+          key: 'post-migration',
+          limit: 1,
+          periodMs: 1000,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      },
+      { inBand: true, expectedSeqInBand: 1 },
+    );
+    expect(reservation.event?.eventType).toBe('rate_acquired');
 
     const legacyRun = await runs.get(legacyRunId);
     expect(legacyRun.status).toBe('running');

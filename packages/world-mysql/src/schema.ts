@@ -307,6 +307,16 @@ export const streams = schema.table(
 // Queue tables for pure MySQL queue implementation
 // ============================================================
 
+export const orchestratorLeases = schema.table(
+  'workflow_orchestrator_leases',
+  {
+    runId: varchar('run_id', { length: 255 }).primaryKey(),
+    owner: varchar('owner', { length: 36 }).notNull(),
+    expiresAt: timestamp('expires_at', { fsp: 3 }).notNull(),
+  },
+  (table) => [index('idx_workflow_orchestrator_leases_expiry').on(table.expiresAt)],
+);
+
 export const jobs = schema.table(
   'workflow_jobs',
   {
