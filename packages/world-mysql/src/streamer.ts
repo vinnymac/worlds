@@ -4,13 +4,14 @@ import type {
   StreamChunksResponse,
   StreamInfoResponse,
   Streamer,
+  StreamWriteSession,
 } from '@workflow/world';
-import { and, asc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
 import type { MySql2Database } from 'drizzle-orm/mysql2';
-import { monotonicFactory } from 'ulid';
+import { decodeTime, monotonicFactory } from 'ulid';
 import * as schema from './schema.js';
 
-const { streams, runs } = schema;
+const { streams, runs, streamWriteLocks } = schema;
 
 function liveStreamScope(runId: string) {
   return and(
@@ -58,26 +59,6 @@ function decodeChunkCursor(cursor: string | undefined): ChunkCursor | null {
 export function createStreamer(drizzle: MySql2Database<typeof schema>): Streamer {
   const ulid = monotonicFactory();
 
-  const genChunkId = () => `chnk_${ulid()}` as const;
-
-  const toBuffer = (chunk: string | Uint8Array): Buffer =>
-    typeof chunk === 'string'
-      ? Buffer.from(chunk)
-      : Buffer.isBuffer(chunk)
-        ? chunk
-        : Buffer.from(chunk);
-
-  async function appendChunks(runId: string, rows: (typeof streams.$inferInsert)[]) {
-    await drizzle.transaction(async (tx) => {
-      const [run] = await tx
-        .select({ expiredAt: runs.expiredAt })
-        .from(runs)
-        .where(eq(runs.runId, runId))
-        .for('share');
-      if (!run?.expiredAt) await tx.insert(streams).values(rows);
-    });
-  }
-
   /** Count of data (non-EOF) chunks in a stream. */
   async function countDataChunks(runId: string, name: string): Promise<number> {
     const [countResult] = await drizzle
@@ -97,49 +78,90 @@ export function createStreamer(drizzle: MySql2Database<typeof schema>): Streamer
     return Boolean(eofRow);
   }
 
+  async function appendChunks(
+    owner: string | Promise<string>,
+    name: string,
+    chunks: (string | Uint8Array)[],
+    eof = false,
+  ): Promise<void> {
+    if (chunks.length === 0) return;
+    const runId = await owner;
+    await drizzle.transaction(
+      async (tx) => {
+        const [run] = await tx
+          .select({ expiredAt: runs.expiredAt })
+          .from(runs)
+          .where(eq(runs.runId, runId))
+          .for('share');
+        if (run?.expiredAt) return;
+
+        await tx
+          .insert(streamWriteLocks)
+          .values({ runId, streamId: name })
+          .onDuplicateKeyUpdate({ set: { streamId: sql`${streamWriteLocks.streamId}` } });
+        await tx
+          .select({ runId: streamWriteLocks.runId })
+          .from(streamWriteLocks)
+          .where(and(eq(streamWriteLocks.runId, runId), eq(streamWriteLocks.streamId, name)))
+          .for('update');
+        const [last] = await tx
+          .select({ id: streams.chunkId })
+          .from(streams)
+          .where(and(liveStreamScope(runId), eq(streams.streamId, name)))
+          .orderBy(desc(streams.chunkId))
+          .limit(1);
+        let time = Date.now();
+        let nextId = `chnk_${ulid(time)}` as const;
+        if (last && nextId <= last.id) {
+          time = decodeTime(last.id.slice('chnk_'.length)) + 1;
+          nextId = `chnk_${ulid(time)}`;
+        }
+        const rows = chunks.map((chunk, i) => ({
+          chunkId: i === 0 ? nextId : (`chnk_${ulid(time)}` as const),
+          streamId: name,
+          runId,
+          chunkData: typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk),
+          eof,
+          sequence: Date.now(),
+        }));
+        await tx.insert(streams).values(rows);
+      },
+      { isolationLevel: 'read committed' },
+    );
+  }
+
+  function closeStream(runId: string, name: string) {
+    return appendChunks(runId, name, [''], true);
+  }
+
+  function createWriteSession(runId: string, name: string): StreamWriteSession {
+    let nextSequence = 0;
+    let pending = Promise.resolve();
+    let closing: Promise<void> | undefined;
+    return {
+      async write(chunkSeq, chunks) {
+        if (closing) throw new Error('Stream writer is closed');
+        if (chunkSeq !== nextSequence)
+          throw new Error(`Expected stream chunk sequence ${nextSequence}`);
+        nextSequence += chunks.length;
+        pending = pending.then(() => appendChunks(runId, name, chunks));
+        await pending;
+      },
+      close() {
+        closing ??= pending.then(() => closeStream(runId, name));
+        return closing;
+      },
+    };
+  }
+
   return {
     streams: {
-      async write(runId: string, name: string, chunk: string | Uint8Array) {
-        await appendChunks(runId, [
-          {
-            chunkId: genChunkId(),
-            streamId: name,
-            runId,
-            chunkData: toBuffer(chunk),
-            eof: false,
-            sequence: Date.now(),
-          },
-        ]);
+      createWriteSession,
+      write(runId, name, chunk) {
+        return appendChunks(runId, name, [chunk]);
       },
-
-      async writeMulti(runId: string, name: string, chunks: (string | Uint8Array)[]) {
-        if (chunks.length === 0) return;
-        // One multi-row INSERT; the monotonic ULID factory keeps chunk order.
-        await appendChunks(
-          runId,
-          chunks.map((chunk) => ({
-            chunkId: genChunkId(),
-            streamId: name,
-            runId,
-            chunkData: toBuffer(chunk),
-            eof: false,
-            sequence: Date.now(),
-          })),
-        );
-      },
-
-      async close(runId: string, name: string): Promise<void> {
-        await appendChunks(runId, [
-          {
-            chunkId: genChunkId(),
-            streamId: name,
-            runId,
-            chunkData: Buffer.from([]),
-            eof: true,
-            sequence: Date.now(),
-          },
-        ]);
-      },
+      writeMulti: appendChunks,
+      close: closeStream,
 
       async get(
         runId: string,
