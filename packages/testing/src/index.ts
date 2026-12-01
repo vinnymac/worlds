@@ -44,3 +44,5 @@ export function expectEventType<E extends { eventType: string }, T extends E['ev
 export function asEventRequest(request: unknown): CreateEventRequest {
   return request as CreateEventRequest;
 }
+
+export { describeStorageContract, type StorageUnderTest } from './storage-contract.js';
