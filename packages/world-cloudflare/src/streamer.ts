@@ -19,6 +19,7 @@ export interface CloudflareStreamerConfig {
  * protocol.
  */
 export interface StreamDOStub {
+  writeGroup(writerId: string, seq: number, chunks: Uint8Array[]): Promise<void>;
   /** Returns the chunk index, or `null` when the stream is already closed. */
   writeChunk(data: Uint8Array): Promise<number | null | 'too-large'>;
   closeStream(): Promise<void>;
@@ -99,6 +100,25 @@ export function createStreamer(
         await streamStub(address(runId, name, legacy)).purgeChunks();
     },
     streams: {
+      createWriteSession(runId, name, { writerId }) {
+        let pending = Promise.resolve();
+        return {
+          write(seq, chunks) {
+            const write = async () => {
+              const stub = await getStreamDO(runId, name, true);
+              await stub.writeGroup(writerId, seq, chunks.map(toBytes));
+            };
+            pending = pending.then(write, write);
+            return pending;
+          },
+          close() {
+            pending = pending.then(async () =>
+              (await getStreamDO(runId, name, true)).closeStream(),
+            );
+            return pending;
+          },
+        };
+      },
       async write(runId: string, name: string, chunk: string | Uint8Array) {
         await writeChunkOrThrow(await getStreamDO(runId, name, true), chunk);
       },

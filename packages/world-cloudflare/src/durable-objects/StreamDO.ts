@@ -31,6 +31,22 @@ function chunkKey(index: number): string {
  *   powering `listStreamsByRunId`.
  */
 export class StreamDO extends DurableObject {
+  async writeGroup(writerId: string, seq: number, chunks: Uint8Array[]) {
+    await this.ctx.storage.transaction(async (txn) => {
+      const writerKey = 'writer:' + writerId;
+      const expected = (await txn.get<number>(writerKey)) ?? 0;
+      if (!Number.isSafeInteger(seq) || seq < 0 || seq > expected)
+        throw new RangeError('Invalid stream writer sequence');
+      const meta = (await txn.get<StreamMeta>(META_KEY)) ?? { count: 0, closed: false };
+      if (meta.closed) throw new Error('Cannot write to a closed stream');
+      if (seq + chunks.length <= expected) return;
+      let count = meta.count;
+      for (const chunk of chunks.slice(expected - seq)) await txn.put(chunkKey(count++), chunk);
+      await txn.put(META_KEY, { ...meta, count });
+      await txn.put(writerKey, seq + chunks.length);
+    });
+  }
+
   private async getMeta(): Promise<StreamMeta> {
     const meta = await this.ctx.storage.get<StreamMeta>(META_KEY);
     return meta ?? { count: 0, closed: false };

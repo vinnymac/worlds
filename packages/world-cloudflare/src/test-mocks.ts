@@ -381,6 +381,17 @@ class MockStreamDOStub {
   private closed = false;
   private registry = new Set<string>();
 
+  private writers = new Map<string, number>();
+  async writeGroup(id: string, seq: number, chunks: Uint8Array[]) {
+    const expected = this.writers.get(id) ?? 0;
+    if (!Number.isSafeInteger(seq) || seq < 0 || seq > expected)
+      throw new RangeError('Invalid stream writer sequence');
+    if (this.closed) throw new Error('Cannot write to a closed stream');
+    if (seq + chunks.length <= expected) return;
+    this.chunks.push(...chunks.slice(expected - seq));
+    this.writers.set(id, seq + chunks.length);
+  }
+
   async writeChunk(data: Uint8Array): Promise<number | null> {
     // Sentinel contract shared with the real StreamDO: null = closed.
     if (this.closed) {
