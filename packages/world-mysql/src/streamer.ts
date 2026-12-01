@@ -226,6 +226,7 @@ export function createStreamer(drizzle: MySql2Database<typeof schema>): Streamer
                 }
 
                 for (const chunk of chunks) {
+                  if (closed) return;
                   lastChunkId = chunk.chunkId;
 
                   if (chunk.eof) {
@@ -246,15 +247,10 @@ export function createStreamer(drizzle: MySql2Database<typeof schema>): Streamer
               }
             };
 
-            poll().catch(() => {
-              // Stream cancelled or error - silently close
+            poll().catch((error: unknown) => {
               if (!closed) {
                 closed = true;
-                try {
-                  controller.close();
-                } catch {
-                  // Already closed
-                }
+                controller.error(error);
               }
             });
           },
