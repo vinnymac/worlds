@@ -53,6 +53,7 @@ import {
   FIRST_EVENT_SLOT,
   HookSchema,
   isChildEntityCreationEvent,
+  isRateEventType,
   isLegacySpecVersion,
   isStartHookId,
   isTerminalStepStatus,
@@ -145,6 +146,7 @@ export type ApplyEventErrorCode =
   | 'VICTIM_GONE'
   | 'VICTIM_OLD'
   | 'HOOK_REDIRECT'
+  | 'RATE_UNSUPPORTED'
   | 'FENCE_INVALID'
   | 'SUPERSEDED'
   | 'WAIT_OUT_OF_BAND'
@@ -359,6 +361,8 @@ export async function applyEvent(
   store: EventStore,
   ctx: ApplyEventContext,
 ): Promise<ApplyEventOutcome> {
+  if (isRateEventType(ctx.data.eventType))
+    return failure('RATE_UNSUPPORTED', 'This world does not reserve rate limit slots');
   const lock = await store.get<{ token: string }>('transferLock');
   if (lock)
     return {
