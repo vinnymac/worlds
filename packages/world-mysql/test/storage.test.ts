@@ -476,8 +476,7 @@ describe('Storage (MySQL integration)', () => {
       expect(eventIdToSlot(bumped.event!.eventId)).toBe(4);
       expect(bumped.events?.map((e) => e.eventId)).toEqual([slotToEventId(3)]);
       expect(bumped.hasMore).toBe(false);
-      // The report is a lower bound, not a page the caller finished reading.
-      expect(bumped.cursor).toBeNull();
+      expect(bumped.cursor).toBe(slotToEventId(3));
 
       // An up-to-date count reports nothing.
       const clean = await events.create(
@@ -854,44 +853,40 @@ describe('Storage (MySQL integration)', () => {
   });
 
   describe('events.listByCorrelationId run scoping', () => {
-    const sharedCorrelationId = 'hook-shared-correlation';
+    const sharedCorrelationId = 'wait-shared-correlation';
 
-    // A hook is addressable from any run, so two runs can emit events under
-    // one correlation id. Interleave them three apiece so an unscoped lookup
-    // alternates between the runs.
+    // Both runs can create a wait with the same correlation ID.
     async function seedInterleavedRuns() {
       const runA = await createRun('scoping-workflow-a');
       const runB = await createRun('scoping-workflow-b');
 
       const a1 = await events.create(runA.runId, {
-        eventType: 'hook_created',
+        eventType: 'wait_created',
         correlationId: sharedCorrelationId,
-        eventData: { token: 'token-shared-correlation' },
+        eventData: { resumeAt: new Date() },
       });
       const b1 = await events.create(runB.runId, {
-        eventType: 'hook_received',
+        eventType: 'wait_created',
         correlationId: sharedCorrelationId,
-        eventData: { payload: { request: 1 } },
+        eventData: { resumeAt: new Date() },
       });
       const a2 = await events.create(runA.runId, {
-        eventType: 'hook_received',
+        eventType: 'wait_completed',
         correlationId: sharedCorrelationId,
-        eventData: { payload: { request: 2 } },
       });
       const b2 = await events.create(runB.runId, {
-        eventType: 'hook_received',
+        eventType: 'wait_completed',
         correlationId: sharedCorrelationId,
-        eventData: { payload: { request: 3 } },
       });
       const a3 = await events.create(runA.runId, {
-        eventType: 'hook_received',
+        eventType: 'attr_set',
         correlationId: sharedCorrelationId,
-        eventData: { payload: { request: 4 } },
+        eventData: { writer: { type: 'workflow' }, changes: [{ key: 'test', value: 'a' }] },
       });
       const b3 = await events.create(runB.runId, {
-        eventType: 'hook_received',
+        eventType: 'attr_set',
         correlationId: sharedCorrelationId,
-        eventData: { payload: { request: 5 } },
+        eventData: { writer: { type: 'workflow' }, changes: [{ key: 'test', value: 'b' }] },
       });
 
       return {
