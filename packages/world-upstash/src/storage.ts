@@ -696,6 +696,7 @@ const LUA_CREATE_HOOK_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_HOOK_OWNER_STATE
  * KEYS[2] = waits by run index key
  * KEYS[3] = events by run index key
  * KEYS[4] = events by correlation index key
+ * KEYS[5] = run key, refused here too when terminal
  * ARGV[1] = wait JSON
  * ARGV[2] = wait correlation ID
  * ARGV[3] = score (timestamp)
@@ -705,6 +706,14 @@ const LUA_CREATE_HOOK_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_HOOK_OWNER_STATE
  * Returns: [1, '', eventId] when created, [0, waitJson, ''] on replay
  */
 const LUA_CREATE_WAIT_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
+  local runJson = redis.call('GET', KEYS[5])
+  if runJson then
+    local status = cjson.decode(runJson)['status']
+    if status == 'completed' or status == 'failed' or status == 'cancelled' then
+      error({err = 'post-terminal append rejected on ' .. KEYS[3]
+        .. ': run is ' .. status})
+    end
+  end
   local wasCreated = redis.call('SETNX', KEYS[1], ARGV[1])
   if wasCreated == 0 then
     return {0, redis.call('GET', KEYS[1]), ''}
@@ -752,6 +761,38 @@ const LUA_CAS_COMPLETE_WAIT_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
     return {0, ''}
   end
   redis.call('SET', KEYS[1], ARGV[2])
+  local eventId = appendEvent(KEYS[2], KEYS[3], ARGV[5], ARGV[3], ARGV[4])
+  return {1, eventId}
+`;
+
+/**
+ * A single-orchestrator run's in-band wait_completed, decided from the log:
+ * the run's end deletes wait entities, yet the completion must still land.
+ * The wait's correlation index says whether it was created and completed.
+ *
+ * KEYS[1..3] = as LUA_CAS_COMPLETE_WAIT_WITH_EVENT
+ * ARGV[1] = 'sha1:' + SHA-1 of the wait JSON read, '' when there was none
+ * ARGV[2..5] = as LUA_CAS_COMPLETE_WAIT_WITH_EVENT
+ * Returns: [-1, ''] with no wait_created, [0, ''] when already completed,
+ *          [2, ''] when the wait entity changed, [1, eventId] on success
+ */
+const LUA_COMPLETE_WAIT_FROM_LOG = `${LUA_APPEND_EVENT_FN}
+  local created = false
+  for _, id in ipairs(redis.call('ZRANGE', KEYS[3], 0, -1)) do
+    local raw = redis.call('GET', ARGV[5] .. id)
+    if raw then
+      local eventType = string.match(raw, '^{"eventType":"([^"]*)"')
+        or cjson.decode(raw)['eventType']
+      if eventType == 'wait_completed' then return {0, ''} end
+      if eventType == 'wait_created' then created = true end
+    end
+  end
+  if not created then return {-1, ''} end
+  local existing = redis.call('GET', KEYS[1])
+  if (existing and 'sha1:' .. redis.sha1hex(existing) or '') ~= ARGV[1] then
+    return {2, ''}
+  end
+  if existing then redis.call('SET', KEYS[1], ARGV[2]) end
   local eventId = appendEvent(KEYS[2], KEYS[3], ARGV[5], ARGV[3], ARGV[4])
   return {1, eventId}
 `;
@@ -3113,25 +3154,35 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         specVersion: effectiveSpecVersion,
       };
 
-      const result = await redis.eval<string[], [number, unknown, string]>(
-        LUA_CREATE_WAIT_WITH_EVENT,
-        [
-          waitKey(effectiveRunId, data.correlationId),
-          waitsIndexKey(effectiveRunId),
-          eventsIndexKey(effectiveRunId),
-          eventsByCorrelationKey(effectiveRunId, data.correlationId),
-          inBandFenceKey(effectiveRunId),
-        ],
-        [
-          stringify(newWait),
-          data.correlationId,
-          now.getTime().toString(),
-          stringify(event),
-          placeholder,
-          eventKeyPrefix(effectiveRunId),
-          fence,
-        ],
-      );
+      const result = await redis
+        .eval<string[], [number, unknown, string]>(
+          LUA_CREATE_WAIT_WITH_EVENT,
+          [
+            waitKey(effectiveRunId, data.correlationId),
+            waitsIndexKey(effectiveRunId),
+            eventsIndexKey(effectiveRunId),
+            eventsByCorrelationKey(effectiveRunId, data.correlationId),
+            runKey(effectiveRunId),
+            inBandFenceKey(effectiveRunId),
+          ],
+          [
+            stringify(newWait),
+            data.correlationId,
+            now.getTime().toString(),
+            stringify(event),
+            placeholder,
+            eventKeyPrefix(effectiveRunId),
+            fence,
+          ],
+        )
+        .catch((err: unknown) => {
+          if (err instanceof Error && err.message.includes('post-terminal append rejected')) {
+            throw new EntityConflictError(
+              `Cannot create new entities on run in terminal state (${err.message})`,
+            );
+          }
+          throw err;
+        });
 
       if (result[0] === 0) {
         throw new EntityConflictError(`Wait "${data.correlationId}" already exists`);
@@ -3151,6 +3202,67 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       throw new WorkflowWorldError('Only the run orchestrator can complete this wait', {
         status: 409,
         code: 'wait-completion-in-band-only',
+      });
+    }
+
+    // A single-orchestrator run's completion is decided from the log, so it
+    // still lands after the run's end deleted the wait entity.
+    if (
+      data.eventType === 'wait_completed' &&
+      (currentRun?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR
+    ) {
+      for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+        const existingRead = await readWithDigest<Wait>(
+          redis,
+          waitKey(effectiveRunId, data.correlationId),
+        );
+        const updatedWait = existingRead
+          ? {
+              ...WaitSchema.parse(compact(existingRead.value)),
+              status: 'completed' as const,
+              completedAt: now,
+              updatedAt: now,
+            }
+          : undefined;
+        const placeholder = eventIdPlaceholder();
+        const event = {
+          ...data,
+          runId: effectiveRunId,
+          eventId: placeholder,
+          createdAt: now,
+          specVersion: effectiveSpecVersion,
+        };
+        const result = await redis.eval<string[], [number, string]>(
+          LUA_COMPLETE_WAIT_FROM_LOG,
+          [
+            waitKey(effectiveRunId, data.correlationId),
+            eventsIndexKey(effectiveRunId),
+            eventsByCorrelationKey(effectiveRunId, data.correlationId),
+            inBandFenceKey(effectiveRunId),
+          ],
+          [
+            existingRead?.digest ?? '',
+            updatedWait ? stringify(updatedWait) : '',
+            stringify(event),
+            placeholder,
+            eventKeyPrefix(effectiveRunId),
+            fence,
+          ],
+        );
+        if (result[0] === 1) {
+          if (updatedWait) wait = WaitSchema.parse(compact(updatedWait));
+          const parsed = EventSchema.parse({ ...event, eventId: String(result[1]) });
+          return { event: resolveEventData(parsed, resolveData), ...(wait && { wait }) };
+        }
+        if (result[0] === 0) {
+          throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
+        }
+        if (result[0] === -1) {
+          throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, { status: 404 });
+        }
+      }
+      throw new WorkflowWorldError(`Concurrent update contention on wait "${data.correlationId}"`, {
+        status: 500,
       });
     }
 
