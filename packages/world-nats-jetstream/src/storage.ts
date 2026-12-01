@@ -17,6 +17,7 @@ import type {
   GetHookParams,
   GetStepParams,
   GetWorkflowRunParams,
+  WaitForTerminalRunStatusParams,
   Hook,
   ListEventsByCorrelationIdParams,
   ListEventsParams,
@@ -483,20 +484,64 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
     return { attributes };
   };
 
-  return {
-    get: (async (id: string, params?: GetWorkflowRunParams) => {
-      await initBuckets();
-      const entry = await getLiveEntry(runsBucket, id);
-      if (!entry) {
-        // Core matches this by name (WorkflowRunNotFoundError.is) to drive
-        // run.exists() and pollReturnValue's not-found retry tolerance.
-        throw new WorkflowRunNotFoundError(id);
+  const get = (async (id: string, params?: GetWorkflowRunParams) => {
+    await initBuckets();
+    const entry = await getLiveEntry(runsBucket, id);
+    if (!entry) {
+      // Core matches this by name (WorkflowRunNotFoundError.is) to drive
+      // run.exists() and pollReturnValue's not-found retry tolerance.
+      throw new WorkflowRunNotFoundError(id);
+    }
+    const run = await readRetainedRun(config, runsBucket, entry);
+    const parsed = WorkflowRunSchema.parse(compact(run));
+    const resolveData = params?.resolveData ?? 'all';
+    return filterRunData(parsed, resolveData);
+  }) as Storage['runs']['get'];
+
+  function waitForTerminalStatus(
+    id: string,
+    params: WaitForTerminalRunStatusParams & { resolveData: 'none' },
+  ): Promise<WorkflowRunWithoutData>;
+  function waitForTerminalStatus(
+    id: string,
+    params?: WaitForTerminalRunStatusParams & { resolveData?: 'all' },
+  ): Promise<WorkflowRun>;
+  function waitForTerminalStatus(
+    id: string,
+    params?: WaitForTerminalRunStatusParams,
+  ): Promise<WorkflowRun | WorkflowRunWithoutData>;
+  async function waitForTerminalStatus(id: string, params?: WaitForTerminalRunStatusParams) {
+    const deadline = Date.now() + Math.min(params?.timeoutMs ?? 0, 30000);
+    const current = await get(id, params);
+    if (
+      isTerminalWorkflowRunStatus(current.status) ||
+      Date.now() >= deadline ||
+      params?.signal?.aborted
+    )
+      return current;
+    const watch = await runsBucket.watch({ key: id });
+    const stop = () => watch.stop();
+    const timer = setTimeout(stop, Math.max(0, deadline - Date.now()));
+    params?.signal?.addEventListener('abort', stop, { once: true });
+    try {
+      if (params?.signal?.aborted) stop();
+      for await (const entry of watch) {
+        if (
+          entry.operation !== 'PUT' ||
+          isTerminalWorkflowRunStatus(parse<WorkflowRun>(entry.string()).status)
+        )
+          break;
       }
-      const run = await readRetainedRun(config, runsBucket, entry);
-      const parsed = WorkflowRunSchema.parse(compact(run));
-      const resolveData = params?.resolveData ?? 'all';
-      return filterRunData(parsed, resolveData);
-    }) as Storage['runs']['get'],
+    } finally {
+      clearTimeout(timer);
+      params?.signal?.removeEventListener('abort', stop);
+      stop();
+    }
+    return get(id, params);
+  }
+  return {
+    get,
+    waitForTerminalStatus,
 
     list: (async (params?: ListWorkflowRunsParams) => {
       await initBuckets();
