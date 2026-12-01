@@ -42,6 +42,35 @@ describe('Real Cloudflare Durable Objects', () => {
   let runId: string;
   let stub: RunStub;
 
+  it('commits several rate decisions at consecutive positions after one fence check', async () => {
+    const world = createWorld({ env });
+    const { run } = await world.events.create(null, {
+      eventType: 'run_created',
+      specVersion: 10,
+      eventData: { workflowName: 'batch', deploymentId: 'd', input: [] },
+    });
+    if (!run || !world.events.createBatch) throw new Error('Missing batch support');
+    const key = crypto.randomUUID();
+    const items = ['a', 'b'].map((correlationId) => ({
+      event: {
+        eventType: 'rate_created' as const,
+        correlationId,
+        eventData: { key, limit: 1, periodMs: 10000, expiresAt: new Date(Date.now() + 60000) },
+      },
+    }));
+    const fence = { inBand: true, expectedSeqInBand: 1, eventCount: 1 };
+    const result = await world.events.createBatch(run.runId, items, fence);
+    expect(
+      result.results.map((r) => [r.event?.eventType, r.event && eventIdToSlot(r.event.eventId)]),
+    ).toEqual([
+      ['rate_acquired', 2],
+      ['rate_created', 3],
+    ]);
+    await expect(world.events.createBatch(run.runId, items, fence)).rejects.toMatchObject({
+      name: 'InBandSupersededError',
+    });
+  });
+
   const runCreated = (): ApplyEventRequest => ({
     runId,
     data: {

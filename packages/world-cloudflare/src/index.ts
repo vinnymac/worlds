@@ -80,6 +80,7 @@ export function createWorld(config?: CloudflareWorldConfig): World {
     capabilities: {
       inBandFence: true,
       rateLimits: true,
+      rateEventsInBatch: true,
       hookForceClaim: true,
       atomicStartHook: { active: true },
     },

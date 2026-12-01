@@ -29,6 +29,7 @@ export type RateResult = {
   };
 };
 export interface RatePending {
+  batchAttempt?: string;
   runId: string;
   slot: number;
   request: ApplyEventRequest;
@@ -145,10 +146,16 @@ export async function reserveRate(
   store: EventStore,
   pending: RatePending,
 ): Promise<RateResult | null> {
-  const receiptKey = 'receipt:' + pending.runId;
-  const previous = await store.get<{ slot: number; nowMs: number; priorTat?: number }>(receiptKey);
-  if (previous && previous.slot > pending.slot) return null;
-  const replay = previous?.slot === pending.slot;
+  const receiptKey = (pending.batchAttempt ? 'batchReceipt:' : 'receipt:') + pending.runId;
+  const previous = await store.get<{
+    slot: number;
+    batchAttempt?: string;
+    nowMs: number;
+    priorTat?: number;
+  }>(receiptKey);
+  if (previous && previous.batchAttempt === pending.batchAttempt && previous.slot > pending.slot)
+    return null;
+  const replay = previous?.slot === pending.slot && previous.batchAttempt === pending.batchAttempt;
   const nowMs = replay ? previous.nowMs : Date.now();
   const priorTat = replay ? previous.priorTat : await store.get<number>('tat');
   const { creatorMessageId, ...call } = pending.call;
@@ -191,6 +198,12 @@ export async function reserveRate(
     };
     if (!replay) await store.put('tat', decision.tatUs);
   }
-  if (!replay) await store.put(receiptKey, { slot: pending.slot, nowMs, priorTat });
+  if (!replay)
+    await store.put(receiptKey, {
+      slot: pending.slot,
+      batchAttempt: pending.batchAttempt,
+      nowMs,
+      priorTat,
+    });
   return result;
 }
