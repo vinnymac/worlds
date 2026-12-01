@@ -5,7 +5,7 @@ import type { Event } from '@workflow/world';
 import { eventIdToSlot, FIRST_EVENT_SLOT, slotToEventId } from '@workflow/world';
 import { Redis } from 'ioredis';
 import { decodeTime, ulid } from 'ulid';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, test, vi } from 'vitest';
 import {
   createEventsStorage,
   createHooksStorage,
@@ -943,6 +943,120 @@ describe('Storage (Redis integration)', () => {
       const byToken = await _hooks.getByToken('contested-token');
       expect(byToken.hookId).toBe('hook-owner');
       expect(byToken.runId).toBe(testRunId);
+    });
+
+    it('transfers a forced token and refuses a resume to the old owner', async () => {
+      await events.create(testRunId, {
+        eventType: 'hook_created',
+        correlationId: 'victim-hook',
+        eventData: { token: 'forced-token' },
+      });
+      const winner = await createRun({ workflowName: 'winner' });
+      const claimed = await events.create(winner.runId, {
+        eventType: 'hook_created',
+        correlationId: 'winner-hook',
+        eventData: { token: 'forced-token', force: true },
+      });
+
+      const from = {
+        runId: testRunId,
+        hookId: 'victim-hook',
+        workflowName: 'test-workflow',
+        deploymentId: 'deployment-123',
+      };
+      expect(claimed.hook?.claimedFrom).toMatchObject(from);
+      expect(claimed.event).toMatchObject({
+        eventType: 'hook_created',
+        eventData: { force: true, forceClaimedFrom: from },
+      });
+      expect(await _hooks.getByToken('forced-token')).toMatchObject({
+        runId: winner.runId,
+        hookId: 'winner-hook',
+        claimedFrom: from,
+      });
+      const victimLog = await events.list({ runId: testRunId });
+      expect(victimLog.data.at(-1)).toMatchObject({
+        eventType: 'hook_disposed',
+        correlationId: 'victim-hook',
+        eventData: {
+          token: 'forced-token',
+          forceClaimedBy: { runId: winner.runId, hookId: 'winner-hook' },
+        },
+      });
+      await expect(
+        events.create(testRunId, {
+          eventType: 'hook_received',
+          correlationId: 'victim-hook',
+          eventData: { token: 'forced-token', payload: ['late'] },
+        }),
+      ).rejects.toMatchObject({
+        name: 'HookForceClaimedError',
+        claimedByRunId: winner.runId,
+        claimedByHookId: 'winner-hook',
+      });
+    });
+
+    it('refuses a force claim against a live owner on spec seven', async () => {
+      const { run: victim } = await events.create(null, {
+        eventType: 'run_created',
+        specVersion: 7,
+        eventData: { deploymentId: 'old', workflowName: 'old-owner', input: [] },
+      });
+      if (!victim) throw new Error('Expected a run');
+      await events.create(victim.runId, {
+        eventType: 'hook_created',
+        correlationId: 'older-hook',
+        specVersion: 7,
+        eventData: { token: 'older-token' },
+      });
+      const result = await events.create(testRunId, {
+        eventType: 'hook_created',
+        correlationId: 'newer-hook',
+        eventData: { token: 'older-token', force: true },
+      });
+      expect(result.hook).toBeUndefined();
+      expect(result.event).toMatchObject({
+        eventType: 'hook_conflict',
+        eventData: {
+          token: 'older-token',
+          conflictingRunId: victim.runId,
+          forceRefusedReason: 'victim-spec-version',
+        },
+      });
+      expect(await _hooks.getByToken('older-token')).toHaveProperty('runId', victim.runId);
+      const victimLog = await events.list({ runId: victim.runId });
+      expect(victimLog.data.map((e) => e.eventType)).toEqual(['run_created', 'hook_created']);
+    });
+
+    it('refuses a delivery that loses the race to a disposal', async () => {
+      await events.create(testRunId, {
+        eventType: 'hook_created',
+        correlationId: 'raced-hook',
+        eventData: { token: 'raced-token' },
+      });
+      // The delivery's existence read passes, then the hook goes away before
+      // its commit: the commit itself must refuse.
+      const original = redis.get.bind(redis);
+      const spy = vi.spyOn(redis, 'get').mockImplementation(async (key) => {
+        const value = await original(key);
+        if (String(key).endsWith('hook:raced-hook')) {
+          spy.mockRestore();
+          await redis.del(String(key));
+        }
+        return value;
+      });
+      await expect(
+        events.create(testRunId, {
+          eventType: 'hook_received',
+          correlationId: 'raced-hook',
+          eventData: { token: 'raced-token', payload: ['late'] },
+        }),
+      ).rejects.toMatchObject({ name: 'HookNotFoundError' });
+      const log = await events.listByCorrelationId({
+        correlationId: 'raced-hook',
+        runId: testRunId,
+      });
+      expect(log.data.map((e) => e.eventType)).toEqual(['hook_created']);
     });
   });
 

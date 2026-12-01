@@ -53,6 +53,9 @@ function specVersionFor(env: Record<string, string | undefined>) {
 const capabilities: WorldCapabilities = {
   // run_created and the resilient run_started store the code on the run.
   dynamicWorkflowCode: true,
+  // The token transfer, the owner's disposal and the claimer's creation
+  // commit in one script; a delivery commits only while its hook exists.
+  hookForceClaim: true,
 };
 
 export interface RedisBullmqWorld extends World {
