@@ -88,6 +88,28 @@ describe('Storage (NATS JetStream integration)', () => {
     expect(rows.map((row) => row?.runId ?? null)).toEqual([run.runId, null, run.runId]);
     expect(rows[0]?.input).toBeUndefined();
   });
+  it('replays and tails event slots without delivering after unsubscribe', async () => {
+    const run = await createRun();
+    await world.events.create(run.runId, { eventType: 'run_started' });
+    const slots: (number | null)[] = [];
+    const received = new Promise<void>((resolve, reject) => {
+      const stop = world.events.subscribe!(
+        run.runId,
+        1,
+        (event) => {
+          slots.push(eventIdToSlot(event.eventId));
+          if (slots.length === 2) {
+            stop();
+            resolve();
+          }
+        },
+        { onError: reject },
+      );
+    });
+    await world.events.create(run.runId, { eventType: 'run_cancelled' });
+    await received;
+    expect(slots).toEqual([2, 3]);
+  });
   it('wakes a terminal status reader and respects an empty timeout', async () => {
     const run = await createRun();
     expect((await world.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 0 })).status).toBe(
