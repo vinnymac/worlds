@@ -396,6 +396,7 @@ function hookFromDoc(data: FirebaseFirestore.DocumentData): Hook {
       createdAt: fromFirestoreTimestamp(data.createdAt) || new Date(),
       metadata: deserializeNestedArrays(data.metadata),
       isSystem: data.isSystem,
+      tokenRetentionUntil: fromFirestoreTimestamp(data.tokenRetentionUntil),
       claimedFrom: data.claimedFrom,
     }),
   );
@@ -492,12 +493,63 @@ function runPurgeUpdates(startHook: unknown, purgedAt: Date): Record<string, unk
   return updates;
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The longest hook token retention this world accepts, in milliseconds. */
+function readHookRetentionLimitMs(): number {
+  const raw = process.env.WORKFLOW_FIRESTORE_HOOK_RETENTION_LIMIT_DAYS;
+  if (raw === undefined || raw.trim() === '') return 30 * DAY_MS;
+  const days = Number(raw);
+  if (!Number.isFinite(days) || days <= 0) {
+    throw new WorkflowWorldError(
+      'WORKFLOW_FIRESTORE_HOOK_RETENTION_LIMIT_DAYS must be a positive number',
+      { status: 500 },
+    );
+  }
+  return days * DAY_MS;
+}
+
+/** Whether a token retention still runs at `now`. */
+function retentionActive(until: unknown, now: number): boolean {
+  const at = fromFirestoreTimestamp(until);
+  return at !== undefined && at.getTime() > now;
+}
+
 export function createStorage(
   config: FirestoreStorageConfig,
 ): Storage & { resumePendingPurges(): Promise<number> } {
   const { firestore } = config;
   const ulid = monotonicFactory();
   const maxEventsPerRun = resolveMaxEventsPerRun(config.maxEventsPerRun);
+  const hookRetentionLimitMs = readHookRetentionLimitMs();
+
+  /** Parse a requested token retention; it must be a date within the world limit. */
+  function parseTokenRetention(raw: unknown): Date | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    const until = raw instanceof Date ? raw : new Date(String(raw));
+    if (Number.isNaN(until.getTime())) {
+      throw new WorkflowWorldError('Hook tokenRetentionUntil is not a valid date', { status: 400 });
+    }
+    if (until.getTime() > Date.now() + hookRetentionLimitMs) {
+      throw new WorkflowWorldError(
+        `Hook minimum retention cannot exceed ${hookRetentionLimitMs / DAY_MS} days in the Firestore World.`,
+        { status: 400 },
+      );
+    }
+    return until;
+  }
+
+  /**
+   * A hook is readable while its owner runs or its retention still runs. A
+   * retention-ended hook of a finished run is a leftover awaiting reclaim.
+   */
+  async function hookAvailable(data: FirebaseFirestore.DocumentData): Promise<boolean> {
+    if (data.tokenRetentionUntil === undefined || data.tokenRetentionUntil === null) return true;
+    if (retentionActive(data.tokenRetentionUntil, Date.now())) return true;
+    const owner = await firestore.collection('workflow_runs').doc(String(data.runId)).get();
+    if (!owner.exists) return false;
+    return !isTerminalWorkflowRunStatus(String((owner.data() as { status: unknown }).status));
+  }
 
   /**
    * Internal helper to get a run from Firestore.
@@ -541,7 +593,7 @@ export function createStorage(
    * Firestore limits batches to 500 operations and each hook costs two
    * deletes (entity + token index), so deletes are chunked.
    */
-  async function cleanupHooksAndWaits(runId: string): Promise<void> {
+  async function cleanupHooksAndWaits(runId: string, keepRetained = false): Promise<void> {
     const runRef = firestore.collection('workflow_runs').doc(runId);
     const [hooksSnapshot, waitsSnapshot] = await Promise.all([
       runRef.collection('hooks').get(),
@@ -549,7 +601,9 @@ export function createStorage(
     ]);
 
     const refs: FirebaseFirestore.DocumentReference[] = [];
+    const now = Date.now();
     for (const doc of hooksSnapshot.docs) {
+      if (keepRetained && retentionActive(doc.data().tokenRetentionUntil, now)) continue;
       refs.push(doc.ref);
       const token = doc.data().token;
       if (typeof token === 'string' && token.length > 0) {
@@ -1210,7 +1264,7 @@ export function createStorage(
 
         // Cleanup hooks and waits when run reaches terminal state
         if (isRunTerminalEvent && !txResult.unchangedRun) {
-          await cleanupHooksAndWaits(effectiveRunId);
+          await cleanupHooksAndWaits(effectiveRunId, true);
           if (txResult.purged) await purgeRunData(effectiveRunId);
         }
 
@@ -1575,10 +1629,12 @@ export function createStorage(
           metadata?: unknown;
           isSystem?: boolean;
           force?: boolean;
+          tokenRetentionUntil?: unknown;
         };
         if (!hookData.token) {
           debug('[hook_created] Missing token in eventData');
         }
+        const tokenRetentionUntil = parseTokenRetention(hookData.tokenRetentionUntil);
         const hookRef = runRef.collection('hooks').doc(correlationId);
         const tokenRef = firestore.collection('hooks_by_token').doc(hookData.token);
 
@@ -1698,6 +1754,7 @@ export function createStorage(
             metadata: serializeNestedArrays(hookData.metadata),
             claimedFrom,
             ...(hookData.isSystem !== undefined ? { isSystem: hookData.isSystem } : {}),
+            ...(tokenRetentionUntil !== undefined ? { tokenRetentionUntil } : {}),
           };
           tx.create(eventRef, record);
           tx.set(hookRef, hookDoc);
@@ -1736,7 +1793,14 @@ export function createStorage(
               const ownerStatus = ownerSnap.exists
                 ? String((ownerSnap.data() as FirebaseFirestore.DocumentData).status)
                 : undefined;
-              if (ownerStatus !== undefined && isTerminalWorkflowRunStatus(ownerStatus)) {
+              if (
+                ownerStatus !== undefined &&
+                isTerminalWorkflowRunStatus(ownerStatus) &&
+                !retentionActive(
+                  (tokenSnap.data() as FirebaseFirestore.DocumentData).tokenRetentionUntil,
+                  Date.now(),
+                )
+              ) {
                 staleOwnerHook = ownerRunRef.collection('hooks').doc(String(owner.hookId));
               }
             }
@@ -1796,6 +1860,7 @@ export function createStorage(
             createdAt: now,
             metadata: serializeNestedArrays(hookData.metadata),
             ...(hookData.isSystem !== undefined ? { isSystem: hookData.isSystem } : {}),
+            ...(tokenRetentionUntil !== undefined ? { tokenRetentionUntil } : {}),
           };
           tx.create(eventRef, record);
           if (staleOwnerHook) tx.delete(staleOwnerHook);
@@ -1887,6 +1952,16 @@ export function createStorage(
                 ),
               };
             }
+          }
+          // A retained hook outlives its run but takes no deliveries.
+          const ownRun = await tx.get(runRef);
+          const ownStatus = ownRun.exists
+            ? String((ownRun.data() as FirebaseFirestore.DocumentData).status)
+            : undefined;
+          if (ownStatus !== undefined && isTerminalWorkflowRunStatus(ownStatus)) {
+            throw new RunExpiredError(
+              `Workflow run "${effectiveRunId}" is already in terminal state "${ownStatus}"`,
+            );
           }
           // Hooks live in per-run subcollections; match postgres semantics
           // (global lookup by hookId) with a collection-group query.
@@ -2368,6 +2443,7 @@ export function createStorage(
           }
 
           const doc = hooksQuery.docs[0];
+          if (!(await hookAvailable(doc.data()))) throw new HookNotFoundError(hookId);
           const parsed = hookFromDoc(doc.data());
           const resolveData = params?.resolveData ?? 'all';
           return filterHookData(parsed, resolveData);
@@ -2381,7 +2457,7 @@ export function createStorage(
       async getByToken(token: string, params?: GetHookParams) {
         const doc = await firestore.collection('hooks_by_token').doc(token).get();
 
-        if (!doc.exists) {
+        if (!doc.exists || !(await hookAvailable(doc.data() as FirebaseFirestore.DocumentData))) {
           // Typed error: core's documented resume-or-start pattern matches
           // this by name via HookNotFoundError.is().
           throw new HookNotFoundError(token);
@@ -2425,11 +2501,11 @@ export function createStorage(
         const values = all.slice(0, limit);
         const hasMore = all.length > limit;
 
+        const availability = await Promise.all(values.map((doc) => hookAvailable(doc.data())));
         return {
-          data: values.map((doc) => {
-            const parsed = hookFromDoc(doc.data());
-            return filterHookData(parsed, params?.resolveData ?? 'all');
-          }),
+          data: values
+            .filter((_, i) => availability[i])
+            .map((doc) => filterHookData(hookFromDoc(doc.data()), params?.resolveData ?? 'all')),
           cursor: values.at(-1)?.id ?? null,
           hasMore,
         };

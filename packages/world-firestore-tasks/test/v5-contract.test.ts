@@ -13,7 +13,7 @@ import {
   RETENTION_ATTRIBUTE,
   RETENTION_ZERO,
 } from '@workflow/world';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, test, vi } from 'vitest';
 import { createStorage } from '../src/storage.js';
 import { createStreamer } from '../src/streamer.js';
 import { FIRESTORE_EMULATOR_IMAGE } from './emulator-image.js';
@@ -484,6 +484,115 @@ describe('stable v5 contract (Firestore integration)', () => {
       expect((await fresh.steps.get(run.runId, 'partial-205')).input).toBeUndefined();
       expect((await streamer.streams.getChunks(run.runId, 'out')).data).toHaveLength(0);
     }, 120_000);
+  });
+
+  describe('hookRetention', () => {
+    const HOUR = 60 * 60 * 1000;
+    async function startRun(): Promise<WorkflowRun> {
+      const run = await createRun(undefined, `hr-${seq}`);
+      await storage.events.create(run.runId, { eventType: 'run_started' });
+      return run;
+    }
+    const createHook = (runId: string, hookId: string, token: string, until?: Date) =>
+      storage.events.create(runId, {
+        eventType: 'hook_created',
+        correlationId: hookId,
+        eventData: { token, ...(until && { tokenRetentionUntil: until }) },
+      });
+    const finish = (runId: string) =>
+      storage.events.create(runId, { eventType: 'run_completed', eventData: { output: [] } });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('keeps a retained hook readable after the run ends and holds its token', async () => {
+      const owner = await startRun();
+      const other = await startRun();
+      const token = `hr-held-${seq}`;
+      const until = new Date(Date.now() + HOUR);
+      await createHook(owner.runId, `hook_o_${seq}`, token, until);
+      await finish(owner.runId);
+
+      const kept = await storage.hooks.getByToken(token);
+      expect(kept.runId).toBe(owner.runId);
+      expect(kept.tokenRetentionUntil?.getTime()).toBe(until.getTime());
+      expect((await storage.hooks.list({ runId: owner.runId })).data).toHaveLength(1);
+      await expect(
+        storage.events.create(owner.runId, {
+          eventType: 'hook_received',
+          correlationId: `hook_o_${seq}`,
+          eventData: { token, payload: new Uint8Array([1]) },
+        }),
+      ).rejects.toThrow();
+
+      const refused = await createHook(other.runId, `hook_x_${seq}`, token);
+      expect(refused.event?.eventType).toBe('hook_conflict');
+    });
+
+    it('releases a retained token once the retention passes', async () => {
+      const owner = await startRun();
+      const next = await startRun();
+      const token = `hr-passed-${seq}`;
+      await createHook(owner.runId, `hook_o_${seq}`, token, new Date(Date.now() + HOUR));
+      await finish(owner.runId);
+
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 2 * HOUR });
+      await expect(storage.hooks.getByToken(token)).rejects.toThrow();
+      await expect(storage.hooks.get(`hook_o_${seq}`)).rejects.toThrow();
+      expect((await storage.hooks.list({ runId: owner.runId })).data).toHaveLength(0);
+      const claimed = await createHook(next.runId, `hook_n_${seq}`, token);
+      expect(claimed.event?.eventType).toBe('hook_created');
+      expect((await storage.hooks.getByToken(token)).runId).toBe(next.runId);
+    });
+
+    it('frees the token at once when a retained hook is disposed', async () => {
+      const owner = await startRun();
+      const next = await startRun();
+      const token = `hr-disposed-${seq}`;
+      await createHook(owner.runId, `hook_o_${seq}`, token, new Date(Date.now() + HOUR));
+      await storage.events.create(owner.runId, {
+        eventType: 'hook_disposed',
+        correlationId: `hook_o_${seq}`,
+      });
+      const claimed = await createHook(next.runId, `hook_n_${seq}`, token);
+      expect(claimed.event?.eventType).toBe('hook_created');
+    });
+
+    it('drops an unretained hook when its run ends', async () => {
+      const owner = await startRun();
+      const token = `hr-plain-${seq}`;
+      await createHook(owner.runId, `hook_o_${seq}`, token);
+      await finish(owner.runId);
+      await expect(storage.hooks.getByToken(token)).rejects.toThrow();
+    });
+
+    it('refuses a retention beyond the world limit', async () => {
+      const owner = await startRun();
+      await expect(
+        createHook(
+          owner.runId,
+          `hook_o_${seq}`,
+          `hr-long-${seq}`,
+          new Date(Date.now() + 31 * 24 * HOUR),
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+    });
+
+    it('lets a forced claim take a retained hook of a finished run', async () => {
+      const owner = await startRun();
+      const claimer = await startRun();
+      const token = `hr-force-${seq}`;
+      await createHook(owner.runId, `hook_o_${seq}`, token, new Date(Date.now() + HOUR));
+      await finish(owner.runId);
+      const taken = await storage.events.create(claimer.runId, {
+        eventType: 'hook_created',
+        correlationId: `hook_c_${seq}`,
+        eventData: { token, force: true },
+      });
+      expect(taken.hook?.claimedFrom?.runId).toBe(owner.runId);
+      expect((await storage.hooks.getByToken(token)).runId).toBe(claimer.runId);
+    });
   });
 
   describe('hookForceClaim', () => {
