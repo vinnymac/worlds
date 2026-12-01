@@ -213,6 +213,7 @@ export function createAzureWorld(
     },
 
     queue: queue.queue,
+    queueAuthMode: queue.queueAuthMode,
     createQueueHandler: queue.createQueueHandler,
     getDeploymentId: queue.getDeploymentId,
 
