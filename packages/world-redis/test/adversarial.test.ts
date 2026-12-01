@@ -267,13 +267,14 @@ describe('adversarial v5 surfaces (Redis integration)', () => {
         eventData: { attackerCopy: placeholder },
       });
       // Orphan log with no run entity: slot 1 is allowed (upstream parity).
-      const committedId = (await (
-        redis as Redis & { wfAppendEvent: (...a: string[]) => Promise<string> }
+      const [committedId] = await (
+        redis as Redis & { wfAppendEvent: (...a: string[]) => Promise<[string, number]> }
       ).wfAppendEvent(
         indexKeyOf(runId),
         '__unused__',
         runKeyOf(runId),
         '__unused__',
+        `${keyPrefix}hook_resumes:${runId}`,
         `${keyPrefix}in_band:${runId}`,
         `${keyPrefix}events:stream:${runId}`,
         `${keyPrefix}run_expired:${runId}`,
@@ -289,7 +290,10 @@ describe('adversarial v5 surfaces (Redis integration)', () => {
         '',
         '',
         '',
-      )) as string;
+        '',
+        '',
+        '',
+      );
       const stored = JSON.parse((await redis.get(`${keyPrefix}event:${runId}:${committedId}`))!);
       expect(stored.eventData.attackerCopy).toBe(committedId);
     });
