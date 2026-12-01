@@ -26,6 +26,7 @@ export const MIGRATION_FILES = [
   '0012_event_timestamp_precision.sql',
   '0013_stream_write_locks.sql',
   '0014_snapshots.sql',
+  '0015_rate_limits.sql',
 ];
 
 /**

@@ -1,3 +1,4 @@
+import { decideRateWrite } from './rate-limits.js';
 import { capabilities } from './capabilities.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
@@ -16,6 +17,8 @@ import type {
   BulkCancelWorkflowRunResult,
   DeleteRunDataResult,
   CreateEventParams,
+  BatchEventItemResult,
+  BatchEventRequest,
   CreateEventRequest,
   Event,
   EventResult,
@@ -48,6 +51,7 @@ import {
   DeleteRunsDataRequestSchema,
   encodeSnapshotEnvelope,
   EventSchema,
+  CreateEventSchema,
   entityResolveData,
   eventIdToSlot,
   FIRST_EVENT_SLOT,
@@ -63,6 +67,7 @@ import {
   mintedSpecVersion,
   purgesUserDataOnFinish,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  SPEC_VERSION_RATE_LIMITS,
   IN_BAND_SEQ_AT_RUN_CREATION,
   START_HOOK_ADMISSION_REJECTED_CODE,
   START_HOOK_CANDIDATE_MAX_AGE_MS,
@@ -127,6 +132,7 @@ const DEFAULT_MAX_EVENTS_PER_RUN = 25_000;
 const SLOT_INSERT_TRANSACTION = { isolationLevel: 'read committed' } as const;
 
 export interface EventsStorageOptions {
+  rateLimitScope?: string;
   /** Per-run event ceiling returned as `EventResult.maxEvents`. Defaults to
    * `WORKFLOW_MAX_EVENTS` when positive, else {@link DEFAULT_MAX_EVENTS_PER_RUN}. */
   maxEventsPerRun?: number;
@@ -322,7 +328,7 @@ async function insertEventRow(
  * `hasMore` marks the report as a lower bound; it is advisory either way.
  */
 async function reportSkippedSlots(
-  db: Drizzle,
+  db: DrizzleOrTx,
   runId: string,
   committedEventId: string,
   askedFor: number,
@@ -1177,10 +1183,10 @@ export function createEventsStorage(
     // specVersion is always sent by the runtime; the fallback is the same
     // minted value the world declares, so an env-pinned world (see
     // WORKFLOW_SEALED_LOG) never stamps a run above what it advertises.
-    const effectiveSpecVersion: number =
+    let effectiveSpecVersion: number =
       data.specVersion ?? mintedSpecVersion(process.env, capabilities);
-    if (effectiveSpecVersion > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
-      throw new RunNotSupportedError(effectiveSpecVersion, SPEC_VERSION_SINGLE_ORCHESTRATOR);
+    if (effectiveSpecVersion > SPEC_VERSION_RATE_LIMITS) {
+      throw new RunNotSupportedError(effectiveSpecVersion, SPEC_VERSION_RATE_LIMITS);
     }
     if (
       (data.eventType === 'run_created' || data.eventType === 'run_started') &&
@@ -1301,10 +1307,19 @@ export function createEventsStorage(
     // ============================================================
     // VERSION COMPATIBILITY
     // ============================================================
+    const rateRequest = data.eventType === 'rate_created' || data.eventType === 'rate_acquired';
+    if (
+      rateRequest &&
+      (!params?.inBand || !fence || (currentRun?.specVersion ?? 0) < SPEC_VERSION_RATE_LIMITS)
+    ) {
+      throw new WorkflowWorldError('Rate events require an in-band write on a spec 10 run', {
+        status: 400,
+      });
+    }
     if (currentRun) {
       const runSpecVersion = currentRun.specVersion;
-      if (runSpecVersion !== null && runSpecVersion > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
-        throw new RunNotSupportedError(runSpecVersion, SPEC_VERSION_SINGLE_ORCHESTRATOR);
+      if (runSpecVersion !== null && runSpecVersion > SPEC_VERSION_RATE_LIMITS) {
+        throw new RunNotSupportedError(runSpecVersion, SPEC_VERSION_RATE_LIMITS);
       }
       if (isLegacySpecVersion(currentRun.specVersion ?? undefined)) {
         return handleLegacyEvent(
@@ -1324,6 +1339,9 @@ export function createEventsStorage(
 
     // Lazy step start: a step_started carrying step-creation data may arrive
     // with no prior step_created; it creates the step on the fly.
+    if (data.specVersion === undefined && currentRun?.specVersion != null) {
+      effectiveSpecVersion = currentRun.specVersion;
+    }
     const runSpecVersion = currentRun?.specVersion ?? effectiveSpecVersion;
     if (
       data.eventType === 'wait_completed' &&
@@ -1620,6 +1638,23 @@ export function createEventsStorage(
       }
       eventId = inserted.eventId;
       return compact(inserted);
+    }
+
+    if (data.eventType === 'rate_created' || data.eventType === 'rate_acquired') {
+      const request = data;
+      value = await transact(async (tx) => {
+        await lockRun(tx);
+        const committed = await decideRateWrite(
+          tx,
+          options.rateLimitScope ?? 'workflow',
+          effectiveRunId,
+          request,
+          params?.occurredAt ?? now,
+        );
+        eventType = committed.eventType;
+        storedEventData = committed.eventData;
+        return appendInTransaction(tx);
+      });
     }
 
     if (data.eventType === 'run_started') {
@@ -2514,11 +2549,37 @@ export function createEventsStorage(
     return { seq, seqInBand: row.seqInBand ?? IN_BAND_SEQ_AT_RUN_CREATION };
   }
 
+  async function lockFence(tx: Transaction, runId: string, expected: number) {
+    const fences = schema.inBandFences;
+    // The fence precedes entity locks. Out-of-band writes never take it.
+    await tx
+      .insert(fences)
+      .values({ runId, seqInBand: IN_BAND_SEQ_AT_RUN_CREATION })
+      .onDuplicateKeyUpdate({ set: { runId: sql`${fences.runId}` } });
+    const [row] = await tx
+      .select({ seqInBand: fences.seqInBand })
+      .from(fences)
+      .where(eq(fences.runId, runId))
+      .for('update');
+    if (!row) throw new Error(`Missing fence for run "${runId}"`);
+    const snapshot = await readSnapshot(tx, runId);
+    if (row.seqInBand !== expected) {
+      throw new InBandSupersededError(
+        `The in-band writer for run "${runId}" was superseded`,
+        snapshot,
+      );
+    }
+    return snapshot;
+  }
+
   const create = async (
     runId: string | null,
     data: RunCreatedEventRequest | CreateEventRequest,
     params?: CreateEventParams,
   ): Promise<EventResult> => {
+    if (String(data.eventType) === 'rate_failed') {
+      throw new WorkflowWorldError('Only the World can write rate_failed', { status: 400 });
+    }
     if (!params?.inBand || data.eventType === 'run_created')
       return createInternal(runId, data, params);
     const expected = params.expectedSeqInBand;
@@ -2560,24 +2621,7 @@ export function createEventsStorage(
     const fences = schema.inBandFences;
     let purge = false;
     const result = await drizzle.transaction(async (tx) => {
-      // The fence precedes entity locks. Out-of-band writes never take it.
-      await tx
-        .insert(fences)
-        .values({ runId, seqInBand: IN_BAND_SEQ_AT_RUN_CREATION })
-        .onDuplicateKeyUpdate({ set: { runId: sql`${fences.runId}` } });
-      const [row] = await tx
-        .select({ seqInBand: fences.seqInBand })
-        .from(fences)
-        .where(eq(fences.runId, runId))
-        .for('update');
-      if (!row) throw new Error(`Missing fence for run "${runId}"`);
-      const snapshot = await readSnapshot(tx, runId);
-      if (row.seqInBand !== expected) {
-        throw new InBandSupersededError(
-          `The in-band writer for run "${runId}" was superseded`,
-          snapshot,
-        );
-      }
+      const snapshot = await lockFence(tx, runId, expected);
       if (!snapshot && data.eventType !== 'run_started') throw new WorkflowRunNotFoundError(runId);
       const state = { tx, allocated: 0, purge: false };
       const response = await createInternal(runId, data, params, state);
@@ -2589,6 +2633,163 @@ export function createEventsStorage(
           .where(eq(fences.runId, runId));
       }
       return { ...response, allocated: state.allocated };
+    }, SLOT_INSERT_TRANSACTION);
+    if (purge) await purgeFinishedRun(drizzle, runId);
+    return result;
+  };
+
+  const createBatch: NonNullable<Storage['events']['createBatch']> = async (
+    runId,
+    requests,
+    params,
+  ) => {
+    const expected = params?.expectedSeqInBand;
+    const eventCount = params?.eventCount;
+    if (
+      params?.inBand &&
+      (expected === undefined ||
+        !Number.isSafeInteger(expected) ||
+        expected < 0 ||
+        eventCount === undefined ||
+        !Number.isSafeInteger(eventCount) ||
+        eventCount < 0)
+    ) {
+      throw new WorkflowWorldError(
+        'An in-band batch requires the expected sequence and event count',
+        { status: 400 },
+      );
+    }
+    if (requests.length > 100)
+      throw new WorkflowWorldError('Event batches support up to 100 items', { status: 400 });
+    const groups: BatchEventRequest[][] = [];
+    const seen = new Set<string>();
+    let startedRates = false;
+    for (const request of requests) {
+      const { event } = request;
+      if (
+        !CreateEventSchema.safeParse(event).success ||
+        [
+          'run_created',
+          'run_started',
+          'run_cancelled',
+          'hook_created',
+          'hook_disposed',
+          'attr_set',
+        ].includes(event.eventType)
+      ) {
+        throw new WorkflowWorldError(`Unsupported batch event "${event.eventType}"`, {
+          status: 400,
+        });
+      }
+      if (event.eventType === 'step_started' && event.eventData?.input !== undefined) {
+        throw new WorkflowWorldError('A batch step start cannot carry step input', { status: 400 });
+      }
+      const isRate = event.eventType === 'rate_created' || event.eventType === 'rate_acquired';
+      if (startedRates && !isRate)
+        throw new WorkflowWorldError('Rate events must end the batch', { status: 400 });
+      startedRates ||= isRate;
+
+      const key = event.correlationId ?? '';
+      if (seen.has(key)) {
+        const prior = groups.at(-1);
+        const first = prior?.[0].event;
+        if (
+          prior?.length === 1 &&
+          first?.eventType === 'step_created' &&
+          event.eventType === 'step_started' &&
+          first.correlationId === event.correlationId
+        ) {
+          prior.push(request);
+          continue;
+        }
+        throw new WorkflowWorldError('A batch cannot update one entity twice', { status: 400 });
+      }
+      seen.add(key);
+      groups.push([request]);
+    }
+
+    let purge = false;
+    const result = await drizzle.transaction(async (tx) => {
+      if (params?.inBand && expected !== undefined) await lockFence(tx, runId, expected);
+      const [run] = await tx
+        .select({ runId: schema.runs.runId })
+        .from(schema.runs)
+        .where(eq(schema.runs.runId, runId))
+        .for('update');
+      if (!run) throw new WorkflowRunNotFoundError(runId);
+      await lockSlotMarker(tx, runId);
+      const results: BatchEventItemResult[] = [];
+      let allocated = 0;
+      for (const group of groups) {
+        try {
+          const committed = await tx.transaction(async (savepoint) => {
+            const state = { tx: savepoint, allocated: 0, purge: false };
+            const entries: BatchEventItemResult[] = [];
+            for (const { event, occurredAt, stepCreatedAt, computeInstanceId } of group) {
+              const response = await createInternal(
+                runId,
+                event,
+                {
+                  resolveData: params?.resolveData,
+                  inBand: params?.inBand,
+                  requestId: params?.requestId,
+                  occurredAt,
+                  stepCreatedAt,
+                  computeInstanceId,
+                },
+                state,
+              );
+              if (!response.event) throw new EntityConflictError('Batch event did not append');
+              entries.push({
+                status: 200,
+                event: response.event,
+                step: response.step,
+                run: response.run,
+                wait: response.wait,
+              });
+            }
+            return { entries, allocated: state.allocated, purge: state.purge };
+          });
+          results.push(...committed.entries);
+          allocated += committed.allocated;
+          purge ||= committed.purge;
+        } catch (error: unknown) {
+          if (!(error instanceof Error)) throw error;
+          const defaults: Readonly<Record<string, number>> = {
+            AttributeValidationError: 400,
+            EntityConflictError: 409,
+            HookNotFoundError: 404,
+            RunNotSupportedError: 400,
+            TooEarlyError: 425,
+            WorkflowRunNotFoundError: 404,
+          };
+          const worldError = WorkflowWorldError.is(error) ? error : undefined;
+          const status = worldError?.status ?? defaults[error.name];
+          if (status === undefined || status >= 500) throw error;
+          const code =
+            worldError?.code ?? (error.name === 'EntityConflictError' ? 'conflict' : error.name);
+          for (const _ of group) results.push({ status, message: error.message, error: code });
+        }
+      }
+      if (params?.inBand && expected !== undefined && allocated > 0) {
+        const fences = schema.inBandFences;
+        await tx
+          .update(fences)
+          .set({ seqInBand: expected + allocated })
+          .where(eq(fences.runId, runId));
+      }
+      const first = results.find(({ event }) => event)?.event;
+      const report =
+        params?.inBand && eventCount !== undefined && first
+          ? await reportSkippedSlots(
+              tx,
+              runId,
+              first.eventId,
+              eventCount,
+              params.resolveData ?? 'all',
+            )
+          : undefined;
+      return { results, allocated, ...report };
     }, SLOT_INSERT_TRANSACTION);
     if (purge) await purgeFinishedRun(drizzle, runId);
     return result;
@@ -2614,6 +2815,7 @@ export function createEventsStorage(
 
   return {
     create: create as Storage['events']['create'],
+    createBatch,
     subscribe(runId, afterSlot, onEvent, options) {
       let active = true;
       let timer: ReturnType<typeof setTimeout> | undefined;

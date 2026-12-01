@@ -1,11 +1,7 @@
 import { capabilities } from './capabilities.js';
 import type { HealthCheckable } from '@fantasticfour/shared';
 import type { World } from '@workflow/world';
-import {
-  mintedSpecVersion,
-  reenqueueActiveRuns,
-  SPEC_VERSION_SINGLE_ORCHESTRATOR,
-} from '@workflow/world';
+import { mintedSpecVersion, reenqueueActiveRuns, SPEC_VERSION_RATE_LIMITS } from '@workflow/world';
 import { drizzle } from 'drizzle-orm/mysql2';
 import { Redis } from 'ioredis';
 import mysql from 'mysql2/promise';
@@ -36,7 +32,7 @@ export function createWorld(
   },
 ): MysqlRedisWorld {
   const requestedSpec = Number(process.env.WORKFLOW_SPEC_VERSION);
-  if (Number.isInteger(requestedSpec) && requestedSpec > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+  if (Number.isInteger(requestedSpec) && requestedSpec > SPEC_VERSION_RATE_LIMITS) {
     throw new Error(`MySQL + Redis World cannot mint Workflow spec ${requestedSpec}`);
   }
 

@@ -121,9 +121,9 @@ the workers. Runs already using slot-numbered events can continue on the shared
 queue. Drain active runs with legacy ULID event IDs on their previous release
 before switching shared workers to v5.
 
-The world mints spec 9 by default. Keep `WORKFLOW_SPEC_VERSION=8` until all
-workers have upgraded. Once a spec 9 run exists, every worker that handles it
-must support spec 9. Run data can be cleared on finish with
+The world mints spec 10 by default. Keep `WORKFLOW_SPEC_VERSION=8` until all
+workers have upgraded. Once a spec 9 or 10 run exists, every worker that handles it
+must support that spec. Run data can be cleared on finish with
 `experimental_retention: 0`, or after finish through `runs.deleteDataMany()`.
 Run history retains its IDs, statuses, timestamps and attributes. Dynamic
 workflow code is stored inline. Cross-process queue deliveries require the
@@ -133,3 +133,8 @@ and application. In a single process, the world generates that key in memory.
 Atomic start Hooks are admitted in the same transaction as the run. Both
 the direct start and the queue delivery reuse the same decision for a
 candidate. Deploy the schema migrations before enabling the new workers.
+
+Spec 10 supports experimental rate limits in single writes and event batches.
+Reservations on a key are shared by workers using the same SQL store and job prefix.
+Event feeds tail the committed log. Stream write sessions persist each group
+before advancing, and QuickJS snapshots store the bytes with their metadata.
