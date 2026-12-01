@@ -3,6 +3,7 @@ import { capabilities } from './capabilities.js';
 import { mintedSpecVersion } from '@workflow/world';
 import { Redis } from 'ioredis';
 import type { RedisWorldConfig } from './config.js';
+import { createEventFeed, type EventFeed } from './event-feed.js';
 import { createQueue, type QueueStats } from './queue.js';
 import {
   createEventsStorage,
@@ -16,9 +17,10 @@ function createStorage(
   redis: Redis,
   keyPrefix: string,
   specVersion: number,
-  maxEventsPerRun?: number,
+  maxEventsPerRun: number | undefined,
+  feed: EventFeed,
 ): Storage {
-  const config = { redis, keyPrefix, maxEventsPerRun, specVersion };
+  const config = { redis, keyPrefix, maxEventsPerRun, specVersion, feed };
   return {
     runs: createRunsStorage(config),
     events: createEventsStorage(config),
@@ -60,7 +62,8 @@ export function createWorld(
   const specVersion = mintedSpecVersion(process.env, capabilities);
   const keyPrefix = config.keyPrefix || 'workflow:';
 
-  const storage = createStorage(redis, keyPrefix, specVersion, config.maxEventsPerRun);
+  const feed = createEventFeed(redis);
+  const storage = createStorage(redis, keyPrefix, specVersion, config.maxEventsPerRun, feed);
   const streamer = createStreamer({ redis, keyPrefix });
 
   const queue = createQueue(redis, config);
@@ -79,6 +82,7 @@ export function createWorld(
     async close() {
       await queue.stop();
       await streamer.closeStreamer();
+      await feed.close();
       try {
         await redis.quit();
       } catch {

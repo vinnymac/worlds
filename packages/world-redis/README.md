@@ -92,6 +92,12 @@ Not declared: `hookResumeDedup`, `rateLimits`, `maxConcurrency`.
 Every entity change commits in one Lua script together with its event, so a
 run or step never changes state without the matching event in the log.
 
+`events.subscribe` pushes a run's new events to the runtime. The append script
+publishes each committed slot on the run's channel; one shared subscriber
+connection wakes the listeners, which read the new slots from the index. A
+dropped subscriber connection ends every subscription through `onError`, and
+the runtime falls back to polling.
+
 ## Data Retention
 
 A run started with `retention: 0` (the `$retention` attribute set to `"0"`)
