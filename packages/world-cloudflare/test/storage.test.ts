@@ -63,6 +63,25 @@ describe('Storage (Cloudflare Durable Objects integration)', () => {
     return result.run!;
   }
 
+  it('atomically replaces snapshot bytes and metadata and purges them with the run', async () => {
+    const run = await createRun({ deploymentId: 'snap', workflowName: 'snap', input: [] });
+    const snapshots = storage.experimental_snapshots!;
+    const metadata = { createdAt: new Date(), eventsCursor: null, eventCount: 1 };
+    const data = new Uint8Array(1_100_000).fill(42);
+    await snapshots.save(run.runId, data, metadata);
+    const restored = await snapshots.load(run.runId);
+    expect(restored?.metadata).toEqual(metadata);
+    expect(Buffer.from(restored!.data).equals(data)).toBe(true);
+    const newer = { ...metadata, eventCount: 2 };
+    await snapshots.save(run.runId, new Uint8Array([9]), newer);
+    expect(await snapshots.load(run.runId)).toEqual({ data: new Uint8Array([9]), metadata: newer });
+    await storage.events.create(run.runId, { eventType: 'run_cancelled' });
+    await storage.runs.deleteDataMany!({ runIds: [run.runId] });
+    expect(await snapshots.load(run.runId)).toBeNull();
+    await snapshots.delete(run.runId);
+    await expect(snapshots.save(run.runId, data, metadata)).rejects.toThrow();
+  });
+
   it('purges user payloads at finish and refuses a late step result', async () => {
     const { run } = await storage.events.create(null, {
       eventType: 'run_created',

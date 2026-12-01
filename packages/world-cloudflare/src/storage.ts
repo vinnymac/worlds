@@ -38,6 +38,8 @@ import type {
 } from '@workflow/world';
 import {
   AttributeValidationError,
+  encodeSnapshotEnvelope,
+  decodeSnapshotEnvelope,
   DeleteRunsDataRequestSchema,
   type DeleteRunDataResult,
   type DeleteRunsDataRequest,
@@ -68,6 +70,9 @@ function resolveEvent(event: Event, mode: EventsResolveData): Event {
 }
 
 export interface WorkflowRunDOStub {
+  saveSnapshot(bytes: Uint8Array): Promise<void>;
+  loadSnapshot(): Promise<Uint8Array | null>;
+  deleteSnapshot(): Promise<void>;
   getHookPointer(): Promise<HookPointer | undefined | null>;
   setHookPointer(pointer: HookPointer): Promise<void>;
   releaseHookPointer(runId: string, token: string): Promise<void>;
@@ -298,6 +303,15 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
   };
 
   return {
+    experimental_snapshots: {
+      save: (runId, data, metadata) =>
+        getRunDO(runId).saveSnapshot(encodeSnapshotEnvelope(metadata, data)),
+      async load(runId) {
+        const bytes = await getRunDO(runId).loadSnapshot();
+        return bytes ? decodeSnapshotEnvelope(bytes) : null;
+      },
+      delete: (runId) => getRunDO(runId).deleteSnapshot(),
+    },
     runs: {
       get: runsGet,
 
