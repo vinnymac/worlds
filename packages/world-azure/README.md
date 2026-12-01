@@ -151,11 +151,21 @@ Declared capabilities:
   rival is refused while it holds, and may take the token once the candidate is
   older than the admission bound.
 
+- `inBandFence` (spec 9): a `fence:<runId>` document in the run's partition
+  holds `seqInBand`, starting at 1. An in-band write reads it with the slot
+  allocation, refuses a mismatch with `InBandSupersededError` (nothing
+  written), and replaces it ETag-conditionally in the same batch as the events,
+  so a racing writer loses the batch. `events.list` returns `snapshot` (count,
+  then top slot) before the page. An in-band write without `expectedSeqInBand`
+  is a 400, `occurredAt` becomes `createdAt`, an out-of-band `wait_completed`
+  on a spec 9 run is a 409, and a lazy `step_started` on one records creation on
+  itself. The world mints spec 9; forcing spec 10 is refused at construction.
+
 Not declared:
 
-| Capability                  | Why                                |
-| --------------------------- | ---------------------------------- |
-| `inBandFence`, `rateLimits` | Spec 9 and 10 are not implemented. |
+| Capability   | Why                         |
+| ------------ | --------------------------- |
+| `rateLimits` | Spec 10 is not implemented. |
 
 ### Queue authentication
 

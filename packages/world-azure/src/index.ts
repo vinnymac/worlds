@@ -69,7 +69,7 @@ export function createAzureWorld(
   config: AzureWorldConfig = {},
 ): World & { start(): Promise<void>; close(): Promise<void> } {
   // Refuses a forced spec this world cannot honour before any client is built.
-  const specVersion = resolveMintedSpecVersion({});
+  const specVersion = resolveMintedSpecVersion({ inBandFence: true });
 
   const databaseName = config.databaseName || process.env.COSMOS_DATABASE || 'workflow';
   const queueName = config.queueName || process.env.SERVICE_BUS_QUEUE || 'workflow-queue';
@@ -185,7 +185,7 @@ export function createAzureWorld(
     // compliant by construction: no pre-assigned positions, no noop sealing.
     specVersion,
 
-    // Not declared: inBandFence and rateLimits.
+    // Not declared: rateLimits.
     // hookForceClaim converges through a transfer record on the token document.
     // dynamicWorkflowCode is inline only, and every delivery is authenticated.
     capabilities: {
@@ -193,6 +193,7 @@ export function createAzureWorld(
       hookForceClaim: true,
       hookRetention: { active: true },
       atomicStartHook: { active: true },
+      inBandFence: true,
       dynamicWorkflowCode: true,
     },
 
