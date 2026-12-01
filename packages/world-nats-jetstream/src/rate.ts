@@ -29,7 +29,8 @@ export interface RateIntent {
 interface Receipt {
   eventKey: string;
   revision: number;
-  outcome: Outcome;
+  nowMs: number;
+  priorTat?: number;
   tatUs?: number;
 }
 
@@ -106,8 +107,7 @@ export function planRate(
   return { eventType: 'rate_acquired', eventData: { ...call, acquireAt, createdSlot: slot } };
 }
 
-function decide(call: Call, previous: number | undefined, createdAt: Date) {
-  const now = Date.now();
+function decide(call: Call, previous: number | undefined, createdAt: Date, now: number) {
   const { creatorMessageId, ...rest } = call;
   const expiresAt = new Date(Math.min(+new Date(call.expiresAt), now + MAX_RATE_WAIT_MS));
   const common = { ...rest, expiresAt };
@@ -165,11 +165,18 @@ export async function finishRate(
     if (receipt) {
       const pending = await events.get(receipt.eventKey);
       if (pending?.revision === receipt.revision) {
-        const { rateIntent: _, ...event } = parse<StoredEventShape>(pending.string());
+        const { rateIntent, ...event } = parse<StoredEventShape>(pending.string());
+        if (!rateIntent) throw new Error('Missing rate intent for receipt');
+        const { outcome } = decide(
+          rateIntent.call,
+          receipt.priorTat,
+          event.createdAt,
+          receipt.nowMs,
+        );
         try {
           await events.update(
             receipt.eventKey,
-            stringify({ ...event, ...receipt.outcome }),
+            stringify({ ...event, ...outcome }),
             pending.revision,
           );
         } catch (error) {
@@ -180,10 +187,13 @@ export async function finishRate(
     const own = await events.get(entry.key);
     if (own?.revision !== entry.revision) return;
     const stored = parse<StoredEventShape>(entry.string());
+    const nowMs = Date.now();
     const next: Receipt = {
       eventKey: entry.key,
       revision: entry.revision,
-      ...decide(intent.call, receipt?.tatUs, stored.createdAt),
+      nowMs,
+      priorTat: receipt?.tatUs,
+      tatUs: decide(intent.call, receipt?.tatUs, stored.createdAt, nowMs).tatUs,
     };
     try {
       if (current) await rates.update(key, stringify(next), current.revision);
