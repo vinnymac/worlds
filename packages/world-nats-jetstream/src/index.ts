@@ -95,6 +95,15 @@ export function createWorld(
     // commits each event, so this World is current-spec compliant by
     // construction (no pre-assigned positions, no noop sealing needed).
     capabilities: {
+      dynamicWorkflowCode: true,
+      hookRetention: { active: true },
+      hookResumeDedup: true,
+      // maxConcurrency: The per-run queue gate is process-local across JetStream consumers.
+      // invoke: the queue has no exclusive active runner for request/response.
+      // experimental_queueHold: queue publication has no sender claim.
+      // resolvedHookResume: cached hook delivery has no endpoint capability check.
+      // deploymentAffinity: the queue does not route to deployment-specific workers.
+      // rateEventsInBatch: JetStream has no batch append API.
       inBandFence: true,
       rateLimits: true,
       atomicStartHook: { active: true },
