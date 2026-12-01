@@ -142,11 +142,19 @@ Declared capabilities:
   it passes, the hook is hidden from reads and the token can be claimed. A
   `hook_disposed` frees the token at once.
 
+- `atomicStartHook`: a `run_created` or `run_started` carrying `startHook`
+  claims the token first (an ETag-conditional create or replace of the token
+  document), then writes the run, its start hook, the `run_created` event and the
+  accepted decision in one batch in the run's partition. A refusal writes a
+  decision document, so repeats refuse the same way. A crash between the claim
+  and the batch leaves a reservation that only the same candidate completes. A
+  rival is refused while it holds, and may take the token once the candidate is
+  older than the admission bound.
+
 Not declared:
 
 | Capability                  | Why                                |
 | --------------------------- | ---------------------------------- |
-| `atomicStartHook`           | Not implemented.                   |
 | `inBandFence`, `rateLimits` | Spec 9 and 10 are not implemented. |
 
 ### Queue authentication
