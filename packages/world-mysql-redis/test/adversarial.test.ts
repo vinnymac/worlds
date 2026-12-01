@@ -33,7 +33,7 @@ import { Redis } from 'ioredis';
 import mysql from 'mysql2/promise';
 import type { RowDataPacket } from 'mysql2/promise';
 import { monotonicFactory } from 'ulid';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, test, vi } from 'vitest';
 import type { MysqlRedisWorldConfig } from '../src/config.js';
 import { applyMigrations, MIGRATION_FILES } from '../src/migrate.js';
 import { createQueue } from '../src/queue.js';
@@ -85,6 +85,7 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
   }
 
   beforeAll(async () => {
+    vi.stubEnv('WORKFLOW_SPEC_VERSION', '8');
     mysqlContainer = await new MySqlContainer('mysql:8.0')
       .withDatabase('main')
       .withUsername('testuser')
@@ -110,6 +111,7 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
   beforeEach(truncateTables);
 
   afterAll(async () => {
+    vi.unstubAllEnvs();
     await prodPool?.end();
     await connection?.end();
     await mysqlContainer?.stop();

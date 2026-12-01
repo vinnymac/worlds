@@ -184,6 +184,11 @@ export const hookTokenLocks = schema.table('workflow_hook_token_locks', {
   token: varchar('token', { length: 255 }).primaryKey(),
 });
 
+export const inBandFences = schema.table('workflow_in_band_fences', {
+  runId: varchar('run_id', { length: 255 }).primaryKey(),
+  seqInBand: int('seq_in_band').notNull(),
+});
+
 export const startHookAdmissions = schema.table(
   'workflow_start_hook_admissions',
   {
