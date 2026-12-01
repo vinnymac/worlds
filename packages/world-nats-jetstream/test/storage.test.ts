@@ -546,6 +546,76 @@ describe('Storage (NATS JetStream integration)', () => {
       ).rejects.toMatchObject({ name: 'EntityConflictError' });
     });
 
+    it.each(['run', 'step', 'hook'] as const)(
+      'finishes a committed %s transition from a new connection',
+      async (kind) => {
+        const run = await createRun();
+        const id = 'crash-' + run.runId;
+        if (kind === 'step') await createStep(run.runId, id);
+        if (kind === 'hook')
+          await world.events.create(run.runId, {
+            eventType: 'hook_created',
+            correlationId: id,
+            eventData: { token: id },
+          });
+        const writer = createWorld({ nats: natsUrl, keyPrefix: 'test_' });
+        const update = Bucket.prototype.update;
+        const purge = Bucket.prototype.purge;
+        const bucket = 'test_' + kind + 's';
+        const updateFault = vi.spyOn(Bucket.prototype, 'update').mockImplementation(function (
+          this: Bucket,
+          ...args
+        ) {
+          if (this.bucket === bucket) throw new Error('writer interrupted');
+          return update.apply(this, args);
+        });
+        const purgeFault = vi.spyOn(Bucket.prototype, 'purge').mockImplementation(function (
+          this: Bucket,
+          ...args
+        ) {
+          if (this.bucket === bucket) throw new Error('writer interrupted');
+          return purge.apply(this, args);
+        });
+        const event =
+          kind === 'run'
+            ? { eventType: 'run_started' as const }
+            : kind === 'step'
+              ? { eventType: 'step_started' as const, correlationId: id }
+              : { eventType: 'hook_disposed' as const, correlationId: id };
+        try {
+          await expect(writer.events.create(run.runId, event)).rejects.toThrow(
+            'writer interrupted',
+          );
+        } finally {
+          purgeFault.mockRestore();
+          updateFault.mockRestore();
+          await writer.close();
+        }
+        const recovered = createWorld({ nats: natsUrl, keyPrefix: 'test_' });
+        try {
+          await recovered.events.create(run.runId, {
+            eventType: 'wait_created',
+            correlationId: id + '-wake',
+            eventData: { resumeAt: new Date() },
+          });
+          if (kind === 'run') expect((await recovered.runs.get(run.runId)).status).toBe('running');
+          if (kind === 'step')
+            expect(await recovered.steps.get(run.runId, id)).toMatchObject({
+              status: 'running',
+              attempt: 1,
+            });
+          if (kind === 'hook')
+            await expect(recovered.hooks.getByToken(id)).rejects.toMatchObject({
+              name: 'HookNotFoundError',
+            });
+          const history = await recovered.events.list({ runId: run.runId });
+          expect(history.data.filter((e) => e.eventType === event.eventType)).toHaveLength(1);
+        } finally {
+          await recovered.close();
+        }
+      },
+    );
+
     it('repairs a wait from its committed completion after the projection write fails', async () => {
       const run = await createRun();
       const correlationId = 'wait-crash';

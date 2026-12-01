@@ -1,3 +1,4 @@
+import { projectRun, projectStep } from './projections.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   EntityConflictError,
@@ -304,7 +305,15 @@ function resolveEvent(event: Event, mode: EventsResolveData): Event {
   return stripEventDataRefs(event, skipInput ? 'none' : mode);
 }
 
+class LostProjectionSlot extends Error {}
+
+type Projection =
+  | { target: 'run'; previousStatus: string }
+  | { target: 'step' | 'wait' | 'delivery' | 'attributes' }
+  | { target: 'hook'; token: string; hookRevision: number; tokenRevision?: number };
+
 export interface StoredEventShape {
+  projection?: Projection;
   eventType: string;
   runId: string;
   eventId: string;
@@ -416,7 +425,8 @@ async function purgeData(config: NatsStorageConfig, runId: string): Promise<Dele
           if (hook && hook.operation !== 'PUT')
             await hooks.purge(row.correlationId, { previousSeq: hook.revision });
         }
-        for (const field of ['input', 'output', 'error', 'eventData']) delete row[field];
+        for (const field of ['input', 'output', 'error', 'eventData', 'projection'])
+          delete row[field];
         try {
           await replace(entry, { ...row, payloadsPurged: true });
           break;
@@ -1059,6 +1069,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
   // equivalent of world-postgres's entity-creation unique index. Also holds
   // the attr_set dedup claims.
   let creationClaimsBucket: KV;
+  let projectionsBucket: KV;
 
   // Memoized: a caller arriving mid-init must wait for every bucket, not
   // skip init because the first bucket variable is already assigned.
@@ -1097,6 +1108,9 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       eventCountsBucket = await new Kvm(jetstream).create(`${keyPrefix}event_counts`, {
         history: 1,
       });
+      projectionsBucket = await new Kvm(jetstream).create(keyPrefix + 'projections', {
+        history: 1,
+      });
       creationClaimsBucket = await new Kvm(jetstream).create(`${keyPrefix}creation_claims`, {
         history: 1,
       });
@@ -1118,11 +1132,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     newStatus: string,
   ): Promise<void> {
     if (oldStatus && oldStatus !== newStatus) {
-      try {
-        await runsByStatusBucket.delete(`${oldStatus}.${runId}`);
-      } catch {
-        // Key may not exist (e.g. backfill hasn't run)
-      }
+      await runsByStatusBucket.delete(`${oldStatus}.${runId}`);
     }
     await indexRunStatus(runId, newStatus);
   }
@@ -1139,11 +1149,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
   /** Remove a hook from the run index. */
   async function removeHookIndex(runId: string, hookId: string): Promise<void> {
-    try {
-      await hooksByRunBucket.delete(`${runId}.${hookId}`);
-    } catch {
-      // May not exist
-    }
+    await hooksByRunBucket.delete(`${runId}.${hookId}`);
   }
 
   // ------------------------------------------------------------------
@@ -1251,18 +1257,6 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     };
   }
 
-  /** Lowest committed slot holding a terminal run event, or null if none. */
-  async function firstTerminalEventSlot(runId: string): Promise<number | null> {
-    const events = await loadEventsForRun(runId);
-    let min: number | null = null;
-    for (const event of events) {
-      if (!isTerminalRunEventType(event.eventType)) continue;
-      const slot = eventIdToSlot(event.eventId);
-      if (slot !== null && (min === null || slot < min)) min = slot;
-    }
-    return min;
-  }
-
   async function projectWaitCompletion(runId: string, correlationId: string, committedAt: Date) {
     const result = await casMutate<Wait>(waitsBucket, runId + '.' + correlationId, (existing) => ({
       write: existing.status !== 'completed',
@@ -1296,18 +1290,19 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
     const hookIds = await collectIndexKeys(hooksByRunBucket, `${runId}.`);
     for (const hookId of hookIds) {
-      try {
-        const hookEntry = await getLiveEntry(hooksBucket, hookId);
-        if (hookEntry) {
-          const hookData = kvValueToString(hookEntry.value);
-          const hook = parse<Hook>(hookData);
-          await hooksBucket.purge(hook.hookId, { previousSeq: hookEntry.revision });
-          await releaseHookToken(hook.token, hook.hookId);
+      const entry = await getLiveEntry(hooksBucket, hookId);
+      if (entry) {
+        const hook = parse<Hook>(entry.string());
+        if (hook.runId === runId) {
+          await releaseHookToken(hook.token, hookId);
+          try {
+            await hooksBucket.purge(hookId, { previousSeq: entry.revision });
+          } catch (error) {
+            if (!isWrongLastSequence(error)) throw error;
+          }
         }
-        await removeHookIndex(runId, hookId);
-      } catch {
-        debug(`Failed to clean up hook ${hookId} for run ${runId}`);
       }
+      await removeHookIndex(runId, hookId);
     }
   }
 
@@ -1316,11 +1311,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     await initBuckets();
     const correlationIds = await collectIndexKeys(waitsBucket, `${runId}.`);
     for (const correlationId of correlationIds) {
-      try {
-        await waitsBucket.delete(`${runId}.${correlationId}`);
-      } catch {
-        debug(`Failed to clean up wait ${correlationId} for run ${runId}`);
-      }
+      await waitsBucket.delete(`${runId}.${correlationId}`);
     }
   }
 
@@ -1401,10 +1392,116 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     }
   }
 
+  async function applyProjection(stored: StoredEventShape, slot: number) {
+    const projection = stored.projection;
+    if (!projection) return;
+    const { runId, correlationId } = stored;
+    const event = EventSchema.parse(stored);
+    if (projection.target === 'delivery') return;
+    if (projection.target === 'wait') {
+      if (!correlationId) throw new Error('Missing wait id');
+      await projectWaitCompletion(runId, correlationId, stored.createdAt);
+      return;
+    }
+    if (projection.target === 'attributes') {
+      if (event.eventType !== 'attr_set') throw new Error('Invalid attribute projection');
+      await casMutate<WorkflowRun & { projectedSlot?: number }>(runsBucket, runId, (row) => ({
+        write: (row.projectedSlot ?? 0) < slot,
+        value: {
+          ...row,
+          attributes: applyAttributeChanges(row.attributes ?? {}, event.eventData.changes),
+          updatedAt: event.createdAt,
+          projectedSlot: slot,
+        },
+      }));
+      return;
+    }
+    if (projection.target === 'hook') {
+      if (!correlationId) throw new Error('Missing hook id in projection');
+      const entry = await getLiveEntry(hooksBucket, correlationId);
+      if (entry?.revision === projection.hookRevision) {
+        const hook = parse<Hook>(entry.string());
+        if (hook.runId === runId && hook.token === projection.token) {
+          try {
+            await hooksBucket.purge(correlationId, { previousSeq: entry.revision });
+          } catch (error) {
+            if (!isWrongLastSequence(error)) throw error;
+          }
+        }
+      }
+      if (projection.tokenRevision !== undefined) {
+        try {
+          await hooksTokenBucket.delete(projection.token, {
+            previousSeq: projection.tokenRevision,
+          });
+        } catch (error) {
+          if (!isWrongLastSequence(error)) throw error;
+        }
+      }
+      await removeHookIndex(runId, correlationId);
+      return;
+    }
+    const isRun = projection.target === 'run';
+    const bucket = isRun ? runsBucket : stepsBucket;
+    const key = isRun ? runId : runId + '.' + correlationId;
+    for (;;) {
+      const entry = await getLiveEntry(bucket, key);
+      if (!entry) throw new Error('Missing entity while projecting ' + stored.eventId);
+      const row = parse<Record<string, unknown>>(entry.string());
+      if (row.payloadsPurged === true) return;
+      if (typeof row.projectedSlot === 'number' && row.projectedSlot >= slot) break;
+      const projected = isRun
+        ? projectRun(WorkflowRunSchema.parse(compact(row)), event)
+        : projectStep(StepSchema.parse(compact(row)), event);
+      try {
+        await bucket.update(
+          key,
+          stringify({ ...row, ...projected, projectedSlot: slot }),
+          entry.revision,
+        );
+        break;
+      } catch (error) {
+        if (!isWrongLastSequence(error)) throw error;
+      }
+    }
+    if (projection.target === 'run') {
+      const entry = await getLiveEntry(runsBucket, runId);
+      if (!entry) throw new Error('Missing run while projecting ' + stored.eventId);
+      const current = parse<WorkflowRun>(entry.string());
+      await reindexRunStatus(runId, projection.previousStatus, current.status);
+      if (isTerminalWorkflowRunStatus(current.status)) {
+        await cleanupHooks(runId);
+        await cleanupWaits(runId);
+      }
+    }
+  }
+
+  // Only a completely applied prefix advances the checkpoint. A new process
+  // can finish the same slot using the revision guard on each entity.
+  async function recover(runId: string) {
+    for (;;) {
+      const checkpoint = await getLiveEntry(projectionsBucket, runId);
+      const next = checkpoint ? Number(checkpoint.string()) + 1 : FIRST_EVENT_SLOT;
+      if (!Number.isSafeInteger(next) || next < FIRST_EVENT_SLOT)
+        throw new Error('Invalid projection checkpoint for ' + runId);
+      const entry = await getLiveEntry(eventsBucket, eventKey(runId, slotToEventId(next)));
+      if (!entry) return next;
+      const stored = parse<StoredEventShape & { payloadsPurged?: boolean }>(entry.string());
+      if (!stored.payloadsPurged) await applyProjection(stored, next);
+      try {
+        if (checkpoint) await projectionsBucket.update(runId, String(next), checkpoint.revision);
+        else await projectionsBucket.create(runId, String(next));
+      } catch (error) {
+        if (!isWrongLastSequence(error)) throw error;
+      }
+    }
+  }
+
   async function createImpl(
     runId: string | null,
     data: CreateEventRequest | RunCreatedEventRequest,
     params?: CreateEventParams & { cancelIfActive?: boolean },
+    ownedLazyStep = false,
   ): Promise<EventResult> {
     if (isRateEventType(data.eventType))
       throw new WorkflowWorldError('This world does not reserve rate limit slots', { status: 400 });
@@ -1422,6 +1519,9 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       effectiveRunId = runId;
     }
 
+    let nextSlot = await recover(effectiveRunId);
+    let projection: Projection | undefined;
+
     if (
       (data.eventType === 'run_created' || data.eventType === 'run_started') &&
       data.eventData?.dynamicWorkflowCodeRef !== undefined
@@ -1438,7 +1538,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     let wait: Wait | undefined;
     // Set when a lazy step_started atomically created its step: the runtime's
     // exactly-once inline-execution ownership signal.
-    let stepCreatedLazily = false;
+    let stepCreatedLazily = ownedLazyStep;
 
     // Validation
     let currentRun: {
@@ -1531,6 +1631,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           // below, so it takes the earlier slot and replays first. The claim
           // makes it exactly-once against a concurrent run_created writer.
           await ensureCreation(effectiveRunId, `__run__.run_created`, runCreatedBody);
+          nextSlot = await recover(effectiveRunId);
           currentRun = { status: 'pending', specVersion: effectiveSpecVersion };
         } else {
           // Run already exists (concurrent run_created won the race):
@@ -1670,9 +1771,12 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       }
     }
 
-    // Step-related event validation (ordering and terminal state). The CAS
-    // mutators below re-run these guards against the freshest revision; this
-    // pre-check exists to fail fast.
+    if (!currentRun && data.eventType === 'wait_completed')
+      throw new EntityConflictError('Cannot complete a wait on a missing run');
+    if (!currentRun && data.eventType === 'hook_received')
+      throw new RunExpiredError('Cannot deliver a hook to a missing run');
+
+    // Losing the event slot restarts validation against the winning transition.
     let validatedStep: Step | null = null;
     const stepEventRequiresExistingStep =
       isStepEventType(data.eventType) && data.eventType !== 'step_created';
@@ -1689,7 +1793,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       // Lazy start exactly-once gate: a lazy step_started always CREATES the
       // step. An existing step means a concurrent handler won the create;
       // EntityConflictError maps to `skipped` in the runtime's executeStep.
-      if (lazyStepStart && validatedStep) {
+      if (lazyStepStart && validatedStep && !ownedLazyStep) {
         throw new EntityConflictError(`Step "${data.correlationId}" already created`);
       }
 
@@ -2021,10 +2125,6 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     }
 
     // ============================================================
-    // Entity transition events (entity updated via CAS, then the event is
-    // appended by the generic store below)
-    // ============================================================
-
     if (data.eventType === 'run_started') {
       // Idempotency: if run is already past pending, this is a replay.
       // Return existing run state without creating a duplicate event.
@@ -2054,204 +2154,48 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           maxEvents: maxEventsPerRun,
         };
       }
-
-      let oldStatus: string | undefined;
-      const result = await casMutate<WorkflowRun>(runsBucket, effectiveRunId, (existing) => {
-        if (isTerminalWorkflowRunStatus(existing.status)) {
-          throw new RunExpiredError(
-            `Workflow run "${effectiveRunId}" is already in terminal state "${existing.status}"`,
-          );
-        }
-        if (existing.status === 'running') {
-          return { write: false, value: existing };
-        }
-        oldStatus = existing.status;
-        return {
-          write: true,
-          value: {
-            ...existing,
-            status: 'running' as const,
-            // Only set startedAt on first start.
-            startedAt: existing.startedAt ?? now,
-            updatedAt: now,
-          },
-        };
-      });
-
-      if (result.type === 'missing') {
-        throw new WorkflowRunNotFoundError(effectiveRunId);
-      }
-      if (result.type === 'unchanged') {
-        // A concurrent run_started won the CAS race; same replay
-        // semantics as the pre-check above: no duplicate event.
-        const parsedRun = WorkflowRunSchema.parse(compact(result.value));
-        if (params?.skipPreload) {
-          return {
-            run: filterRunData(parsedRun, entityResolveData(resolveData)) as WorkflowRun,
-            maxEvents: maxEventsPerRun,
-          };
-        }
-        const preloaded = await preloadAllEvents(effectiveRunId, resolveData);
-        return {
-          run: filterRunData(parsedRun, entityResolveData(resolveData)) as WorkflowRun,
-          events: preloaded.events,
-          cursor: preloaded.cursor,
-          hasMore: preloaded.hasMore,
-          maxEvents: maxEventsPerRun,
-        };
-      }
-      await reindexRunStatus(effectiveRunId, oldStatus, 'running');
-      run = WorkflowRunSchema.parse(compact(result.value));
+    }
+    if (
+      currentRun &&
+      (data.eventType === 'run_started' || isTerminalRunEventType(data.eventType))
+    ) {
+      projection = { target: 'run', previousStatus: currentRun.status };
     }
 
-    if (data.eventType === 'run_completed') {
-      const eventData = data.eventData;
-      let oldStatus: string | undefined;
-      const result = await casMutate<WorkflowRun>(runsBucket, effectiveRunId, (existing) => {
-        if (isTerminalWorkflowRunStatus(existing.status)) {
-          throw new EntityConflictError(
-            `Cannot transition run from terminal state "${existing.status}"`,
-          );
-        }
-        oldStatus = existing.status;
-        return {
-          write: true,
-          value: {
-            ...existing,
-            status: 'completed' as const,
-            output: eventData?.output,
-            completedAt: now,
-            updatedAt: now,
-          },
-        };
-      });
-      if (result.type === 'updated') {
-        await reindexRunStatus(effectiveRunId, oldStatus, 'completed');
-        await cleanupHooks(effectiveRunId);
-        await cleanupWaits(effectiveRunId);
-        run = WorkflowRunSchema.parse(compact(result.value));
-      }
-    }
-
-    if (data.eventType === 'run_failed') {
-      const eventData = data.eventData;
-      let oldStatus: string | undefined;
-      const result = await casMutate<WorkflowRun>(runsBucket, effectiveRunId, (existing) => {
-        if (isTerminalWorkflowRunStatus(existing.status)) {
-          throw new EntityConflictError(
-            `Cannot transition run from terminal state "${existing.status}"`,
-          );
-        }
-        oldStatus = existing.status;
-        return {
-          write: true,
-          value: {
-            ...existing,
-            status: 'failed' as const,
-            error: eventData.error,
-            errorCode: eventData.errorCode,
-            completedAt: now,
-            updatedAt: now,
-          },
-        };
-      });
-      if (result.type === 'updated') {
-        await reindexRunStatus(effectiveRunId, oldStatus, 'failed');
-        await cleanupHooks(effectiveRunId);
-        await cleanupWaits(effectiveRunId);
-        run = WorkflowRunSchema.parse(compact(result.value));
-      }
-    }
-
-    if (data.eventType === 'run_cancelled') {
-      let oldStatus: string | undefined;
-      const result = await casMutate<WorkflowRun>(runsBucket, effectiveRunId, (existing) => {
-        // Idempotent: cancelling an already-cancelled run just records the
-        // event (the common case is handled in pre-validation; this guards
-        // the race where a concurrent cancel wins between read and write).
-        if (params?.cancelIfActive && isTerminalWorkflowRunStatus(existing.status))
-          return { write: false, value: existing };
-        if (existing.status === 'cancelled') {
-          return { write: false, value: existing };
-        }
-        if (isTerminalWorkflowRunStatus(existing.status)) {
-          throw new EntityConflictError(
-            `Cannot transition run from terminal state "${existing.status}"`,
-          );
-        }
-        oldStatus = existing.status;
-        return {
-          write: true,
-          value: {
-            ...existing,
-            status: 'cancelled' as const,
-            completedAt: now,
-            updatedAt: now,
-          },
-        };
-      });
-      if (result.type === 'updated') {
-        await reindexRunStatus(effectiveRunId, oldStatus, 'cancelled');
-        await cleanupHooks(effectiveRunId);
-        await cleanupWaits(effectiveRunId);
-        run = WorkflowRunSchema.parse(compact(result.value));
-      } else if (result.type === 'missing' && params?.cancelIfActive)
-        throw new WorkflowRunNotFoundError(effectiveRunId);
-      else if (result.type === 'unchanged') {
-        if (params?.cancelIfActive) return { run: WorkflowRunSchema.parse(compact(result.value)) };
-        run = WorkflowRunSchema.parse(compact(result.value));
-      }
-    }
-
-    // attr_set: merge the changes onto the run entity via CAS. A
-    // workflow-writer attr_set with a correlationId is deduplicated by an
-    // atomic claim, so a replayed event cannot apply (or log) twice.
     if (data.eventType === 'attr_set') {
       validateAttributeEventDataSize(data.eventData);
       const eventData = data.eventData;
-      let claimed = false;
-      for (let attempt = 0; ; attempt++) {
-        if (attempt >= MAX_CAS_ATTEMPTS) {
-          throw new WorkflowWorldError(`Concurrent update contention on run "${effectiveRunId}"`, {
-            status: 500,
-          });
-        }
-        const entry = await getLiveEntry(runsBucket, effectiveRunId);
-        if (!entry) {
-          throw new WorkflowRunNotFoundError(effectiveRunId);
-        }
-        const existing = parse<WorkflowRun>(kvValueToString(entry.value));
-        validateAttributeChanges(eventData.changes, {
-          existingKeys: Object.keys(existing.attributes ?? {}),
-          allowReservedAttributes: eventData.allowReservedAttributes === true,
-        });
-        // Claim only after validation: a validation failure must leave the
-        // correlationId unclaimed so a retry is not misreported as a dup.
-        if (!claimed && data.correlationId && eventData.writer.type === 'workflow') {
-          const won = await tryCreate(
+      const entry = await getLiveEntry(runsBucket, effectiveRunId);
+      if (!entry) throw new WorkflowRunNotFoundError(effectiveRunId);
+      const existing = parse<WorkflowRun>(entry.string());
+      validateAttributeChanges(eventData.changes, {
+        existingKeys: Object.keys(existing.attributes ?? {}),
+        allowReservedAttributes: eventData.allowReservedAttributes === true,
+      });
+      if (data.correlationId && eventData.writer.type === 'workflow') {
+        const prior = await findCreationEvent(
+          logBuckets(),
+          effectiveRunId,
+          'attr_set',
+          data.correlationId,
+        );
+        if (
+          prior ||
+          (await getLiveEntry(
             creationClaimsBucket,
-            `${effectiveRunId}.${data.correlationId}.attr_set`,
-            'claimed',
-          );
-          if (!won) {
-            throw new EntityConflictError(`Attribute event "${data.correlationId}" already exists`);
-          }
-          claimed = true;
-        }
-        const updated = {
+            effectiveRunId + '.' + data.correlationId + '.attr_set',
+          ))
+        )
+          throw new EntityConflictError('Attribute event already exists');
+      }
+      run = WorkflowRunSchema.parse(
+        compact({
           ...existing,
           attributes: applyAttributeChanges(existing.attributes ?? {}, eventData.changes),
           updatedAt: now,
-        };
-        try {
-          await runsBucket.update(effectiveRunId, stringify(updated), entry.revision);
-          run = WorkflowRunSchema.parse(compact(updated));
-          break;
-        } catch (err) {
-          if (!isWrongLastSequence(err)) throw err;
-          // Lost the race: re-read and re-apply.
-        }
-      }
+        }),
+      );
+      projection = { target: 'attributes' };
     }
 
     // step_started: increment attempt, set status to 'running'. The lazy
@@ -2301,151 +2245,29 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           throw new EntityConflictError(`Step "${stepId}" already created`);
         }
         stepCreatedLazily = true;
+        const slot = eventIdToSlot(outcome.event.eventId);
+        if (slot === null) throw new Error('Invalid lazy step creation slot');
+        nextSlot = slot + 1;
       }
-      const result = await casMutate<Step>(stepsBucket, stepKey, (existing) => {
-        if (isTerminalStepStatus(existing.status)) {
-          throw new EntityConflictError(
-            `Cannot modify step in terminal state "${existing.status}"`,
-          );
-        }
-        if (
-          currentRun &&
-          isTerminalWorkflowRunStatus(currentRun.status) &&
-          existing.status !== 'running'
-        ) {
-          throw new RunExpiredError(
-            `Cannot modify non-running step on run in terminal state "${currentRun.status}"`,
-          );
-        }
-        // Retried steps may be scheduled for later. Core handles
-        // TooEarlyError by re-enqueueing with the remaining backoff, so
-        // configured retry delays are enforced at the storage layer.
-        if (existing.retryAfter && existing.retryAfter.getTime() > Date.now()) {
-          throw new TooEarlyError(
-            `Cannot start step "${stepId}": retryAfter timestamp has not been reached yet`,
-            {
-              retryAfter: Math.ceil((existing.retryAfter.getTime() - Date.now()) / 1000),
-            },
-          );
-        }
-        return {
-          write: true,
-          value: {
-            ...existing,
-            status: 'running' as const,
-            attempt: existing.attempt + 1,
-            // Only set startedAt on first start.
-            startedAt: existing.startedAt ?? now,
-            // Always clear retryAfter now that the step has started.
-            retryAfter: undefined,
-            updatedAt: now,
-          },
-        };
-      });
-      if (result.type === 'missing') {
-        throw new WorkflowWorldError(`Step "${stepId}" not found`, { status: 404 });
-      }
-      step = StepSchema.parse(compact(result.value));
+      if (validatedStep?.retryAfter && validatedStep.retryAfter.getTime() > Date.now())
+        throw new TooEarlyError('Step retry delay has not elapsed', {
+          retryAfter: Math.ceil((validatedStep.retryAfter.getTime() - Date.now()) / 1000),
+        });
     }
+    if (isStepEventType(data.eventType)) projection = { target: 'step' };
 
-    if (data.eventType === 'step_completed' && data.correlationId) {
-      const eventData = data.eventData;
-      const result = await casMutate<Step>(
-        stepsBucket,
-        `${effectiveRunId}.${data.correlationId}`,
-        (existing) => {
-          if (isTerminalStepStatus(existing.status)) {
-            throw new EntityConflictError(
-              `Cannot modify step in terminal state "${existing.status}"`,
-            );
-          }
-          return {
-            write: true,
-            value: {
-              ...existing,
-              status: 'completed' as const,
-              output: eventData?.result,
-              completedAt: now,
-              updatedAt: now,
-            },
-          };
-        },
-      );
-      if (result.type === 'missing') {
-        throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, { status: 404 });
-      }
-      step = StepSchema.parse(compact(result.value));
-    }
-
-    if (data.eventType === 'step_failed' && data.correlationId) {
-      const eventData = data.eventData;
-      const result = await casMutate<Step>(
-        stepsBucket,
-        `${effectiveRunId}.${data.correlationId}`,
-        (existing) => {
-          if (isTerminalStepStatus(existing.status)) {
-            throw new EntityConflictError(
-              `Cannot modify step in terminal state "${existing.status}"`,
-            );
-          }
-          return {
-            write: true,
-            value: {
-              ...existing,
-              status: 'failed' as const,
-              error: eventData.error,
-              completedAt: now,
-              updatedAt: now,
-            },
-          };
-        },
-      );
-      if (result.type === 'missing') {
-        throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, { status: 404 });
-      }
-      step = StepSchema.parse(compact(result.value));
-    }
-
-    if (data.eventType === 'step_retrying' && data.correlationId) {
-      const eventData = data.eventData;
-      const result = await casMutate<Step>(
-        stepsBucket,
-        `${effectiveRunId}.${data.correlationId}`,
-        (existing) => {
-          if (isTerminalStepStatus(existing.status)) {
-            throw new EntityConflictError(
-              `Cannot modify step in terminal state "${existing.status}"`,
-            );
-          }
-          return {
-            write: true,
-            value: {
-              ...existing,
-              status: 'pending' as const,
-              error: eventData.error,
-              retryAfter: eventData.retryAfter,
-              updatedAt: now,
-            },
-          };
-        },
-      );
-      if (result.type === 'missing') {
-        throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, { status: 404 });
-      }
-      step = StepSchema.parse(compact(result.value));
-    }
-
-    if (data.eventType === 'hook_disposed' && data.correlationId) {
+    if (data.eventType === 'hook_disposed') {
       const hookEntry = await getLiveEntry(hooksBucket, data.correlationId);
-      if (!hookEntry) {
-        // The pre-validation above saw the hook; it vanished in between,
-        // so a concurrent disposal won the race.
-        throw new EntityConflictError(`Hook "${data.correlationId}" already disposed`);
-      }
-      const existingHook = parse<Hook>(kvValueToString(hookEntry.value));
-      await hooksBucket.purge(data.correlationId, { previousSeq: hookEntry.revision });
-      await releaseHookToken(existingHook.token, existingHook.hookId);
-      await removeHookIndex(effectiveRunId, data.correlationId);
+      if (!hookEntry) throw new EntityConflictError('Hook already disposed');
+      const existingHook = parse<Hook>(hookEntry.string());
+      if (existingHook.runId !== effectiveRunId) throw new HookNotFoundError(data.correlationId);
+      const owner = await getLiveEntry(hooksTokenBucket, existingHook.token);
+      projection = {
+        target: 'hook',
+        token: existingHook.token,
+        hookRevision: hookEntry.revision,
+        tokenRevision: owner?.string() === data.correlationId ? owner.revision : undefined,
+      };
     }
 
     if (data.eventType === 'wait_completed') {
@@ -2461,12 +2283,15 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       }
     }
 
+    if (data.eventType === 'wait_completed') projection = { target: 'wait' };
+    if (data.eventType === 'hook_received') projection = { target: 'delivery' };
+
     // Store the event: the slot is allocated at this commit, so a terminal
     // event appended here dominates everything already in the log.
     const eventBody: Omit<StoredEventShape, 'eventId'> = {
       ...data,
       runId: effectiveRunId,
-      createdAt: new Date(),
+      createdAt: now,
       specVersion: effectiveSpecVersion,
     };
 
@@ -2478,43 +2303,32 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     }
 
     let storedEvent: StoredEventShape;
-    if (data.eventType === 'hook_received' || data.eventType === 'wait_completed') {
-      const appended = await appendEventAtNextSlot(
-        logBuckets(),
-        eventBody,
-        undefined,
-        async (slot) => {
-          if (data.eventType === 'wait_completed') {
-            const committed = await findCreationEvent(
-              logBuckets(),
-              effectiveRunId,
-              'wait_completed',
-              data.correlationId,
-            );
-            if (committed) {
-              await projectWaitCompletion(effectiveRunId, data.correlationId, committed.createdAt);
-              throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
-            }
-          }
-          const entry = await getLiveEntry(runsBucket, effectiveRunId);
-          if (!entry) return false;
-          const run = parse<WorkflowRun>(kvValueToString(entry.value));
-          if (!isTerminalWorkflowRunStatus(run.status)) return true;
-          const terminalSlot = await firstTerminalEventSlot(effectiveRunId);
-          return terminalSlot === null || terminalSlot > slot;
-        },
-      );
-      if (appended === null) {
-        if (data.eventType === 'wait_completed') {
-          throw new EntityConflictError(
-            `Cannot complete wait "${data.correlationId}" on run "${effectiveRunId}" that reached a terminal state`,
-          );
-        }
-        throw new RunExpiredError(
-          `Cannot deliver ${data.eventType} on run "${effectiveRunId}" that reached a terminal state`,
-        );
+    if (projection) {
+      // Refuse old non-slot logs before committing a modern transition.
+      await readEventCount(logBuckets(), effectiveRunId);
+      storedEvent = { ...eventBody, eventId: slotToEventId(nextSlot), projection };
+      const event = EventSchema.parse(storedEvent);
+      if (projection.target === 'run') {
+        const entry = await getLiveEntry(runsBucket, effectiveRunId);
+        if (!entry) throw new WorkflowRunNotFoundError(effectiveRunId);
+        run = projectRun(WorkflowRunSchema.parse(compact(parse<object>(entry.string()))), event);
+      } else if (projection.target === 'step') {
+        const entry = await getLiveEntry(stepsBucket, effectiveRunId + '.' + data.correlationId);
+        if (!entry) throw new WorkflowWorldError('Step not found', { status: 404 });
+        step = projectStep(StepSchema.parse(compact(parse<object>(entry.string()))), event);
       }
-      storedEvent = appended;
+      if (
+        !(await tryCreate(
+          eventsBucket,
+          eventKey(effectiveRunId, storedEvent.eventId),
+          stringify(storedEvent),
+        ))
+      ) {
+        if (stepCreatedLazily) return createImpl(effectiveRunId, data, params, true);
+        throw new LostProjectionSlot();
+      }
+      await advanceEventCount(logBuckets(), effectiveRunId, nextSlot);
+      await recover(effectiveRunId);
     } else {
       storedEvent = await appendEvent(eventBody);
     }
@@ -2599,7 +2413,15 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     data: CreateEventRequest | RunCreatedEventRequest,
     params?: CreateEventParams,
   ): Promise<EventResult> => {
-    const result = await createImpl(runId, data, params);
+    let result: EventResult;
+    for (;;) {
+      try {
+        result = await createImpl(runId, data, params);
+        break;
+      } catch (error) {
+        if (!(error instanceof LostProjectionSlot)) throw error;
+      }
+    }
     if (entityResolveData(params?.resolveData) === 'none') {
       if (result.run) {
         delete result.run.input;
