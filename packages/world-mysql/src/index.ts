@@ -4,7 +4,7 @@ import { mintedSpecVersion, reenqueueActiveRuns, SPEC_VERSION_CURRENT } from '@w
 import { drizzle } from 'drizzle-orm/mysql2';
 import { createQueue, type MysqlQueueConfig } from './queue.js';
 import * as schema from './schema.js';
-import { createStorage } from './storage.js';
+import { createStorage, startPurgeBackstop } from './storage.js';
 import { createStreamer } from './streamer.js';
 
 export interface MysqlWorldConfig {
@@ -62,6 +62,8 @@ export function createMysqlWorld(
   const queue = createQueue(db, queueConfig);
   const streamer = createStreamer(db);
 
+  let stopPurgeBackstop: (() => Promise<void>) | undefined;
+
   return {
     specVersion: mintedSpecVersion(),
     capabilities: {
@@ -76,13 +78,19 @@ export function createMysqlWorld(
     ...streamer,
     async start() {
       await queue.start();
+      stopPurgeBackstop ??= startPurgeBackstop(db);
       await reenqueueActiveRuns(storage.runs, queue.queue, 'world-mysql');
     },
     stop() {
       queue.stop();
+      const stop = stopPurgeBackstop;
+      stopPurgeBackstop = undefined;
+      void stop?.();
     },
     async close() {
       queue.stop();
+      await stopPurgeBackstop?.();
+      stopPurgeBackstop = undefined;
       await pool.end();
     },
   };
