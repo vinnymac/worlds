@@ -1,7 +1,11 @@
 import { describeStorageContract } from '@fantasticfour/testing';
 import { RedisContainer } from '@testcontainers/redis';
 import { Redis } from '@upstash/redis';
-import { InBandSupersededError, RunNotSupportedError } from '@workflow/errors';
+import {
+  InBandSupersededError,
+  RunNotSupportedError,
+  WorkflowRunNotFoundError,
+} from '@workflow/errors';
 import type { Event, WorkflowRun } from '@workflow/world';
 import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
 import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
@@ -231,6 +235,94 @@ describe('stable v5 contract (Upstash Redis integration)', () => {
           eventData: { deploymentId: 'd', workflowName: 'wf', input: bytes(1) },
         }),
       ).rejects.toBeInstanceOf(RunNotSupportedError);
+    });
+  });
+
+  describe('bulk run APIs', () => {
+    it('getMany keeps input order and answers null for a missing run', async () => {
+      const a = await startedRun();
+      const b = await startedRun();
+      const getMany = runs.getMany;
+      if (!getMany) throw new Error('runs.getMany is not offered');
+      const found = await getMany([b.runId, 'wrun_missing', a.runId, b.runId], {
+        resolveData: 'none',
+      });
+      expect(found.map((run) => run?.runId ?? null)).toEqual([b.runId, null, a.runId, b.runId]);
+      expect(found[0]?.input).toBeUndefined();
+      expect((await getMany([a.runId]))[0]?.input).toEqual(bytes(1));
+      expect(await getMany([])).toEqual([]);
+    });
+
+    it('waitForTerminalStatus polls until the run ends', async () => {
+      const run = await startedRun();
+      const wait = runs.waitForTerminalStatus;
+      if (!wait) throw new Error('runs.waitForTerminalStatus is not offered');
+      const settled = wait(run.runId, { timeoutMs: 5000 });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await events.create(run.runId, {
+        eventType: 'run_completed',
+        eventData: { output: bytes(9) },
+      });
+      const finished = await settled;
+      expect(finished.status).toBe('completed');
+      expect(finished.output).toEqual(bytes(9));
+    });
+
+    it('waitForTerminalStatus returns the live snapshot at its budget or abort', async () => {
+      const run = await startedRun();
+      const wait = runs.waitForTerminalStatus;
+      if (!wait) throw new Error('runs.waitForTerminalStatus is not offered');
+      const started = Date.now();
+      expect((await wait(run.runId, { timeoutMs: 300 })).status).toBe('running');
+      expect(Date.now() - started).toBeLessThan(1000);
+      const aborted = new AbortController();
+      setTimeout(() => aborted.abort(), 50);
+      const before = Date.now();
+      expect((await wait(run.runId, { timeoutMs: 5000, signal: aborted.signal })).status).toBe(
+        'running',
+      );
+      expect(Date.now() - before).toBeLessThan(1500);
+      await expect(wait('wrun_missing', { timeoutMs: 100 })).rejects.toBeInstanceOf(
+        WorkflowRunNotFoundError,
+      );
+    });
+
+    it('cancelMany reports one outcome per run in order with a summary', async () => {
+      const running = await startedRun();
+      const done = await startedRun();
+      await events.create(done.runId, {
+        eventType: 'run_completed',
+        eventData: { output: bytes(3) },
+      });
+      const cancelled = await startedRun();
+      await events.create(cancelled.runId, { eventType: 'run_cancelled' });
+      const cancelMany = runs.cancelMany;
+      if (!cancelMany) throw new Error('runs.cancelMany is not offered');
+      const result = await cancelMany({
+        runIds: [running.runId, done.runId, cancelled.runId, 'wrun_missing'],
+        cancelReason: 'bulk',
+      });
+      expect(result.results).toEqual([
+        { runId: running.runId, outcome: 'cancelled' },
+        { runId: done.runId, outcome: 'not_cancellable', status: 'completed' },
+        { runId: cancelled.runId, outcome: 'already_cancelled' },
+        { runId: 'wrun_missing', outcome: 'not_found' },
+      ]);
+      expect(result.summary).toEqual({
+        requested: 4,
+        cancelled: 1,
+        alreadyCancelled: 1,
+        notCancellable: 1,
+        notFound: 1,
+        failed: 0,
+      });
+      expect((await runs.get(running.runId)).status).toBe('cancelled');
+      const log = await allEvents(running.runId);
+      expect(log.at(-1)).toMatchObject({
+        eventType: 'run_cancelled',
+        eventData: { cancelReason: 'bulk' },
+      });
+      await expect(cancelMany({ runIds: [] })).rejects.toThrow();
     });
   });
 
