@@ -433,6 +433,17 @@ describe('Audit: adversarial v5 migration probes', () => {
     expect(tags.map((t) => t.tag)).toContain('0005_workflow_v5_slot_identity');
 
     // Legacy data still reads through the v5 storage.
+    const admitted = await events.create(null, {
+      eventType: 'run_created',
+      eventData: {
+        workflowName: 'upgraded',
+        deploymentId: 'upgrade',
+        input: new Uint8Array([1]),
+        startHook: { token: 'post-migration-start-hook' },
+      },
+    });
+    expect(admitted.run?.startHook?.hookId).toMatch(/^hook_/);
+
     const legacyRun = await runs.get(legacyRunId);
     expect(legacyRun.status).toBe('running');
     const legacyList = await events.list({ runId: legacyRunId });

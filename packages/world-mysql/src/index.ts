@@ -1,3 +1,4 @@
+import { capabilities } from './capabilities.js';
 import mysql from 'mysql2/promise';
 import type { World } from '@workflow/world';
 import { mintedSpecVersion, reenqueueActiveRuns, SPEC_VERSION_CURRENT } from '@workflow/world';
@@ -66,13 +67,7 @@ export function createMysqlWorld(
 
   return {
     specVersion: mintedSpecVersion(),
-    capabilities: {
-      // tokenRetentionUntil is enforced end to end (hook create guard,
-      // terminal-run cleanup, read availability), so retained hooks work.
-      hookRetention: { active: true },
-      hookForceClaim: true,
-      dynamicWorkflowCode: true,
-    },
+    capabilities,
     ...storage,
     ...queue,
     ...streamer,
