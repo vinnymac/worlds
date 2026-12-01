@@ -123,6 +123,13 @@ Declared capabilities:
   `step_started` on one records creation on itself. The world mints spec 9;
   forcing spec 10 is refused at construction.
 
+- `events.subscribe`: a snapshot listener on the run's `events` collection,
+  started after the given slot. Events reach the consumer once, in slot order;
+  a skipped slot, a failing consumer or a listener error ends the feed through
+  `onError`, and the runtime's own poll covers the rest. Each live
+  subscription holds one listener open, so Firestore bills a read per delivered
+  event.
+
 Not declared:
 
 | Capability   | Why                         |

@@ -799,6 +799,77 @@ describe('stable v5 contract (Firestore integration)', () => {
     });
   });
 
+  describe('events.subscribe', () => {
+    async function waitFor(condition: () => boolean, label: string) {
+      const deadline = Date.now() + 15_000;
+      while (!condition()) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
+
+    it('replays the tail after a slot, then follows new events in slot order', async () => {
+      const run = await createRun();
+      const seen: string[] = [];
+      const unsubscribe = storage.events.subscribe!(run.runId, 1, (event) => {
+        seen.push(event.eventType);
+      });
+      try {
+        await storage.events.create(run.runId, { eventType: 'run_started' });
+        await waitFor(() => seen.length === 1, 'run_started');
+        await storage.events.create(run.runId, {
+          eventType: 'step_created',
+          correlationId: 'sub-step',
+          eventData: { stepName: 's', input: [] },
+        });
+        await storage.events.create(run.runId, {
+          eventType: 'run_completed',
+          eventData: { output: [] },
+        });
+        await waitFor(() => seen.length === 3, 'later events');
+        expect(seen).toEqual(['run_started', 'step_created', 'run_completed']);
+      } finally {
+        unsubscribe();
+      }
+    });
+
+    it('starts from slot 0 with run_created and stops after unsubscribe', async () => {
+      const run = await createRun();
+      const seen: string[] = [];
+      const unsubscribe = storage.events.subscribe!(run.runId, 0, (event) => {
+        seen.push(event.eventType);
+      });
+      await waitFor(() => seen.length === 1, 'run_created');
+      expect(seen).toEqual(['run_created']);
+      unsubscribe();
+      unsubscribe();
+      await storage.events.create(run.runId, { eventType: 'run_started' });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      expect(seen).toEqual(['run_created']);
+    });
+
+    it('reports a failing consumer through onError and stops', async () => {
+      const run = await createRun();
+      const errors: unknown[] = [];
+      const unsubscribe = storage.events.subscribe!(
+        run.runId,
+        0,
+        () => {
+          throw new Error('consumer failed');
+        },
+        { onError: (error) => errors.push(error) },
+      );
+      try {
+        await waitFor(() => errors.length === 1, 'onError');
+        await storage.events.create(run.runId, { eventType: 'run_started' });
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(errors).toHaveLength(1);
+      } finally {
+        unsubscribe();
+      }
+    });
+  });
+
   describe('runs.deleteDataMany', () => {
     it('reports each outcome and is idempotent', async () => {
       const running = await createRun();

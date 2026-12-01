@@ -13,6 +13,7 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import type {
+  EventsSubscribeOptions,
   CreateEventParams,
   DeleteRunDataResult,
   DeleteRunsDataRequest,
@@ -2648,6 +2649,57 @@ export function createStorage(
 
     events: {
       create,
+
+      subscribe(
+        runId: string,
+        afterSlot: number,
+        onEvent: (event: Event) => void,
+        options?: EventsSubscribeOptions,
+      ): () => void {
+        let nextSlot = Math.max(afterSlot + 1, FIRST_EVENT_SLOT);
+        let stopped = false;
+        let stopListener: (() => void) | undefined;
+        const stop = () => {
+          stopped = true;
+          stopListener?.();
+        };
+        const fail = (error: unknown) => {
+          if (stopped) return;
+          stop();
+          options?.onError?.(error);
+        };
+        try {
+          const events = firestore.collection('workflow_runs').doc(runId).collection('events');
+          const tail =
+            afterSlot >= FIRST_EVENT_SLOT
+              ? events.where('eventId', '>', slotToEventId(afterSlot))
+              : events;
+          stopListener = tail.orderBy('eventId', 'asc').onSnapshot((snapshot) => {
+            for (const change of snapshot.docChanges()) {
+              if (stopped) return;
+              if (change.type !== 'added') continue;
+              const event = eventFromDoc(change.doc.data());
+              const slot = eventIdToSlot(event.eventId);
+              if (slot === null || slot < nextSlot) continue;
+              if (slot > nextSlot) {
+                fail(new Error(`Event feed of ${runId} skipped slot ${nextSlot}`));
+                return;
+              }
+              nextSlot = slot + 1;
+              try {
+                onEvent(event);
+              } catch (error) {
+                fail(error);
+                return;
+              }
+            }
+          }, fail);
+        } catch (error) {
+          queueMicrotask(() => fail(error));
+        }
+        if (stopped) stopListener?.();
+        return stop;
+      },
 
       async get(runId: string, eventId: string, params?: GetEventParams): Promise<Event> {
         const doc = await firestore
