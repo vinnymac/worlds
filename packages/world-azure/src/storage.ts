@@ -15,6 +15,7 @@ import type {
   CreateEventRequest,
   Event,
   EventResult,
+  EventsResolveData,
   GetEventParams,
   GetHookParams,
   GetStepParams,
@@ -26,7 +27,6 @@ import type {
   ListWorkflowRunStepsParams,
   ListWorkflowRunsParams,
   PaginatedResponse,
-  ResolveData,
   RunCreatedEventRequest,
   Step,
   StepWithoutData,
@@ -37,6 +37,7 @@ import type {
 } from '@workflow/world';
 import {
   applyAttributeChanges,
+  entityResolveData,
   EventSchema,
   eventIdToSlot,
   FIRST_EVENT_SLOT,
@@ -129,67 +130,14 @@ function resolveMaxEventsPerRun(configured: number | undefined): number {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_EVENTS_PER_RUN;
 }
 
-interface SerializedError {
-  message: string;
-  stack?: string;
-  code?: string;
-}
-
-function isValidData(data: unknown): data is Record<string, unknown> & { error?: unknown } {
-  return typeof data === 'object' && data !== null;
-}
-
-function deserializeRunError(data: unknown): WorkflowRun {
-  if (!isValidData(data)) {
-    throw new WorkflowWorldError('Invalid run data', { status: 500 });
-  }
-
-  if (!data.error) {
-    return data as WorkflowRun;
-  }
-
-  const error = data.error as {
-    message?: string;
-    stack?: string;
-    code?: string;
-  };
-  return {
-    ...data,
-    error: {
-      message: error.message || '',
-      stack: error.stack,
-      code: error.code,
-    },
-  } as WorkflowRun;
-}
-
-function deserializeStepError(data: unknown): Step {
-  if (!isValidData(data)) {
-    throw new WorkflowWorldError('Invalid step data', { status: 500 });
-  }
-
-  if (!data.error) {
-    return data as Step;
-  }
-
-  const error = data.error as {
-    message?: string;
-    stack?: string;
-    code?: string;
-  };
-  return {
-    ...data,
-    error: {
-      message: error.message || '',
-      stack: error.stack,
-      code: error.code,
-    },
-  } as Step;
-}
-
 /**
  * Cosmos DB stores dates as ISO strings. Convert them back to Date objects.
  */
+function decodeStored(value: unknown): unknown {
+  if (!value) return undefined;
+  return decodeCbor(value) ?? undefined;
+}
+
 function fromCosmosTimestamp(value: unknown): Date | undefined {
   if (!value) return undefined;
   if (value instanceof Date) return value;
@@ -200,15 +148,15 @@ function fromCosmosTimestamp(value: unknown): Date | undefined {
 }
 
 /**
- * Filter data based on ResolveData parameter.
+ * Filter data based on EventsResolveData parameter.
  * When resolveData is 'none', strips specified keys to reduce data transfer.
  */
 function filterData<T extends object>(
   data: T,
-  resolveData: ResolveData | undefined,
+  resolveData: EventsResolveData | undefined,
   keysToStrip: (keyof T)[],
 ): T {
-  if (resolveData === 'none') {
+  if (entityResolveData(resolveData) === 'none') {
     const newData = { ...data };
     for (const key of keysToStrip) {
       if (key in newData) {
@@ -220,35 +168,22 @@ function filterData<T extends object>(
   return data;
 }
 
+function filterRunData<T extends WorkflowRun>(
+  run: T,
+  resolveData: EventsResolveData | undefined,
+): T {
+  return filterData(run, resolveData, ['input', 'output', 'dynamicWorkflowCode']);
+}
+
 /**
  * Filter hook data based on resolveData parameter
  */
-function filterHookData(hook: Hook, resolveData: ResolveData): Hook {
-  if (resolveData === 'none' && 'metadata' in hook) {
+function filterHookData(hook: Hook, resolveData: EventsResolveData | undefined): Hook {
+  if (entityResolveData(resolveData) === 'none' && 'metadata' in hook) {
     const { metadata: _, ...rest } = hook;
     return { metadata: undefined, ...rest };
   }
   return hook;
-}
-
-/**
- * Serialize an event error payload for Cosmos DB storage. Handles both plain
- * string errors and structured { message, stack, code } objects, and lets the
- * event supply an explicit errorCode/stack (run_failed / step_failed carry
- * these alongside the error itself).
- */
-function serializeEventError(
-  error: unknown,
-  overrides: { code?: unknown; stack?: unknown } = {},
-): SerializedError {
-  const base =
-    typeof error === 'object' && error !== null
-      ? (error as { message?: string; stack?: string; code?: string })
-      : {};
-  const message = typeof error === 'string' ? error : (base.message ?? 'Unknown error');
-  const stack = typeof overrides.stack === 'string' ? overrides.stack : base.stack;
-  const code = typeof overrides.code === 'string' ? overrides.code : base.code;
-  return { message, ...(stack !== undefined && { stack }), ...(code !== undefined && { code }) };
 }
 
 /**
@@ -275,15 +210,20 @@ function toResourceBody(doc: CosmosDoc): JSONObject {
  */
 function deserializeRun(doc: Record<string, unknown>): WorkflowRun {
   const data = stripCosmosMetadata(doc);
-  return deserializeRunError({
-    ...data,
-    input: data.input ? decodeCbor(data.input) : undefined,
-    output: data.output ? decodeCbor(data.output) : undefined,
+  const { startHook, dynamicWorkflowCode, purgePending: _purgePending, ...rest } = data;
+  return {
+    ...rest,
+    input: decodeStored(data.input),
+    output: decodeStored(data.output),
+    error: decodeStored(data.error),
+    dynamicWorkflowCode: decodeStored(dynamicWorkflowCode),
+    startHook: decodeStored(startHook),
     createdAt: fromCosmosTimestamp(data.createdAt),
     updatedAt: fromCosmosTimestamp(data.updatedAt),
     startedAt: fromCosmosTimestamp(data.startedAt),
     completedAt: fromCosmosTimestamp(data.completedAt),
-  });
+    expiredAt: fromCosmosTimestamp(data.expiredAt),
+  } as WorkflowRun;
 }
 
 /**
@@ -291,16 +231,17 @@ function deserializeRun(doc: Record<string, unknown>): WorkflowRun {
  */
 function deserializeStep(doc: Record<string, unknown>): Step {
   const data = stripCosmosMetadata(doc);
-  return deserializeStepError({
+  return {
     ...data,
-    input: data.input ? decodeCbor(data.input) : undefined,
-    output: data.output ? decodeCbor(data.output) : undefined,
+    input: decodeStored(data.input),
+    output: decodeStored(data.output),
+    error: decodeStored(data.error),
     createdAt: fromCosmosTimestamp(data.createdAt),
     updatedAt: fromCosmosTimestamp(data.updatedAt),
     startedAt: fromCosmosTimestamp(data.startedAt),
     completedAt: fromCosmosTimestamp(data.completedAt),
     retryAfter: fromCosmosTimestamp(data.retryAfter),
-  });
+  } as Step;
 }
 
 /**
@@ -335,6 +276,7 @@ function deserializeHook(doc: Record<string, unknown>): Hook {
     createdAt: fromCosmosTimestamp(data.createdAt) || new Date(),
     metadata,
     isWebhook: data.isWebhook,
+    isSystem: data.isSystem,
   });
 }
 
@@ -462,7 +404,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
   }
 
   /** Parse a committed event document into the contract Event. */
-  function toEvent(eventDoc: CosmosDoc, resolveData: ResolveData): Event {
+  function toEvent(eventDoc: CosmosDoc, resolveData: EventsResolveData): Event {
     return stripEventDataRefs(EventSchema.parse(compact(deserializeEvent(eventDoc))), resolveData);
   }
 
@@ -658,7 +600,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
           doc.status = 'failed';
           doc.completedAt = now.toISOString();
           if (eventData?.error !== undefined) {
-            doc.error = serializeEventError(eventData.error, { code: eventData.errorCode });
+            doc.error = encodeCbor(eventData.error);
           }
           // WorkflowRun carries the machine-readable code top-level too.
           if (typeof eventData?.errorCode === 'string') {
@@ -826,14 +768,14 @@ export function createStorage(config: CosmosStorageConfig): Storage {
           doc.status = 'failed';
           doc.completedAt = now.toISOString();
           if (eventData?.error !== undefined) {
-            doc.error = serializeEventError(eventData.error, { stack: eventData.stack });
+            doc.error = encodeCbor(eventData.error);
           }
           break;
         }
         case 'step_retrying': {
           doc.status = 'pending';
           if (eventData?.error !== undefined) {
-            doc.error = serializeEventError(eventData.error, { stack: eventData.stack });
+            doc.error = encodeCbor(eventData.error);
           }
           if (eventData?.retryAfter !== undefined) {
             doc.retryAfter = new Date(eventData.retryAfter as string | number | Date).toISOString();
@@ -1252,7 +1194,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
   /** Load a run's full event log for the run_started preload, in slot order. */
   async function preloadAllEvents(
     runId: string,
-    resolveData: ResolveData,
+    resolveData: EventsResolveData,
   ): Promise<{ events: Event[]; cursor: string | null; hasMore: false }> {
     const eventsQuery: SqlQuerySpec = {
       query: 'SELECT * FROM c WHERE c.type = "event" AND c.runId = @runId ORDER BY c.eventId ASC',
@@ -1322,7 +1264,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
   async function reportSkippedSlots(
     result: EventResult,
     askedForRaw: number,
-    resolveData: ResolveData,
+    resolveData: EventsResolveData,
   ): Promise<EventResult> {
     if (!result.event) {
       return result;
@@ -1368,7 +1310,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
   async function handleLegacyEvent(
     runId: string,
     data: CreateEventRequest | RunCreatedEventRequest,
-    resolveData: ResolveData,
+    resolveData: EventsResolveData,
   ): Promise<EventResult> {
     switch (data.eventType) {
       case 'run_cancelled': {
@@ -1378,7 +1320,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
           const doc = await getRunDoc(runId);
           if (!doc) return {};
           if (doc.status === 'cancelled') {
-            return { run: filterData(deserializeRun(doc), resolveData, ['input', 'output']) };
+            return { run: filterRunData(deserializeRun(doc), resolveData) };
           }
           const now = new Date();
           doc.status = 'cancelled';
@@ -1404,7 +1346,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
             throw error;
           }
           await cleanupRunScopedEntities(runId);
-          return { run: filterData(deserializeRun(doc), resolveData, ['input', 'output']) };
+          return { run: filterRunData(deserializeRun(doc), resolveData) };
         }
         throw lastError ?? new WorkflowWorldError(`Failed to cancel legacy run "${runId}"`);
       }
@@ -1484,7 +1426,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
       );
       return {
         event: toEvent(eventDoc, resolveData),
-        run: filterData(run, resolveData, ['input', 'output']),
+        run: filterRunData(run, resolveData),
         maxEvents: maxEventsPerRun,
       };
     }
@@ -1582,7 +1524,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         const eventDoc = await commitEventAtNextSlot(body);
         return {
           event: toEvent(eventDoc, resolveData),
-          run: filterData(deserializeRun(runDoc), resolveData, ['input', 'output']),
+          run: filterRunData(deserializeRun(runDoc), resolveData),
           maxEvents: maxEventsPerRun,
         };
       }
@@ -1761,7 +1703,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
             ]);
             return {
               event: toEvent(eventDoc, resolveData),
-              run: filterData(deserializeRun(doc), resolveData, ['input', 'output']),
+              run: filterRunData(deserializeRun(doc), resolveData),
             };
           } catch (error: unknown) {
             // The claim Create is the batch's last operation; its 409 means
@@ -1793,10 +1735,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         // per-run event ceiling only from the run_started response, so it
         // must be present on this path too.
         if (runStatus === 'running' && runDoc) {
-          const run = filterData(deserializeRun(runDoc), resolveData, [
-            'input',
-            'output',
-          ]) as WorkflowRun;
+          const run = filterRunData(deserializeRun(runDoc), resolveData);
           if (params?.skipPreload) {
             return { run, maxEvents: maxEventsPerRun };
           }
@@ -1815,7 +1754,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
           eventData,
           body,
         );
-        const filtered = filterData(run, resolveData, ['input', 'output']) as WorkflowRun;
+        const filtered = filterRunData(run, resolveData) as WorkflowRun;
         if (params?.skipPreload) {
           return {
             ...(eventDoc && { event: toEvent(eventDoc, resolveData) }),
@@ -1845,7 +1784,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         );
         return {
           ...(eventDoc && { event: toEvent(eventDoc, resolveData) }),
-          run: filterData(run, resolveData, ['input', 'output']),
+          run: filterRunData(run, resolveData),
           maxEvents: maxEventsPerRun,
         };
       }
@@ -1980,7 +1919,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
     runs: {
       async get(runId: string, params?: GetWorkflowRunParams) {
         const run = await getRun(runId);
-        return filterData(run, params?.resolveData, ['input', 'output']);
+        return filterRunData(run, params?.resolveData);
       },
 
       async list(
@@ -1998,9 +1937,15 @@ export function createStorage(config: CosmosStorageConfig): Storage {
           });
         }
 
-        if (params?.status) {
-          conditions.push('c.status = @status');
-          parameters.push({ name: '@status', value: params.status });
+        if (params?.status !== undefined) {
+          const statuses = Array.isArray(params.status) ? params.status : [params.status];
+          if (statuses.length === 0) {
+            return { data: [], cursor: null, hasMore: false };
+          }
+          conditions.push(`c.status IN (${statuses.map((_, i) => `@status${i}`).join(', ')})`);
+          statuses.forEach((status, i) => {
+            parameters.push({ name: `@status${i}`, value: status });
+          });
         }
 
         // Order and paginate by runId (monotonic ULID); createdAt has
@@ -2027,7 +1972,7 @@ export function createStorage(config: CosmosStorageConfig): Storage {
         return {
           data: values.map((doc: Record<string, unknown>) => {
             const run = deserializeRun(doc);
-            return filterData(run, params?.resolveData, ['input', 'output']);
+            return filterRunData(run, params?.resolveData);
           }),
           cursor:
             values.length > 0
