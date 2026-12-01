@@ -1,6 +1,10 @@
 import { capabilities } from './capabilities.js';
 import type { Storage, World } from '@workflow/world';
-import { mintedSpecVersion, reenqueueActiveRuns, SPEC_VERSION_CURRENT } from '@workflow/world';
+import {
+  mintedSpecVersion,
+  reenqueueActiveRuns,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+} from '@workflow/world';
 import { Redis } from 'ioredis';
 import createPostgres from 'postgres';
 import type { PostgresWorldConfig } from './config.js';
@@ -51,7 +55,7 @@ export function createWorld(
   subscribeToRunUpdates(listener: RunUpdateListener): () => void;
 } {
   const requestedSpec = Number(process.env.WORKFLOW_SPEC_VERSION);
-  if (Number.isInteger(requestedSpec) && requestedSpec > SPEC_VERSION_CURRENT) {
+  if (Number.isInteger(requestedSpec) && requestedSpec > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
     throw new Error(`Postgres + Redis World cannot mint Workflow spec ${requestedSpec}`);
   }
 
@@ -89,7 +93,7 @@ export function createWorld(
     // Event ids are slot-numbered and allocated at the commit inside the
     // INSERT, so this World is current-spec compliant by construction (no
     // pre-assigned positions, no noop sealing needed).
-    specVersion: mintedSpecVersion(),
+    specVersion: mintedSpecVersion(process.env, capabilities),
     capabilities,
     ...storage,
     ...streamer,

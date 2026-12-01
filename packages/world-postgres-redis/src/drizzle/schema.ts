@@ -185,6 +185,11 @@ export const steps = schema.table(
   (tb) => [index().on(tb.runId), index().on(tb.status)],
 );
 
+export const inBandFences = schema.table('workflow_in_band_fences', {
+  runId: text('run_id').primaryKey(),
+  seqInBand: integer('seq_in_band').notNull(),
+});
+
 export const startHookAdmissions = schema.table(
   'workflow_start_hook_admissions',
   {

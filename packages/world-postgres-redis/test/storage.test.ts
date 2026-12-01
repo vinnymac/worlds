@@ -1,3 +1,5 @@
+import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
+import { IN_BAND_SEQ_AT_RUN_CREATION } from '@workflow/world';
 import { capabilities } from '../src/capabilities.js';
 import { ulid } from 'ulid';
 import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
@@ -390,10 +392,11 @@ describe('Storage (Postgres integration)', () => {
   });
 
   async function truncateTables() {
-    await sql`TRUNCATE TABLE workflow.workflow_start_hook_admissions, workflow.workflow_events, workflow.workflow_event_slots, workflow.workflow_steps, workflow.workflow_hooks, workflow.workflow_waits, workflow.workflow_runs, workflow.workflow_stream_chunks, workflow.workflow_pending_purges RESTART IDENTITY CASCADE`;
+    await sql`TRUNCATE TABLE workflow.workflow_in_band_fences, workflow.workflow_start_hook_admissions, workflow.workflow_events, workflow.workflow_event_slots, workflow.workflow_steps, workflow.workflow_hooks, workflow.workflow_waits, workflow.workflow_runs, workflow.workflow_stream_chunks, workflow.workflow_pending_purges RESTART IDENTITY CASCADE`;
   }
 
   beforeAll(async () => {
+    vi.stubEnv('WORKFLOW_SPEC_VERSION', '8');
     // Start PostgreSQL container
     container = await new PostgreSqlContainer('postgres:15-alpine').start();
     const dbUrl = container.getConnectionUri();
@@ -428,6 +431,7 @@ describe('Storage (Postgres integration)', () => {
   });
 
   afterAll(async () => {
+    vi.unstubAllEnvs();
     await sql.end();
     await container.stop();
   });
@@ -481,6 +485,15 @@ describe('Storage (Postgres integration)', () => {
         .set({ tokenRetentionUntil: new Date(actualNow() - 1000) })
         .where(lte(Schema.hooks.tokenRetentionUntil, until));
     },
+  });
+
+  inBandFenceConformance({
+    name: 'postgres-redis',
+    events: () => events,
+    capabilities: () => capabilities,
+    newRunId: () => `wrun_${ulid()}`,
+    atRunCreation: IN_BAND_SEQ_AT_RUN_CREATION,
+    secondEvents: () => createEventsStorage(drizzle),
   });
 
   describeStorageContract(() => ({ events, runs, steps }));
