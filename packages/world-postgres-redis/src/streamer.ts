@@ -35,6 +35,7 @@ interface StreamChunkEvent {
   id: `chnk_${string}`;
   data: Uint8Array;
   eof: boolean;
+  runId: string | null;
 }
 
 class Rc<T extends { drop(): void }> {
@@ -62,7 +63,7 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
   const events = new EventEmitter<{
     [key: `strm:${string}`]: [StreamChunkEvent];
   }>();
-  const { streams } = Schema;
+  const { streams, runs } = Schema;
   const genChunkId = () => `chnk_${ulid()}` as const;
   const mutexes = new Map<string, Rc<{ drop(): void; mutex: Mutex }>>();
   const getMutex = (key: string) => {
@@ -77,6 +78,35 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
     return mutex.acquire();
   };
 
+  function liveScope(runId: string) {
+    return and(
+      sql`(${streams.runId} = ${runId} OR ${streams.runId} IS NULL)`,
+      sql`NOT EXISTS (SELECT 1 FROM ${runs} WHERE ${runs.runId} = ${runId}
+        AND ${runs.expiredAt} IS NOT NULL)`,
+    );
+  }
+
+  async function runExpired(runId: string): Promise<boolean> {
+    const [run] = await drizzle
+      .select({ expiredAt: runs.expiredAt })
+      .from(runs)
+      .where(eq(runs.runId, runId));
+    return Boolean(run?.expiredAt);
+  }
+
+  async function appendChunks(runId: string, rows: (typeof streams.$inferInsert)[]) {
+    return drizzle.transaction(async (tx) => {
+      const [run] = await tx
+        .select({ expiredAt: runs.expiredAt })
+        .from(runs)
+        .where(eq(runs.runId, runId))
+        .for('share');
+      if (run?.expiredAt) return false;
+      await tx.insert(streams).values(rows);
+      return true;
+    });
+  }
+
   const STREAM_TOPIC = 'workflow_event_chunk';
   postgres.listen(STREAM_TOPIC, async (msg) => {
     const parsed = parseStreamPublishMessage(msg);
@@ -90,13 +120,12 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
     const resource = getMutex(key);
     await resource.mutex.andThen(async () => {
       const [value] = await drizzle
-        .select({ eof: streams.eof, data: streams.chunkData })
+        .select({ eof: streams.eof, data: streams.chunkData, runId: streams.runId })
         .from(streams)
         .where(and(eq(streams.streamId, parsed.streamId), eq(streams.chunkId, parsed.chunkId)))
         .limit(1);
       if (!value) return;
-      const { data, eof } = value;
-      events.emit(key, { id: parsed.chunkId, data, eof });
+      events.emit(key, { id: parsed.chunkId, ...value });
     });
   });
 
@@ -114,14 +143,16 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
         const runId = await _runId;
 
         const chunkId = genChunkId();
-        await drizzle.insert(streams).values({
-          chunkId,
-          streamId: name,
-          runId,
-          chunkData: !Buffer.isBuffer(chunk) ? Buffer.from(chunk) : chunk,
-          eof: false,
-        });
-        notifyChunk(name, chunkId);
+        const written = await appendChunks(runId, [
+          {
+            chunkId,
+            streamId: name,
+            runId,
+            chunkData: !Buffer.isBuffer(chunk) ? Buffer.from(chunk) : chunk,
+            eof: false,
+          },
+        ]);
+        if (written) notifyChunk(name, chunkId);
       },
 
       async writeMulti(
@@ -139,7 +170,7 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
           chunkData: !Buffer.isBuffer(chunk) ? Buffer.from(chunk) : chunk,
           eof: false,
         }));
-        await drizzle.insert(streams).values(values);
+        if (!(await appendChunks(runId, values))) return;
         for (const value of values) {
           notifyChunk(name, value.chunkId);
         }
@@ -150,25 +181,41 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
         const runId = await _runId;
 
         const chunkId = genChunkId();
-        await drizzle.insert(streams).values({
-          chunkId,
-          streamId: name,
-          runId,
-          chunkData: Buffer.from([]),
-          eof: true,
-        });
-        notifyChunk(name, chunkId);
+        const written = await appendChunks(runId, [
+          {
+            chunkId,
+            streamId: name,
+            runId,
+            chunkData: Buffer.from([]),
+            eof: true,
+          },
+        ]);
+        if (written) notifyChunk(name, chunkId);
       },
 
       async get(
-        _runId: string,
+        runId: string,
         name: string,
         startIndex?: number,
       ): Promise<ReadableStream<Uint8Array>> {
         const cleanups: (() => void)[] = [];
+        let closed = false;
+        function cleanup() {
+          closed = true;
+          for (const fn of cleanups.splice(0)) fn();
+        }
 
         return new ReadableStream<Uint8Array>({
           async start(controller) {
+            function close() {
+              if (closed) return;
+              cleanup();
+              controller.close();
+            }
+            if (await runExpired(runId)) {
+              close();
+              return;
+            }
             // an empty string is always < than any string,
             // so `'' < ulid()` and `ulid() < ulid()` (maintaining order)
             let lastChunkId = '';
@@ -196,18 +243,19 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
                 controller.enqueue(new Uint8Array(msg.data));
               }
               if (msg.eof) {
-                controller.close();
+                close();
               }
               lastChunkId = msg.id;
             };
 
             function enqueue(msg: { id: string; data: Uint8Array; eof: boolean }) {
-              if (shouldSkipChunk(msg.id)) return;
+              if (closed || shouldSkipChunk(msg.id)) return;
               if (shouldApplyOffset()) return;
               enqueueChunkData(msg);
             }
 
             function onData(data: StreamChunkEvent) {
+              if (closed || (data.runId !== null && data.runId !== runId)) return;
               if (buffer) {
                 buffer.push(data);
                 return;
@@ -226,18 +274,34 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
                 data: streams.chunkData,
               })
               .from(streams)
-              .where(and(eq(streams.streamId, name)))
+              .where(and(liveScope(runId), eq(streams.streamId, name)))
               .orderBy(streams.chunkId);
 
+            if (await runExpired(runId)) {
+              close();
+              return;
+            }
+            if (closed) return;
+            const expiry = setInterval(() => {
+              void runExpired(runId)
+                .then((expired) => {
+                  if (expired) close();
+                })
+                .catch((error: unknown) => {
+                  if (closed) return;
+                  cleanup();
+                  controller.error(error);
+                });
+            }, 1000);
+            expiry.unref();
+            cleanups.push(() => clearInterval(expiry));
             for (const chunk of [...chunks, ...(buffer ?? [])]) {
               enqueue(chunk);
             }
             buffer = null;
           },
           cancel() {
-            for (const fn of cleanups) {
-              fn();
-            }
+            cleanup();
           },
         });
       },
@@ -251,7 +315,7 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
       },
 
       async getChunks(
-        _runId: string,
+        runId: string,
         name: string,
         options?: GetChunksOptions,
       ): Promise<StreamChunksResponse> {
@@ -283,6 +347,7 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
           .from(streams)
           .where(
             and(
+              liveScope(runId),
               eq(streams.streamId, name),
               eq(streams.eof, false),
               cursorChunkId ? gt(streams.chunkId, cursorChunkId) : undefined,
@@ -297,7 +362,7 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
         const [eofRow] = await drizzle
           .select({ eof: streams.eof })
           .from(streams)
-          .where(and(eq(streams.streamId, name), eq(streams.eof, true)))
+          .where(and(liveScope(runId), eq(streams.streamId, name), eq(streams.eof, true)))
           .limit(1);
 
         const chunks: StreamChunk[] = pageRows.map((row, i) => ({
@@ -320,17 +385,17 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
         };
       },
 
-      async getInfo(_runId: string, name: string): Promise<StreamInfoResponse> {
+      async getInfo(runId: string, name: string): Promise<StreamInfoResponse> {
         const [countResult] = await drizzle
           .select({ count: sql<number>`count(*)::int` })
           .from(streams)
-          .where(and(eq(streams.streamId, name), eq(streams.eof, false)));
+          .where(and(liveScope(runId), eq(streams.streamId, name), eq(streams.eof, false)));
         const dataCount = countResult?.count ?? 0;
 
         const [eofRow] = await drizzle
           .select({ eof: streams.eof })
           .from(streams)
-          .where(and(eq(streams.streamId, name), eq(streams.eof, true)))
+          .where(and(liveScope(runId), eq(streams.streamId, name), eq(streams.eof, true)))
           .limit(1);
 
         return {

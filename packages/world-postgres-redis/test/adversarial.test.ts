@@ -447,15 +447,16 @@ describe('Adversarial audit (Postgres integration)', () => {
       await lsql`INSERT INTO workflow.workflow_hooks (run_id, hook_id, token, owner_id, project_id, environment, spec_version)
         VALUES (${legacyRunId}, 'legacy-hook', 'legacy-token', '', '', '', 4)`;
 
-      // The upgrade: the real setup CLI must apply exactly 0007 on top.
+      // The upgrade: the real setup CLI applies both v5 migrations.
       execSync('pnpm db:push', {
         stdio: 'inherit',
         cwd: process.cwd(),
         env: { ...process.env, WORKFLOW_POSTGRES_URL: legacyUrl, DATABASE_URL: legacyUrl },
       });
       const tags = await lsql`SELECT tag FROM workflow.__migrations ORDER BY tag`;
-      expect(tags.length).toBe(8);
+      expect(tags.length).toBe(9);
       expect(String(tags[7].tag)).toBe('0007_workflow_v5_slots');
+      expect(String(tags[8].tag)).toBe('0008_stable_v5');
 
       const ldrizzle = createClient(lsql);
       const lruns = createRunsStorage(ldrizzle);
@@ -525,7 +526,7 @@ describe('Adversarial audit (Postgres integration)', () => {
     expect(eventIdToSlot(third.event?.eventId ?? '')).toBe(3);
     expect(third.events?.map((e) => eventIdToSlot(e.eventId))).toEqual([1, 2]);
     expect(third.hasMore).toBe(false);
-    expect(third.cursor).toBeNull();
+    expect(third.cursor).toBe(slotToEventId(2));
     // A negative snapshot clamps to 0 instead of crashing slot arithmetic.
     const fourth = await events.create(
       run.runId,
