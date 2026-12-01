@@ -132,12 +132,12 @@ describe('BullMQ queue audit', () => {
         res.end('{"ok":true}');
       }, 300);
     };
-    const run = { runId: 'wrun_serial', runSpecVersion: 9 } as unknown as QueuePayload;
+    const run = { runId: 'wrun_serial', runSpecVersion: 9 } as QueuePayload;
     const step = {
       runId: 'wrun_serial',
       stepId: 'step_1',
       runSpecVersion: 9,
-    } as unknown as QueuePayload;
+    } as QueuePayload;
     const { redis, world } = makeWorld('aud_serial_');
     try {
       await world.start();
