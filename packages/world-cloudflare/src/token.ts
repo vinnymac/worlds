@@ -1,4 +1,4 @@
-import { parse } from '@fantasticfour/shared';
+import { parse, stringify } from '@fantasticfour/shared';
 import type { Hook } from '@workflow/world';
 import type { ApplyEventRequest, EventStore } from './apply-event.js';
 import type { CloudflareStorageConfig } from './storage.js';
@@ -15,6 +15,10 @@ export function tokenCoordinator(
   }
   async function finish(request: ApplyEventRequest) {
     const outcome = await apply({ ...request, tokenHolder: null });
+    if (outcome.ok && outcome.hookToIndex) {
+      const { runId, hookId, token } = outcome.hookToIndex;
+      await env.WORKFLOW_INDEX.put('hookid:' + hookId, stringify({ runId, hookId, token }));
+    }
     await store.put('owner', outcome.ok ? (outcome.hookToIndex ?? null) : null);
     await store.delete('pending');
     return outcome;
@@ -23,9 +27,16 @@ export function tokenCoordinator(
     const pending = await store.get<ApplyEventRequest>('pending');
     if (pending) await finish(pending);
     const stored = await store.get<Hook | null>('owner');
-    if (stored !== undefined) return stored;
-    const legacy = await env.WORKFLOW_INDEX.get(`hook:${token}`);
-    return legacy ? parse<Hook>(legacy) : null;
+    if (stored === null) return null;
+    const legacy = stored === undefined ? await env.WORKFLOW_INDEX.get('hook:' + token) : null;
+    const candidate = stored ?? (legacy ? parse<Hook>(legacy) : null);
+    if (!candidate) return null;
+    const run = env.WORKFLOW_DB.get(env.WORKFLOW_DB.idFromName(candidate.runId));
+    const active = await run.getHook(candidate.hookId);
+    if (active?.token === token) return active;
+    await store.put('owner', null);
+    if (legacy) await env.WORKFLOW_INDEX.delete('hook:' + token);
+    return null;
   }
   return {
     owner,

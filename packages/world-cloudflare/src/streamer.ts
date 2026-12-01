@@ -7,6 +7,7 @@ import type {
 } from '@workflow/world';
 
 export interface CloudflareStreamerConfig {
+  isPurged?(runId: string): Promise<boolean>;
   env: {
     WORKFLOW_STREAMS: StreamDONamespace;
   };
@@ -19,13 +20,16 @@ export interface CloudflareStreamerConfig {
  */
 export interface StreamDOStub {
   /** Returns the chunk index, or `null` when the stream is already closed. */
-  writeChunk(data: Uint8Array): Promise<number | null>;
+  writeChunk(data: Uint8Array): Promise<number | null | 'too-large'>;
   closeStream(): Promise<void>;
   getChunks(params: {
     startIndex: number;
     limit: number;
   }): Promise<{ chunks: Uint8Array[]; done: boolean; tailIndex: number }>;
   getInfo(): Promise<{ tailIndex: number; done: boolean }>;
+  sealRegistry(): Promise<Array<{ name: string; legacy: boolean }>>;
+  purgeChunks(): Promise<void>;
+  resolveStream(name: string, register: boolean): Promise<'legacy' | 'scoped' | null>;
   registerStream(name: string): Promise<void>;
   listStreams(): Promise<string[]>;
 }
@@ -47,11 +51,13 @@ const READ_BATCH_SIZE = 32;
 const DEFAULT_CHUNK_PAGE_SIZE = 100;
 const MAX_CHUNK_PAGE_SIZE = 1000;
 
-export function createStreamer(config: CloudflareStreamerConfig): Streamer {
+export function createStreamer(
+  config: CloudflareStreamerConfig,
+): Streamer & { purgeStreams(runId: string): Promise<void> } {
   const { env } = config;
 
-  const getStreamDO = (streamName: string): StreamDOStub => {
-    const id = env.WORKFLOW_STREAMS.idFromName(`stream:${streamName}`);
+  const streamStub = (address: string): StreamDOStub => {
+    const id = env.WORKFLOW_STREAMS.idFromName(address);
     return env.WORKFLOW_STREAMS.get(id);
   };
 
@@ -60,14 +66,15 @@ export function createStreamer(config: CloudflareStreamerConfig): Streamer {
     return env.WORKFLOW_STREAMS.get(id);
   };
 
-  /** Per-isolate cache so each (runId, stream) pair registers only once. */
-  const registeredStreams = new Set<string>();
+  function address(runId: string, name: string, legacy: boolean) {
+    return legacy ? 'stream:' + name : 'scoped-stream:' + JSON.stringify([runId, name]);
+  }
 
-  async function registerStreamForRun(runId: string, name: string): Promise<void> {
-    const cacheKey = `${runId}\u0000${name}`;
-    if (registeredStreams.has(cacheKey)) return;
-    await getRunRegistryDO(runId).registerStream(name);
-    registeredStreams.add(cacheKey);
+  async function getStreamDO(runId: string, name: string, register: boolean) {
+    if (await config.isPurged?.(runId)) throw new Error('Run stream data has been purged');
+    const scope = await getRunRegistryDO(runId).resolveStream(name, register);
+    if (scope === null) throw new Error('Run stream data has been purged');
+    return streamStub(address(runId, name, scope === 'legacy'));
   }
 
   function toBytes(chunk: string | Uint8Array): Uint8Array {
@@ -78,33 +85,37 @@ export function createStreamer(config: CloudflareStreamerConfig): Streamer {
    * thrown error (thrown here so no exception crosses the RPC boundary). */
   async function writeChunkOrThrow(stub: StreamDOStub, chunk: string | Uint8Array): Promise<void> {
     const index = await stub.writeChunk(toBytes(chunk));
+    if (index === 'too-large')
+      throw new RangeError('Stream chunk exceeds the Durable Object SQLite value limit');
     if (index === null) {
       throw new Error('Cannot write to a closed stream');
     }
   }
 
   return {
+    async purgeStreams(runId) {
+      const streams = await getRunRegistryDO(runId).sealRegistry();
+      for (const { name, legacy } of streams)
+        await streamStub(address(runId, name, legacy)).purgeChunks();
+    },
     streams: {
       async write(runId: string, name: string, chunk: string | Uint8Array) {
-        await registerStreamForRun(runId, name);
-        await writeChunkOrThrow(getStreamDO(name), chunk);
+        await writeChunkOrThrow(await getStreamDO(runId, name, true), chunk);
       },
 
       async writeMulti(runId: string, name: string, chunks: (string | Uint8Array)[]) {
-        await registerStreamForRun(runId, name);
-        const stub = getStreamDO(name);
+        const stub = await getStreamDO(runId, name, true);
         for (const chunk of chunks) {
           await writeChunkOrThrow(stub, chunk);
         }
       },
 
       async close(runId: string, name: string) {
-        await registerStreamForRun(runId, name);
-        await getStreamDO(name).closeStream();
+        await (await getStreamDO(runId, name, true)).closeStream();
       },
 
-      async get(_runId: string, name: string, startIndex = 0) {
-        const stub = getStreamDO(name);
+      async get(runId: string, name: string, startIndex = 0) {
+        const stub = await getStreamDO(runId, name, false);
 
         // Negative startIndex counts back from the current end, clamped to 0.
         let nextIndex: number;
@@ -123,6 +134,10 @@ export function createStreamer(config: CloudflareStreamerConfig): Streamer {
             // Errors from the DO propagate and error the stream; readers must
             // never see a silently-truncated stream.
             while (!cancelled) {
+              if (await config.isPurged?.(runId)) {
+                controller.close();
+                return;
+              }
               const { chunks, done } = await stub.getChunks({
                 startIndex: nextIndex,
                 limit: READ_BATCH_SIZE,
@@ -153,7 +168,7 @@ export function createStreamer(config: CloudflareStreamerConfig): Streamer {
       },
 
       async getChunks(
-        _runId: string,
+        runId: string,
         name: string,
         options?: GetChunksOptions,
       ): Promise<StreamChunksResponse> {
@@ -163,7 +178,7 @@ export function createStreamer(config: CloudflareStreamerConfig): Streamer {
           throw new Error(`Invalid stream cursor: ${options?.cursor}`);
         }
 
-        const stub = getStreamDO(name);
+        const stub = await getStreamDO(runId, name, false);
         const result = await stub.getChunks({ startIndex, limit: limit + 1 });
         const hasMore = result.chunks.length > limit;
         const data: StreamChunk[] = result.chunks
@@ -178,8 +193,8 @@ export function createStreamer(config: CloudflareStreamerConfig): Streamer {
         };
       },
 
-      async getInfo(_runId: string, name: string): Promise<StreamInfoResponse> {
-        return getStreamDO(name).getInfo();
+      async getInfo(runId: string, name: string): Promise<StreamInfoResponse> {
+        return (await getStreamDO(runId, name, false)).getInfo();
       },
     },
   };

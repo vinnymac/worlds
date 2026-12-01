@@ -26,6 +26,7 @@ import type {
   ListWorkflowRunsParams,
   PaginatedResponse,
   ResolveData,
+  EventsResolveData,
   RunCreatedEventRequest,
   Step,
   StepWithoutData,
@@ -35,7 +36,11 @@ import type {
 } from '@workflow/world';
 import {
   AttributeValidationError,
+  DeleteRunsDataRequestSchema,
+  type DeleteRunDataResult,
+  type DeleteRunsDataRequest,
   EventSchema,
+  entityResolveData,
   type EventListResponse,
   HookSchema,
   SPEC_VERSION_CURRENT,
@@ -43,7 +48,7 @@ import {
   stripEventDataRefs,
   WorkflowRunSchema,
 } from '@workflow/world';
-import { parse, stringify } from '@fantasticfour/shared';
+import { parse } from '@fantasticfour/shared';
 import { monotonicFactory } from 'ulid';
 import type { ApplyEventFailure, ApplyEventOutcome, ApplyEventRequest } from './apply-event.js';
 import type { SetAttributesOutcome } from './durable-objects/WorkflowRunDO.js';
@@ -53,7 +58,17 @@ import { compact } from './util.js';
  * RPC surface of WorkflowRunDO used by the storage layer. Declared
  * structurally to avoid a circular type reference on the DO class.
  */
+function resolveEvent(event: Event, mode: EventsResolveData): Event {
+  const skipInput =
+    mode === 'skip-step-inputs' &&
+    (event.eventType === 'step_created' || event.eventType === 'step_started');
+  return stripEventDataRefs(event, skipInput ? 'none' : mode);
+}
+
 export interface WorkflowRunDOStub {
+  pendingHookReleases(): Promise<Array<{ hookId: string; token: string }>>;
+  finishHookRelease(hookId: string): Promise<void>;
+  purgeData(runId: string): Promise<DeleteRunDataResult>;
   createTokenHook(token: string, request: ApplyEventRequest): Promise<ApplyEventOutcome>;
   getTokenHook(token: string): Promise<Hook | null>;
   releaseTokenHook(token: string, runId: string, hookId: string): Promise<void>;
@@ -63,6 +78,7 @@ export interface WorkflowRunDOStub {
     options?: { allowReservedAttributes?: boolean },
   ): Promise<SetAttributesOutcome>;
   getRun(): Promise<WorkflowRun | null>;
+  getHook(hookId: string): Promise<Hook | null>;
   getStep(stepId: string): Promise<Step | null>;
   getEvent(eventId: string): Promise<Event | null>;
   listEvents(params?: {
@@ -94,6 +110,7 @@ export interface CloudflareStorageConfig {
     WORKFLOW_DB: WorkflowRunDONamespace;
     WORKFLOW_INDEX: KVNamespace;
   };
+  purgeStreams?(runId: string): Promise<void>;
   deploymentId: string;
   /** Per-run event ceiling reported as `EventResult.maxEvents`. Defaults to
    * `WORKFLOW_MAX_EVENTS` or {@link DEFAULT_MAX_EVENTS_PER_RUN}. */
@@ -195,6 +212,8 @@ function throwOutcomeError(
       throw new WorkflowWorldError(outcome.message, { status: 404 });
     case 'TOO_EARLY':
       throw new TooEarlyError(outcome.message, { retryAfter: outcome.retryAfterSeconds });
+    case 'VALUE_TOO_LARGE':
+      throw new RangeError(outcome.message);
     case 'ATTRIBUTE_INVALID':
       throw new AttributeValidationError(outcome.message);
     case 'RUN_NOT_SUPPORTED':
@@ -238,7 +257,9 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
   const parseRun = (run: WorkflowRun): WorkflowRun => WorkflowRunSchema.parse(compact(run));
   const parseStep = (step: Step): Step => StepSchema.parse(compact(step));
   const parseHook = (hook: Hook): Hook => HookSchema.parse(compact(hook));
-  const parseEvent = (event: Event): Event => EventSchema.parse(compact(event));
+  // The write transaction validated each event. Purged rows retain just their header.
+  const parseEvent = (event: Event): Event =>
+    'eventData' in event ? EventSchema.parse(compact(event)) : event;
 
   const runsGet = async (
     runId: string,
@@ -251,7 +272,11 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
       throw new WorkflowRunNotFoundError(runId);
     }
 
-    return filterData(parseRun(run), params?.resolveData, ['input', 'output']);
+    return filterData(parseRun(run), params?.resolveData, [
+      'input',
+      'output',
+      'dynamicWorkflowCode',
+    ]);
   };
 
   return {
@@ -313,6 +338,35 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         };
       },
 
+      async deleteDataMany(request: DeleteRunsDataRequest) {
+        const { runIds } = DeleteRunsDataRequestSchema.parse(request);
+        const results: DeleteRunDataResult[] = [];
+        for (const runId of runIds) {
+          try {
+            const result = await getRunDO(runId).purgeData(runId);
+            if (result.outcome === 'deleted' || result.outcome === 'already_deleted')
+              await config.purgeStreams?.(runId);
+            results.push(result);
+          } catch {
+            results.push({ runId, outcome: 'failed', code: 'purge_failed', retryable: true });
+          }
+        }
+        const count = (outcome: DeleteRunDataResult['outcome']) =>
+          results.filter((r) => r.outcome === outcome).length;
+        return {
+          results,
+          summary: {
+            requested: results.length,
+            deleted: count('deleted'),
+            alreadyDeleted: count('already_deleted'),
+            skipped: count('skipped'),
+            notCreated: 0,
+            notFound: count('not_found'),
+            failed: count('failed'),
+          },
+        };
+      },
+
       async experimentalSetAttributes(
         runId: string,
         changes: AttributeChange[],
@@ -367,6 +421,27 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
               )
             : await stub.applyEvent(request);
 
+        if (
+          data.eventType === 'hook_disposed' ||
+          ['run_cancelled', 'run_failed', 'run_completed'].includes(data.eventType)
+        ) {
+          for (const released of await stub.pendingHookReleases()) {
+            await getRunDO('token:' + released.token).releaseTokenHook(
+              released.token,
+              effectiveRunId,
+              released.hookId,
+            );
+            await env.WORKFLOW_INDEX.delete('hookid:' + released.hookId);
+            await stub.finishHookRelease(released.hookId);
+          }
+        }
+        if (
+          outcome.ok
+            ? outcome.run?.expiredAt
+            : outcome.code === 'RUN_EXPIRED' && (await stub.getRun())?.expiredAt
+        ) {
+          await config.purgeStreams?.(effectiveRunId);
+        }
         if (!outcome.ok) {
           // A duplicate run_created is the retry of a create whose KV index
           // write may have been lost to a crash after the DO commit. Repair
@@ -403,20 +478,6 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           // queued the put above (resilient bootstrap).
           kvWrites.push(ensureRunIndexed(effectiveRunId, outcome.run));
         }
-        if (outcome.hookToIndex) {
-          const serialized = stringify(outcome.hookToIndex);
-          kvWrites.push(env.WORKFLOW_INDEX.put(`hookid:${outcome.hookToIndex.hookId}`, serialized));
-        }
-        for (const released of outcome.releasedHooks) {
-          kvWrites.push(
-            getRunDO(`token:${released.token}`).releaseTokenHook(
-              released.token,
-              effectiveRunId,
-              released.hookId,
-            ),
-            env.WORKFLOW_INDEX.delete(`hookid:${released.hookId}`),
-          );
-        }
         if (kvWrites.length > 0) {
           await Promise.all(kvWrites);
         }
@@ -425,10 +486,18 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         // paths and every sibling world.
         const resolveData = params?.resolveData ?? 'all';
         const base: EventResult = {
-          event: outcome.event && stripEventDataRefs(outcome.event, resolveData),
-          run: outcome.run,
-          step: outcome.step,
-          hook: outcome.hook,
+          event: outcome.event && resolveEvent(outcome.event, resolveData),
+          run:
+            outcome.run &&
+            filterData(outcome.run, entityResolveData(resolveData), [
+              'input',
+              'output',
+              'dynamicWorkflowCode',
+            ]),
+          step:
+            outcome.step &&
+            filterData(outcome.step, entityResolveData(resolveData), ['input', 'output']),
+          hook: outcome.hook && filterHookData(outcome.hook, entityResolveData(resolveData)),
           wait: outcome.wait,
           ...(outcome.stepCreated ? { stepCreated: true as const } : {}),
           // Server-owned per-run event ceiling; the runtime enforces it. Only
@@ -442,7 +511,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         // of bump-and-report; the union requires the trio together.
         return {
           ...base,
-          events: outcome.eventPage.events.map((e) => stripEventDataRefs(e, resolveData)),
+          events: outcome.eventPage.events.map((e) => resolveEvent(e, resolveData)),
           cursor: outcome.eventPage.cursor,
           hasMore: outcome.eventPage.hasMore,
         };
@@ -458,13 +527,13 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           });
         }
 
-        return stripEventDataRefs(parseEvent(event), params?.resolveData ?? 'all');
+        return resolveEvent(parseEvent(event), params?.resolveData ?? 'all');
       },
 
       async list(params: ListEventsParams): Promise<EventListResponse> {
         params.signal?.throwIfAborted();
         const { runId } = params;
-        const limit = params?.pagination?.limit ?? 100;
+        const limit = params.pagination?.limit;
         const resolveData = params?.resolveData ?? 'all';
 
         const stub = getRunDO(runId);
@@ -476,7 +545,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
 
         return {
           maxEvents: maxEventsPerRun,
-          data: result.data.map((e) => stripEventDataRefs(parseEvent(e), resolveData)),
+          data: result.data.map((e) => resolveEvent(parseEvent(e), resolveData)),
           cursor: result.cursor,
           hasMore: result.hasMore,
         };
@@ -524,7 +593,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         const hasMore = matches.length > limit;
 
         return {
-          data: data.map((e) => stripEventDataRefs(parseEvent(e), resolveData)),
+          data: data.map((e) => resolveEvent(parseEvent(e), resolveData)),
           cursor: hasMore ? (data.at(-1)?.eventId ?? null) : null,
           hasMore,
         };
@@ -575,8 +644,11 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           throw new HookNotFoundError(hookId);
         }
 
-        const hook = parseHook(parse<Hook>(raw));
-        return filterHookData(hook, params?.resolveData ?? 'all');
+        const pointer = parse<Pick<Hook, 'token' | 'runId'>>(raw);
+        const hook = await getRunDO('token:' + pointer.token).getTokenHook(pointer.token);
+        if (!hook || hook.hookId !== hookId || hook.runId !== pointer.runId)
+          throw new HookNotFoundError(hookId);
+        return filterHookData(parseHook(hook), params?.resolveData ?? 'all');
       },
 
       async getByToken(token: string, params?: GetHookParams) {

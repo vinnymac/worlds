@@ -43,6 +43,8 @@ import type {
 } from '@workflow/world';
 import {
   applyAttributeChanges,
+  purgesUserDataOnFinish,
+  type DeleteRunDataResult,
   validateAttributeEventDataSize,
   EventSchema,
   eventIdToSlot,
@@ -52,7 +54,6 @@ import {
   isLegacySpecVersion,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
-  requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   slotToEventId,
   StepSchema,
@@ -125,6 +126,7 @@ export interface ApplyEventRequest {
 }
 
 export type ApplyEventErrorCode =
+  | 'VALUE_TOO_LARGE'
   | 'RUN_NOT_FOUND'
   | 'STEP_NOT_FOUND'
   | 'WAIT_NOT_FOUND'
@@ -195,18 +197,27 @@ function failure(
 export async function listByPrefix<T>(
   store: EventStore,
   prefix: string,
-  params: { limit: number; cursor?: string; sortOrder?: 'asc' | 'desc' },
+  params: { limit?: number; cursor?: string; sortOrder?: 'asc' | 'desc' },
   getId: (item: T) => string,
 ): Promise<{ data: T[]; cursor: string | null; hasMore: boolean }> {
   const { limit, cursor, sortOrder = 'asc' } = params;
   const options: EventStoreListOptions =
     sortOrder === 'desc'
-      ? { prefix, reverse: true, limit: limit + 1, end: cursor ? `${prefix}${cursor}` : undefined }
-      : { prefix, limit: limit + 1, startAfter: cursor ? `${prefix}${cursor}` : undefined };
+      ? {
+          prefix,
+          reverse: true,
+          limit: limit === undefined ? undefined : limit + 1,
+          end: cursor ? `${prefix}${cursor}` : undefined,
+        }
+      : {
+          prefix,
+          limit: limit === undefined ? undefined : limit + 1,
+          startAfter: cursor ? `${prefix}${cursor}` : undefined,
+        };
   const entries = await store.list<T>(options);
   const values = Array.from(entries.values());
-  const hasMore = values.length > limit;
-  const data = values.slice(0, limit);
+  const hasMore = limit !== undefined && values.length > limit;
+  const data = limit === undefined ? values : values.slice(0, limit);
   const last = data.at(-1);
   return {
     data,
@@ -272,12 +283,63 @@ function seedAttributeChanges(attributes: Record<string, string> | undefined): A
   return Object.entries(attributes ?? {}).map(([key, value]) => ({ key, value }));
 }
 
+export async function purgeRunData(
+  store: EventStore,
+  runId: string,
+  now: Date,
+): Promise<DeleteRunDataResult> {
+  const run = await store.get<WorkflowRun>(RUN_KEY);
+  if (!run) return { runId, outcome: 'not_found' };
+  if (!isTerminalWorkflowRunStatus(run.status))
+    return { runId, outcome: 'skipped', reason: 'run_not_terminal', status: run.status };
+  if (run.expiredAt && run.expiredAt <= now) return { runId, outcome: 'already_deleted' };
+  await store.put(RUN_KEY, {
+    ...run,
+    input: undefined,
+    output: undefined,
+    error: undefined,
+    dynamicWorkflowCode: undefined,
+    executionContext: undefined,
+    startHook: undefined,
+    expiredAt: now,
+  });
+  // Page within the transaction so a large log does not fill the isolate heap.
+  for (const prefix of [EVENT_KEY_PREFIX, STEP_KEY_PREFIX]) {
+    let startAfter: string | undefined;
+    for (;;) {
+      const page = await store.list<Event | Step>({ prefix, startAfter, limit: 32 });
+      for (const [key, value] of page) {
+        const scrubbed = { ...value };
+        for (const field of ['eventData', 'input', 'output', 'error'])
+          Reflect.deleteProperty(scrubbed, field);
+        await store.put(key, scrubbed);
+        startAfter = key;
+      }
+      if (page.size < 32) break;
+    }
+  }
+  return { runId, outcome: 'deleted' };
+}
+
 export async function applyEvent(
   store: EventStore,
   ctx: ApplyEventContext,
 ): Promise<ApplyEventOutcome> {
   const outcome = await applyEventCore(store, ctx);
   if (!outcome.ok) return outcome;
+  for (const hook of outcome.releasedHooks) {
+    await store.put('release:' + hook.hookId, hook);
+  }
+  if (
+    outcome.run &&
+    isTerminalWorkflowRunStatus(outcome.run.status) &&
+    purgesUserDataOnFinish(outcome.run.attributes)
+  ) {
+    await purgeRunData(store, ctx.runId, ctx.now);
+    outcome.run = await store.get<WorkflowRun>(RUN_KEY);
+    if (outcome.event)
+      outcome.event = await store.get<Event>(EVENT_KEY_PREFIX + outcome.event.eventId);
+  }
   return decorateWithEventPage(store, ctx, outcome);
 }
 
@@ -381,12 +443,13 @@ async function applyEventCore(
   // on running steps regardless of run state).
   // ============================================================
   let currentRun: WorkflowRun | undefined;
-  const skipRunValidation =
-    data.eventType === 'run_created' ||
-    data.eventType === 'step_completed' ||
-    data.eventType === 'step_retrying';
-  if (!skipRunValidation) {
-    currentRun = await store.get<WorkflowRun>(RUN_KEY);
+  if (data.eventType !== 'run_created') currentRun = await store.get<WorkflowRun>(RUN_KEY);
+  if (
+    currentRun?.expiredAt &&
+    currentRun.expiredAt <= now &&
+    isTerminalWorkflowRunStatus(currentRun.status)
+  ) {
+    return failure('RUN_EXPIRED', `Run "${runId}" has been purged`);
   }
 
   // ============================================================
@@ -457,7 +520,7 @@ async function applyEventCore(
   // VERSION COMPATIBILITY
   // ============================================================
   if (currentRun) {
-    if (requiresNewerWorld(currentRun.specVersion)) {
+    if ((currentRun.specVersion ?? 0) > SPEC_VERSION_CURRENT) {
       return failure(
         'RUN_NOT_SUPPORTED',
         `Run "${runId}" requires a newer world (run specVersion ${currentRun.specVersion}, world ${SPEC_VERSION_CURRENT})`,
@@ -489,7 +552,7 @@ async function applyEventCore(
       await putEvent(event);
       return { ok: true, event, run: currentRun, releasedHooks: [] };
     }
-    if (data.eventType === 'run_started') {
+    if (data.eventType === 'run_started' || data.eventType === 'step_started') {
       return failure(
         'RUN_EXPIRED',
         `Workflow run "${runId}" is already in terminal state "${currentRun.status}"`,
@@ -576,7 +639,7 @@ async function applyEventCore(
   // Non-run_created events require the run to exist (after the resilient
   // start bootstrap had its chance). step_completed / step_retrying skip the
   // run read entirely; their step guard above already proves the run exists.
-  if (!skipRunValidation && data.eventType !== 'run_started' && !currentRun) {
+  if (data.eventType !== 'run_created' && data.eventType !== 'run_started' && !currentRun) {
     return failure('RUN_NOT_FOUND', `Workflow run "${runId}" not found`);
   }
 
@@ -738,7 +801,11 @@ async function applyEventCore(
     }
 
     case 'attr_set': {
-      validateAttributeEventDataSize(data.eventData);
+      try {
+        validateAttributeEventDataSize(data.eventData);
+      } catch (error) {
+        return failure('ATTRIBUTE_INVALID', error instanceof Error ? error.message : String(error));
+      }
       if (!currentRun) {
         return failure('RUN_NOT_FOUND', `Workflow run "${runId}" not found`);
       }
@@ -832,7 +899,12 @@ async function applyEventCore(
         const stepCreatedEvent = buildEvent({
           eventType: 'step_created',
           correlationId: data.correlationId,
-          eventData: { stepName, input },
+          eventData: {
+            stepName,
+            input,
+            workflowName: data.eventData.workflowName,
+            inline: data.eventData.inline,
+          },
         });
         await store.put(stepKey, step);
         await putEvent(stepCreatedEvent);
@@ -861,7 +933,10 @@ async function applyEventCore(
           updatedAt: now,
         }),
       );
-      const event = buildEvent({ ...data });
+      const event = buildEvent({
+        ...data,
+        eventData: data.eventData && { ...data.eventData, input: undefined },
+      });
       await store.put(stepKey, updated);
       await putEvent(event);
       return {
@@ -978,6 +1053,15 @@ async function applyEventCore(
           environment: '',
           createdAt: now,
           specVersion,
+          resumeContext: currentRun && {
+            deploymentId: currentRun.deploymentId,
+            workflowName: currentRun.workflowName,
+            runSpecVersion: currentRun.specVersion,
+            encryptionPublicKey: currentRun.encryptionPublicKey,
+            nodeVersion: currentRun.executionContext?.nodeVersion,
+            workflowCoreVersion: currentRun.executionContext?.workflowCoreVersion,
+            traceCarrier: currentRun.executionContext?.traceCarrier,
+          },
           isWebhook: data.eventData.isWebhook,
           isSystem: data.eventData.isSystem,
         }),

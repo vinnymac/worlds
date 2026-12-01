@@ -11,7 +11,7 @@ pnpm add @fantasticfour/world-cloudflare workflow@5.8.1 @workflow/core@5.8.1 qui
 pnpm add -D wrangler
 ```
 
-Copy the package's `example/` directory into the application. The entry expects your workflow build to export its VM source string from `compiled-workflows.mjs` and register the corresponding host step functions from `compiled-steps.mjs`. Both artifacts must describe the same build. Use the example's Wrangler configuration, create the queue and dead-letter queue, and replace the placeholder KV namespace ID.
+Copy the package's `example/` directory into the application. The included approval workflow has a host step, a sleep, and a hook. Replace its VM source and registered host step with the matching artifacts from your workflow build. Use the example's Wrangler configuration, create the queue and dead-letter queue, and replace the placeholder KV namespace ID.
 
 Workerd needs `WORKFLOW_VM=quickjs`. The helper imports the WASM runtime and its four native extensions as compiled modules and calls core's `setPrecompiledQuickJSModules` before creating the flow handler. The Wrangler rules cover both file extensions. The config selects gzip for payload compression and supplies Workers version metadata for the deployment ID. A deployment ID identifies the build. Operators must keep queue consumers compatible with the runs they receive.
 
@@ -20,3 +20,9 @@ The example exports a queue consumer. It injects the world with `setWorld`, pass
 ## Local verification
 
 `pnpm test` runs unit tests, Durable Object tests in workerd, and a Wrangler integration that executes a step, a sleep and a resumed hook through local Queues. The upstream Node conformance harness cannot inject Worker bindings. Hosted deployment has not been verified.
+
+## Storage and transport limits
+
+The producer checks the UTF-8 size of the serialized queue envelope against 128 KiB. Delays beyond 24 hours carry an absolute deadline across bounded queue sends. Each event payload and stream chunk must fit a single SQLite-backed Durable Object value. Size failures reject the write. Split application streams into smaller chunks.
+
+A run with `$retention: "0"` loses its payloads, step data, event bodies and stream chunks at termination. `runs.deleteDataMany` also supports explicit deletion for terminal runs. New stream names are scoped to their run. Existing registrations retain their previous stream address. Each hook token has an authoritative Durable Object owner. Before upgrading from the KV-only token implementation, drain old writers so every new claim goes through the coordinator. Drain runs with ULID event IDs on their v4 deployment.
