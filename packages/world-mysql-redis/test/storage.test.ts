@@ -65,6 +65,7 @@ describe('Storage (MySQL + Redis integration)', () => {
     await connection.query('SET FOREIGN_KEY_CHECKS = 0');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_start_hook_admissions`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_in_band_fences`');
+    await connection.query('TRUNCATE TABLE `workflow`.`workflow_stream_write_locks`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_events`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_steps`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_hooks`');
@@ -203,6 +204,36 @@ describe('Storage (MySQL + Redis integration)', () => {
       expect(onError).not.toHaveBeenCalled();
     } finally {
       stop();
+    }
+  });
+
+  it('orders session chunks across two writers and waits for durability on close', async () => {
+    const run = await createRun();
+    const a = createStreamer(db).streams;
+    const b = createStreamer(db).streams;
+    const writer = a.createWriteSession?.(run.runId, 'ordered', { writerId: 'wrtr_a' });
+    const other = b.createWriteSession?.(run.runId, 'ordered', { writerId: 'wrtr_b' });
+    if (!writer || !other) throw new Error('Stream write sessions are unavailable');
+
+    const reader = (await a.get(run.runId, 'ordered')).getReader();
+    try {
+      const first = writer.write(0, [new Uint8Array([1]), new Uint8Array([2])]);
+      const second = other.write(0, [new Uint8Array([4]), new Uint8Array([5])]);
+      await Promise.all([first, second]);
+      const last = writer.write(2, [new Uint8Array([3])]);
+      await Promise.all([last, writer.close()]);
+      const bytes: number[] = [];
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes.push(...value);
+      }
+      expect(bytes).toHaveLength(5);
+      expect(bytes.filter((value) => value <= 3)).toEqual([1, 2, 3]);
+      expect(bytes.filter((value) => value > 3)).toEqual([4, 5]);
+      await expect(writer.write(3, ['closed'])).rejects.toThrow('closed');
+    } finally {
+      await reader.cancel();
     }
   });
 
