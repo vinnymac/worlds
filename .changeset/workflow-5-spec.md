@@ -11,8 +11,8 @@
 '@fantasticfour/world-upstash': major
 ---
 
-Migrate every world to the Workflow 5 spec (@workflow/world 5.0.0-beta.33,
-spec version 7).
+Migrate every world to the stable Workflow 5 line (workflow 5.8.1,
+@workflow/world 5.4.1, @workflow/core 5.8.1).
 
 Breaking changes shared by all worlds:
 
@@ -27,12 +27,51 @@ Breaking changes shared by all worlds:
 - Streams move to the streams namespace with runId-first arguments.
 - The step queue is retired. Steps and waits ride the workflow topic;
   waits are plain delaySeconds continuations.
-- specVersion is declared from the spec constants and every package exports a
-  createWorld factory. world-mysql and world-mysql-redis declare and stamp
-  from mintedSpecVersion() so an env pinned world can never stamp a run above
-  the version it advertises; the other eight use SPEC_VERSION_CURRENT.
+- specVersion comes from mintedSpecVersion() with the capabilities each world
+  declares, and every package exports a createWorld factory. A world that
+  declares inBandFence and rateLimits stamps new runs at spec 10, otherwise
+  at 8. Setting WORKFLOW_SPEC_VERSION to a version the world cannot honour
+  throws at construction instead of downgrading quietly.
+- Queue deliveries are authenticated. Worlds declare queueAuthMode
+  'loopback' and check the @workflow/utils queue auth key, so every process
+  that sends or receives needs the same WORKFLOW_QUEUE_AUTH_KEY.
+  world-upstash refuses to start on QStash without signing keys unless
+  dangerouslyAcceptUnsignedDeliveries is set. world-cloudflare's private
+  Queue consumer uses 'skip'.
+- Run retention is enforced. A run finishing with zero retention has its
+  user data, stream chunks and snapshots purged with the terminal write, an
+  interrupted purge is resumed, and purged events read back as bare records.
 - New surface: attr_set events, experimentalSetAttributes, lazy step_started,
-  run attributes, errorCode, and sinceCursor event deltas.
+  run attributes, errorCode, sinceCursor event deltas, the 'skip-step-inputs'
+  resolve mode, status arrays in runs.list, dynamic workflow code, start
+  hooks, and delivery metadata on queue handlers.
+
+Opt-in capabilities, declared only where the store converges under fault
+injection:
+
+- All ten worlds: hookForceClaim, atomicStartHook, inBandFence (spec 9) and
+  rateLimits (spec 10), with streams.createWriteSession, runs.getMany,
+  runs.waitForTerminalStatus, queueBatch and experimental_snapshots.
+- hookRetention, dynamicWorkflowCode and hookResumeDedup: all ten worlds.
+  The SQL worlds add a nullable unique key on (run_id, resume_id) in a new
+  migration.
+- rateEventsInBatch with events.createBatch: world-mysql, world-mysql-redis,
+  world-postgres-redis and world-cloudflare. The others cannot admit a batch
+  at consecutive slots in one atomic step and leave it undeclared; the
+  runtime falls back to single writes, so no feature is lost.
+- maxConcurrency: the three SQL worlds, world-redis and world-redis-bullmq.
+  The rest have no per-run delivery gate that holds across processes.
+- events.subscribe: every world except world-upstash, whose REST transport
+  has no push channel.
+- runs.cancelMany: the SQL, redis family, cloudflare and nats worlds.
+  world-azure and world-firestore-tasks leave it out because the runtime's
+  bulk path skips the wake a single cancel sends.
+
+world-cloudflare now runs the real runtime in workerd on QuickJS with
+precompiled WASM modules. The package ships a Worker example and wrangler
+config, moves hook token ownership to a per-token coordinator, and guards
+the Queues 128 KiB and 24 hour limits. Hosted deployment is not covered by
+the test suite.
 
 Behavior changes worth checking against your callers:
 
@@ -43,6 +82,10 @@ Behavior changes worth checking against your callers:
   stricter guard than either reference keeps, and EntityConflictError is the
   only refusal core's wakeUpRun counts as benign, so waking a run that already
   ended still returns a stoppedCount instead of raising an AggregateError.
+- On runs at spec 9 or later, a valid in-band wait_completed that arrives
+  after the run ended is accepted and appended, as the contract requires.
+  Duplicates, stale fences and out-of-band completions are still refused.
+  Runs at spec 8 or lower keep the refusal described above.
 - hook_disposed is deliberately not fenced. The runtime issues it after a
   terminal transition by design and the disposal destroys the hook entity
   before the append, so refusing it would leave a torn hook with no journal
@@ -64,18 +107,15 @@ Performance and capacity, measured rather than estimated:
 
 - world-redis-bullmq now mirrors every event to a capped per-run Redis Stream
   at `events:stream:{runId}`, for external event log consumers. world-redis
-  already did this; bullmq did not. Two consequences. Each run gains a stream
-  key holding up to 1000 entries, so size Redis for it. And each append costs
-  one extra round trip, measured at about 33 percent lower serial append
-  throughput than 4.x. This is the price of a capability bullmq gained, not a
-  regression in the code it shares with world-redis: the two worlds now issue
-  an identical 9 commands over 3 round trips per append.
+  already did this; bullmq did not. Each run gains a stream key holding up
+  to 1000 entries, so size Redis for it. The mirror is written inside the
+  append script in both worlds, so an append is 13 commands over 2 round
+  trips and the mirror is atomic with the event.
 - world-upstash is substantially faster. v5 batches an append into a single
   pipelined payload where 4.x made about five separate REST round trips, which
   over HTTP dominates everything else. Measured about 5x fewer round trips and
   roughly double the serial throughput, despite v5 issuing more commands.
-- world-redis is flat to slightly faster: same 3 round trips as 4.x, one more
-  command inside them.
+- world-redis drops from 3 round trips per append to 2.
 
 Numbers come from an in-process A/B against a single local Redis, alternating
 sides per operation with an A/A noise floor. Treat the direction as reliable
@@ -95,3 +135,10 @@ renames the queue wire field from message to payload, so in-flight QStash
 messages need the same drain. world-redis-bullmq no longer consumes the old
 steps queue: drain it or delete its bull keys before upgrading, or parked
 v4 step jobs sit in waiting forever.
+
+Rolling upgrades: a world that mints spec 10 writes runs an older process
+cannot replay. Set WORKFLOW_SPEC_VERSION=8 until every process runs this
+release, then remove it. Apply each SQL package's schema migrations before
+upgrading workers. world-cloudflare deployments must drain KV-only hook
+writers before the token coordinator takes over. The redis family worlds do
+not support Redis Cluster: their scripts touch keys shared across runs.
