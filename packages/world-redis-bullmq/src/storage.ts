@@ -357,36 +357,6 @@ const LUA_CREATE_RUN_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
 `;
 
 /**
- * Atomically update a run via compare-and-swap and move it between status
- * indexes. The stored JSON must be byte-identical to the caller's snapshot;
- * otherwise nothing is written and the caller re-reads and re-validates, so
- * concurrent terminal transitions can never overwrite each other or leave
- * the run in two status indexes.
- *
- * KEYS[1] = run key
- * KEYS[2] = old status index key
- * KEYS[3] = new status index key
- * ARGV[1] = SHA-1 of the expected current run JSON
- * ARGV[2] = updated run JSON
- * ARGV[3] = run ID
- * ARGV[4] = score (timestamp)
- * Returns: nil if run doesn't exist, 0 on CAS mismatch, 1 on success
- */
-const LUA_CAS_UPDATE_RUN = `
-  local existing = redis.call('GET', KEYS[1])
-  if not existing then
-    return nil
-  end
-  if redis.sha1hex(existing) ~= ARGV[1] then
-    return 0
-  end
-  redis.call('SET', KEYS[1], ARGV[2])
-  redis.call('ZREM', KEYS[2], ARGV[3])
-  redis.call('ZADD', KEYS[3], tonumber(ARGV[4]), ARGV[3])
-  return 1
-`;
-
-/**
  * Atomically create a step entity with its index AND its creation event.
  * SETNX arbitrates duplicates: a replayed step_created appends nothing, and
  * the same claim is the exactly-once gate for lazy step_started creation,
@@ -704,7 +674,7 @@ const LUA_PURGE_RUN_FN = `
  * ARGV[2] = updated run JSON
  * ARGV[3] = run ID
  * ARGV[4] = status index score
- * ARGV[5] = event JSON (placeholder id)
+ * ARGV[5] = event JSON (placeholder id; '' = record no event)
  * ARGV[6] = placeholder
  * ARGV[7] = event key prefix
  * ARGV[8] = release hooks and waits ("1" or "0")
@@ -728,7 +698,10 @@ const LUA_RUN_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_PURGE_RUN_FN}
   redis.call('SET', KEYS[1], ARGV[2])
   redis.call('ZREM', KEYS[2], ARGV[3])
   redis.call('ZADD', KEYS[3], tonumber(ARGV[4]), ARGV[3])
-  local eventId = appendEvent(KEYS[4], '', ARGV[7], ARGV[5], ARGV[6], KEYS[1])
+  local eventId = ''
+  if ARGV[5] ~= '' then
+    eventId = appendEvent(KEYS[4], '', ARGV[7], ARGV[5], ARGV[6], KEYS[1])
+  end
   if ARGV[8] == '1' then
     for _, hookId in ipairs(redis.call('ZRANGE', KEYS[5], 0, -1)) do
       local hookKey = ARGV[10] .. hookId
@@ -883,7 +856,6 @@ async function resolveCursorRank(
 const SCRIPTS = {
   wfAppendEvent: { numberOfKeys: 3, lua: LUA_APPEND_EVENT },
   wfCreateRunWithEvent: { numberOfKeys: 6, lua: LUA_CREATE_RUN_WITH_EVENT },
-  wfCasUpdateRun: { numberOfKeys: 3, lua: LUA_CAS_UPDATE_RUN },
   wfCreateStepWithEvent: { numberOfKeys: 8, lua: LUA_CREATE_STEP_WITH_EVENT },
   wfCasUpdateEntity: { numberOfKeys: 1, lua: LUA_CAS_UPDATE_ENTITY },
   wfCreateHookWithEvent: { numberOfKeys: 6, lua: LUA_CREATE_HOOK_WITH_EVENT },
@@ -1288,36 +1260,6 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
   const attrClaimKey = (runId: string, correlationId: string) =>
     `${keyPrefix}attr_claim:${runId}:${correlationId}`;
 
-  // Helper: Clean up hooks when run reaches terminal status. The hook bodies
-  // are fetched in one pipeline rather than a sequential GET per hook, and a
-  // run with no hooks (the common case) costs nothing beyond the index read.
-  async function cleanupHooks(runId: string): Promise<void> {
-    const indexKey = hooksIndexKey(runId);
-    const hookIds = await redis.zrange(indexKey, 0, '-1');
-    if (hookIds.length === 0) {
-      return;
-    }
-
-    const readPipeline = redis.pipeline();
-    for (const hookId of hookIds) {
-      readPipeline.get(hookKey(hookId));
-    }
-    const results = await readPipeline.exec();
-
-    const pipeline = redis.pipeline();
-    hookIds.forEach((hookId, i) => {
-      const raw = results?.[i]?.[1];
-      if (!raw) {
-        return;
-      }
-      const hook = parseWithUint8Array<Hook>(raw as string);
-      pipeline.del(hookKey(hookId));
-      pipeline.del(hooksByTokenKey(hook.token));
-    });
-    pipeline.del(indexKey);
-    await pipeline.exec();
-  }
-
   // Helper: Fetch event IDs with proper sort order
   async function fetchEventIds(
     indexKey: string,
@@ -1439,28 +1381,6 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     await mirrorEventToStream(event);
   }
 
-  /** Compare-and-swap a run update, moving it between status indexes. Returns
-   * false when the stored run changed since `expectedJson` was read. */
-  async function casRunUpdate(
-    runId: string,
-    expectedJson: string,
-    updatedRun: Record<string, unknown>,
-    oldStatus: string,
-    newStatus: string,
-    scoreMs: number,
-  ): Promise<boolean> {
-    const result = await scripts.wfCasUpdateRun(
-      runKey(runId),
-      runsByStatusKey(oldStatus),
-      runsByStatusKey(newStatus),
-      casDigest(expectedJson),
-      stringifyWithUint8Array(updatedRun),
-      runId,
-      scoreMs.toString(),
-    );
-    return result === 1;
-  }
-
   /** The run with its user data removed, as zero retention leaves it. */
   function purgedRun(run: Record<string, unknown>, expiredAt: Date): Record<string, unknown> {
     const {
@@ -1502,9 +1422,10 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     oldStatus: string;
     newStatus: string;
     now: Date;
-    event: Omit<StoredEventShape, 'eventId'>;
+    /** Undefined records no event: a pre-slot run's ULID log takes none. */
+    event: Omit<StoredEventShape, 'eventId'> | undefined;
     purged?: Record<string, unknown>;
-  }): Promise<StoredEventShape | null> {
+  }): Promise<StoredEventShape | null | undefined> {
     const { runId, now } = args;
     const placeholder = eventIdPlaceholder();
     const terminal = isTerminalWorkflowRunStatus(args.newStatus);
@@ -1523,7 +1444,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       stringifyWithUint8Array(args.updatedRun),
       runId,
       now.getTime().toString(),
-      stringifyWithUint8Array({ ...args.event, eventId: placeholder }),
+      args.event ? stringifyWithUint8Array({ ...args.event, eventId: placeholder }) : '',
       placeholder,
       eventKeyPrefix(runId),
       terminal ? '1' : '0',
@@ -1540,6 +1461,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     if (result[0] === 0) {
       return null;
     }
+    if (!args.event) return undefined;
     const stored = { ...args.event, eventId: result[1] };
     await mirrorEventToStream(stored);
     return stored;
@@ -1687,7 +1609,8 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
 
     switch (data.eventType) {
       case 'run_cancelled': {
-        // Legacy: Skip event storage, directly update run to cancelled via CAS
+        // A pre-slot log takes no slot event, so the CAS, index move and
+        // hook and wait release commit in one script with no event.
         const now = new Date();
         for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
           const existingData = await redis.get(runKey(runId));
@@ -1703,17 +1626,16 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
             completedAt: now,
             updatedAt: now,
           };
-          if (
-            await casRunUpdate(
-              runId,
-              existingData,
-              updatedRun,
-              existing.status,
-              'cancelled',
-              now.getTime(),
-            )
-          ) {
-            await cleanupHooks(runId);
+          const committed = await commitRunTransition({
+            runId,
+            existingJson: existingData,
+            updatedRun,
+            oldStatus: existing.status,
+            newStatus: 'cancelled',
+            now,
+            event: undefined,
+          });
+          if (committed !== null) {
             const parsed = WorkflowRunSchema.parse(compact(updatedRun));
             return { run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun };
           }

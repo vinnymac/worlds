@@ -1597,6 +1597,32 @@ describe('Storage (Redis integration)', () => {
       }
     });
 
+    it('cancels a v4 run and releases its hooks and waits in one commit', async () => {
+      const { runId } = await seedV4Run();
+      const hookId = `hook_${ulid()}`;
+      const token = `tok-${ulid()}`;
+      await redis.set(`${keyPrefix}hook:${hookId}`, JSON.stringify({ hookId, runId, token }));
+      await redis.set(`${keyPrefix}hooks:by_token:${token}`, hookId);
+      await redis.zadd(`${keyPrefix}hooks:by_run:${runId}`, '1', hookId);
+      await redis.set(`${keyPrefix}wait:${runId}:wait-1`, JSON.stringify({ runId }));
+      await redis.zadd(`${keyPrefix}waits:by_run:${runId}`, '1', 'wait-1');
+      await redis.zadd(`${keyPrefix}runs:by_status:running`, '1', runId);
+
+      await events.create(runId, { eventType: 'run_cancelled' });
+
+      expect(
+        await redis.exists(
+          `${keyPrefix}hook:${hookId}`,
+          `${keyPrefix}hooks:by_token:${token}`,
+          `${keyPrefix}hooks:by_run:${runId}`,
+          `${keyPrefix}wait:${runId}:wait-1`,
+          `${keyPrefix}waits:by_run:${runId}`,
+        ),
+      ).toBe(0);
+      expect(await redis.zscore(`${keyPrefix}runs:by_status:running`, runId)).toBeNull();
+      expect(await redis.zscore(`${keyPrefix}runs:by_status:cancelled`, runId)).not.toBeNull();
+    });
+
     it('refuses slot-only event types on a v4 run', async () => {
       const { runId } = await seedV4Run();
       await expect(
