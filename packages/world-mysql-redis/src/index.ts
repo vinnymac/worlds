@@ -1,3 +1,4 @@
+import { capabilities } from './capabilities.js';
 import type { HealthCheckable } from '@fantasticfour/shared';
 import type { World } from '@workflow/world';
 import { mintedSpecVersion, reenqueueActiveRuns, SPEC_VERSION_CURRENT } from '@workflow/world';
@@ -62,13 +63,7 @@ export function createWorld(
 
   return {
     specVersion: mintedSpecVersion(),
-    capabilities: {
-      // tokenRetentionUntil is enforced end to end (hook create guard,
-      // terminal-run cleanup, read availability), so retained hooks work.
-      hookRetention: { active: true },
-      hookForceClaim: true,
-      dynamicWorkflowCode: true,
-    },
+    capabilities,
     ...storage,
     ...streamer,
     ...queue,

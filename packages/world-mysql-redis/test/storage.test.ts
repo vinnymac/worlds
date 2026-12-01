@@ -1,4 +1,7 @@
+import { capabilities } from '../src/capabilities.js';
 import { ulid } from 'ulid';
+import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
+import { lte } from 'drizzle-orm';
 import { parse } from '@fantasticfour/shared';
 import {
   describeStorageContract,
@@ -21,7 +24,7 @@ import type { MySql2Database } from 'drizzle-orm/mysql2';
 import { Redis } from 'ioredis';
 import mysql from 'mysql2/promise';
 import type { RowDataPacket } from 'mysql2/promise';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, test, vi } from 'vitest';
 import { createWorld } from '../src/index.js';
 import { createQueue } from '../src/queue.js';
 import * as schema from '../src/schema.js';
@@ -57,6 +60,7 @@ describe('Storage (MySQL + Redis integration)', () => {
 
   async function truncateTables() {
     await connection.query('SET FOREIGN_KEY_CHECKS = 0');
+    await connection.query('TRUNCATE TABLE `workflow`.`workflow_start_hook_admissions`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_events`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_steps`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_hooks`');
@@ -132,6 +136,28 @@ describe('Storage (MySQL + Redis integration)', () => {
     await connection?.end();
     await mysqlContainer?.stop();
     await redisContainer?.stop();
+  });
+
+  const actualNow = Date.now;
+  atomicStartHookConformance({
+    name: 'mysql-redis',
+    storage: () => ({ events, runs, hooks }),
+    capabilities: () => capabilities,
+    newRunId: () => `wrun_${ulid(Date.now())}`,
+    secondEvents: () => createEventsStorage(db),
+    advanceClock(ms) {
+      if (ms === 0) vi.useRealTimers();
+      else {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(actualNow() + ms);
+      }
+    },
+    async passRetention(until) {
+      await db
+        .update(schema.hooks)
+        .set({ tokenRetentionUntil: new Date(actualNow() - 1000) })
+        .where(lte(schema.hooks.tokenRetentionUntil, until));
+    },
   });
 
   describeStorageContract(() => ({ events, runs, steps }));
