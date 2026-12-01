@@ -207,6 +207,36 @@ describe('Queue (Redis integration)', () => {
     expect(received[0].attempt).toBe(3);
   }, 30_000);
 
+  it('publishes a batch in input order and reports a bad entry without throwing', async () => {
+    const q = makeQueue();
+    await q.start();
+    const evalSpy = vi.spyOn(redis, 'eval');
+    try {
+      const results = await q.queueBatch?.(queueName, [
+        { message: { runId: 'wrun_batch_a' }, opts: { idempotencyKey: 'batch-a' } },
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- a malformed entry on purpose
+        { message: { nope: true } as unknown as QueuePayload },
+        { message: { runId: 'wrun_batch_a' }, opts: { idempotencyKey: 'batch-a' } },
+        { message: { runId: 'wrun_batch_b' } },
+      ]);
+      expect(evalSpy).not.toHaveBeenCalled();
+      expect(results).toHaveLength(4);
+      expect(results?.[0]?.error).toBeUndefined();
+      expect(results?.[0]?.messageId).toMatch(/^msg_/);
+      expect(results?.[1]).toEqual({
+        messageId: null,
+        error: 'Invalid queue payload',
+        retryable: false,
+      });
+      expect(results?.[3]?.error).toBeUndefined();
+    } finally {
+      evalSpy.mockRestore();
+    }
+    await vi.waitFor(() => expect(received).toHaveLength(2), { timeout: 10_000 });
+    await new Promise((resolve) => global.setTimeout(resolve, 500));
+    expect(received.map((r) => r.body.runId).sort()).toEqual(['wrun_batch_a', 'wrun_batch_b']);
+  }, 30_000);
+
   it('deduplicates by idempotency key and releases the key after success', async () => {
     const q = makeQueue();
     await q.start();

@@ -11,6 +11,9 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import type {
+  BulkCancelWorkflowRunResult,
+  BulkCancelWorkflowRunsRequest,
+  BulkCancelWorkflowRunsResult,
   CreateEventParams,
   CreateEventRequest,
   DeleteRunDataResult,
@@ -38,12 +41,14 @@ import type {
   Step,
   StepWithoutData,
   Storage,
+  WaitForTerminalRunStatusParams,
   Wait,
   WorkflowRun,
   WorkflowRunWithoutData,
 } from '@workflow/world';
 import {
   applyAttributeChanges,
+  BulkCancelWorkflowRunsRequestSchema,
   DeleteRunsDataRequestSchema,
   entityResolveData,
   EventSchema,
@@ -99,6 +104,9 @@ const MAX_CAS_ATTEMPTS = 5;
 
 /** Slot events read per `events.subscribe` round trip. */
 const SUBSCRIBE_PAGE = 100;
+
+/** Re-read interval of `runs.waitForTerminalStatus`; a feed wake comes sooner. */
+const TERMINAL_WAIT_POLL_MS = 1000;
 
 /** Attribute merges contend arbitrarily: every parallel writer is allowed to
  * win eventually, so an 8-way fan-out can starve a 5-attempt loop. Those
@@ -1340,17 +1348,142 @@ export function createRunsStorage(config: RedisStorageConfig): Storage['runs'] {
     });
   }
 
-  return {
-    get: (async (id: string, params?: GetWorkflowRunParams) => {
-      const data = await redis.get(runKey(id));
-      if (!data) {
-        throw new WorkflowRunNotFoundError(id);
+  function parseRun(data: string, params: GetWorkflowRunParams | undefined) {
+    const parsed = WorkflowRunSchema.parse(compact(parseWithUint8Array<WorkflowRun>(data)));
+    return filterRunData(parsed, params?.resolveData ?? 'all');
+  }
+
+  async function getRun(id: string, params?: GetWorkflowRunParams) {
+    const data = await redis.get(runKey(id));
+    if (!data) throw new WorkflowRunNotFoundError(id);
+    return parseRun(data, params);
+  }
+
+  /** Resolves after `ms`, on a feed wake for the run, or on abort. */
+  function pause(id: string, ms: number, signal: AbortSignal | undefined) {
+    return new Promise<void>((resolve) => {
+      let listening: ReturnType<EventFeed['listen']> | undefined;
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        listening?.stop();
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      signal?.addEventListener('abort', done, { once: true });
+      // A lost or closed feed leaves only the timer; the loop re-reads either way.
+      if (!config.feed || signal?.aborted) return;
+      try {
+        listening = config.feed.listen(`${keyPrefix}events:by_run:${id}`, {
+          onMessage: done,
+          onLost: () => {},
+        });
+        listening.ready.catch(() => {});
+      } catch {
+        listening = undefined;
       }
-      const run = parseWithUint8Array<WorkflowRun>(data);
-      const parsed = WorkflowRunSchema.parse(compact(run));
-      const resolveData = params?.resolveData ?? 'all';
-      return filterRunData(parsed, resolveData);
-    }) as Storage['runs']['get'],
+    });
+  }
+
+  async function cancelOne(
+    events: Storage['events'],
+    runId: string,
+    cancelReason: string | undefined,
+  ): Promise<BulkCancelWorkflowRunResult> {
+    // events.create records a cancel on a cancelled or missing run too, so
+    // classify from a read first; the transition itself re-checks atomically.
+    const settled = async (): Promise<BulkCancelWorkflowRunResult | undefined> => {
+      const { status } = await getRun(runId, { resolveData: 'none' });
+      if (status === 'cancelled') return { runId, outcome: 'already_cancelled' };
+      if (isTerminalWorkflowRunStatus(status)) return { runId, outcome: 'not_cancellable', status };
+      return undefined;
+    };
+    try {
+      const before = await settled();
+      if (before) return before;
+      try {
+        const result = await events.create(
+          runId,
+          {
+            eventType: 'run_cancelled',
+            ...(cancelReason === undefined ? {} : { eventData: { cancelReason } }),
+          },
+          { resolveData: 'none' },
+        );
+        if (result.event) return { runId, outcome: 'cancelled' };
+      } catch (error) {
+        if (!EntityConflictError.is(error) && !RunExpiredError.is(error)) throw error;
+      }
+      return (
+        (await settled()) ?? {
+          runId,
+          outcome: 'failed',
+          code: 'run_not_cancelled',
+          retryable: true,
+        }
+      );
+    } catch (error) {
+      if (WorkflowRunNotFoundError.is(error)) return { runId, outcome: 'not_found' };
+      if (WorkflowWorldError.is(error) && error.status !== undefined) {
+        return {
+          runId,
+          outcome: 'failed',
+          code: error.code ?? 'cancel_failed',
+          retryable: error.status >= 500 || error.status === 429,
+        };
+      }
+      console.error(`[workflow] failed to cancel run "${runId}"`, error);
+      return { runId, outcome: 'failed', code: 'cancel_failed', retryable: true };
+    }
+  }
+
+  return {
+    get: getRun as Storage['runs']['get'],
+
+    getMany: (async (ids: readonly string[], params?: GetWorkflowRunParams) => {
+      if (ids.length === 0) return [];
+      const values = await redis.mget(ids.map(runKey));
+      return values.map((data) => (data ? parseRun(data, params) : null));
+    }) as NonNullable<Storage['runs']['getMany']>,
+
+    waitForTerminalStatus: (async (id: string, params?: WaitForTerminalRunStatusParams) => {
+      const deadline = Date.now() + Math.max(0, params?.timeoutMs ?? 0);
+      for (;;) {
+        // Listen before reading so a terminal commit between the read and
+        // the pause still wakes it.
+        const remaining = deadline - Date.now();
+        const paused =
+          remaining > 0 && !params?.signal?.aborted
+            ? pause(id, Math.min(remaining, TERMINAL_WAIT_POLL_MS), params?.signal)
+            : undefined;
+        const run = await getRun(id, params);
+        if (isTerminalWorkflowRunStatus(run.status) || !paused) return run;
+        await paused;
+      }
+    }) as NonNullable<Storage['runs']['waitForTerminalStatus']>,
+
+    async cancelMany(
+      request: BulkCancelWorkflowRunsRequest,
+    ): Promise<BulkCancelWorkflowRunsResult> {
+      const { runIds, cancelReason } = BulkCancelWorkflowRunsRequestSchema.parse(request);
+      const events = createEventsStorage(config);
+      const results = await Promise.all(
+        runIds.map((runId) => cancelOne(events, runId, cancelReason)),
+      );
+      const count = (outcome: BulkCancelWorkflowRunResult['outcome']) =>
+        results.filter((result) => result.outcome === outcome).length;
+      return {
+        summary: {
+          requested: runIds.length,
+          cancelled: count('cancelled'),
+          alreadyCancelled: count('already_cancelled'),
+          notCancellable: count('not_cancellable'),
+          notFound: count('not_found'),
+          failed: count('failed'),
+        },
+        results,
+      };
+    },
 
     async deleteDataMany(request: DeleteRunsDataRequest): Promise<DeleteRunsDataResult> {
       const { runIds } = DeleteRunsDataRequestSchema.parse(request);
