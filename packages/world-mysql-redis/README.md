@@ -132,9 +132,10 @@ and application. In a single process, the world generates that key in memory.
 
 Atomic start Hooks are admitted in the same transaction as the run. Both
 the direct start and the queue delivery reuse the same decision for a
-candidate. Deploy the schema migrations before enabling the new workers.
+candidate.
 
 Spec 10 supports experimental rate limits in single writes and event batches.
 Reservations on a key are shared by workers using the same SQL store and job prefix.
-Event feeds tail the committed log. Stream write sessions persist each group
-before advancing, and QuickJS snapshots store the bytes with their metadata.
+Orchestrator deliveries use a per-run queue lease. Event feeds tail committed
+slots. Stream write sessions persist each group before advancing, and QuickJS
+snapshots store the bytes with their metadata.

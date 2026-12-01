@@ -110,6 +110,92 @@ if (shouldSkipTests) {
     }
   });
 
+  test(
+    'serializes orchestrators across worlds and counts retries without counting handoffs',
+    { timeout: 60_000 },
+    async () => {
+      const baseUrl = 'http://localhost:1';
+      const config = {
+        databaseUrl: process.env.DATABASE_URL ?? '',
+        redis: process.env.WORKFLOW_REDIS_URL ?? '',
+        baseUrl,
+        jobPrefix: 'queue-lease-spec',
+        queueConcurrency: 1,
+      };
+      const first = createWorld(config);
+      const second = createWorld(config);
+      const heldId = `wrun_${randomUUID()}`;
+      const retryId = `wrun_${randomUUID()}`;
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const attempts: { messageId: string | null; attempt: number; delivery: number }[] = [];
+      let active = 0;
+      let overlapping = false;
+      let dispatched = 0;
+      let stepSeen = false;
+      const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const request = new Request(input, init);
+        const data: unknown = await request.json();
+        if (!data || typeof data !== 'object' || !('runId' in data))
+          throw new Error('Expected a run message');
+        if (data.runId === retryId) {
+          attempts.push({
+            messageId: request.headers.get('x-vqs-message-id'),
+            attempt: Number(request.headers.get('x-vqs-message-attempt')),
+            delivery: Number(request.headers.get('x-workflow-message-delivery-count')),
+          });
+          if (attempts.length <= 2) {
+            return Response.json(
+              { timeoutSeconds: attempts.length === 1 ? 0.03 : 0 },
+              { status: 503 },
+            );
+          }
+        } else if ('stepId' in data) {
+          stepSeen = true;
+        } else {
+          active++;
+          if (active > 1) overlapping = true;
+          dispatched++;
+          if (dispatched === 1) {
+            await held;
+          }
+          active--;
+        }
+        return Response.json({ ok: true });
+      });
+      try {
+        await first.start();
+        const queueName = '__wkf_workflow_queue_lease';
+        const message = { runId: heldId, runSpecVersion: 10 };
+        await first.queue(queueName, message);
+        await vi.waitFor(() => expect(dispatched).toBe(1), { timeout: 10_000 });
+        await second.start();
+        await second.queue(queueName, message);
+        await second.queue(queueName, { ...message, stepId: 'step-parallel' });
+        await vi.waitFor(() => expect(stepSeen).toBe(true), { timeout: 10_000 });
+        expect(dispatched).toBe(1);
+        release();
+        await vi.waitFor(() => expect(dispatched).toBe(2), { timeout: 10_000 });
+        expect(overlapping).toBe(false);
+        await second.queue(queueName, { runId: retryId, runSpecVersion: 10 });
+        await vi.waitFor(() => expect(attempts).toHaveLength(3), { timeout: 10_000 });
+        expect(attempts.map(({ attempt, delivery }) => [attempt, delivery])).toEqual([
+          [1, 1],
+          [2, 2],
+          [2, 3],
+        ]);
+        expect(attempts[0]?.messageId).toMatch(/^msg_/);
+        expect(new Set(attempts.map(({ messageId }) => messageId)).size).toBe(1);
+      } finally {
+        release();
+        await Promise.all([first.close(), second.close()]);
+        fetch.mockRestore();
+      }
+    },
+  );
+
   createTestSuite('./dist/index.js');
   eventLimit('./dist/index.js');
 }

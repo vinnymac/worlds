@@ -545,6 +545,7 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
 
     const admitted = await events.create(null, {
       eventType: 'run_created',
+      specVersion: 10,
       eventData: {
         workflowName: 'upgraded',
         deploymentId: 'upgrade',
@@ -553,6 +554,22 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
       },
     });
     expect(admitted.run?.startHook?.hookId).toMatch(/^hook_/);
+    if (!admitted.run) throw new Error('Expected a migrated run');
+    const reservation = await events.create(
+      admitted.run.runId,
+      {
+        eventType: 'rate_created',
+        correlationId: 'post-migration-rate',
+        eventData: {
+          key: 'post-migration',
+          limit: 1,
+          periodMs: 1000,
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      },
+      { inBand: true, expectedSeqInBand: 1 },
+    );
+    expect(reservation.event?.eventType).toBe('rate_acquired');
 
     // Fresh runs on the migrated database are slot-numbered from 1.
     const fresh = await createRun();

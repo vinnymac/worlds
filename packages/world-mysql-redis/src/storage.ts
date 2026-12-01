@@ -1237,13 +1237,13 @@ export function createEventsStorage(
           });
         }
         admittedHook = parsed.data;
-        if (data.eventType === 'run_started' && candidateExpired) {
+        if (data.eventType === 'run_started' && (candidateExpired || fence)) {
           const admitted = await fetchRun(db, effectiveRunId);
           if (admitted?.startHook?.token !== parsed.data.token) {
-            throw new WorkflowWorldError('Start Hook candidate is too old', {
+            throw new WorkflowWorldError('No matching start Hook admission', {
               status: 400,
               code: START_HOOK_ADMISSION_REJECTED_CODE,
-              reason: 'expired',
+              reason: candidateExpired ? 'expired' : 'token_mismatch',
             });
           }
         }
@@ -2596,7 +2596,8 @@ export function createEventsStorage(
     if (
       data.eventType === 'run_started' &&
       data.eventData?.startHook &&
-      expected === IN_BAND_SEQ_AT_RUN_CREATION
+      expected === IN_BAND_SEQ_AT_RUN_CREATION &&
+      !(await fetchRun(drizzle, runId))
     ) {
       const start = data.eventData;
       if (!start.deploymentId || !start.workflowName || start.input === undefined) {
@@ -2681,7 +2682,11 @@ export function createEventsStorage(
           status: 400,
         });
       }
-      if (event.eventType === 'step_started' && event.eventData?.input !== undefined) {
+      if (
+        !params?.inBand &&
+        event.eventType === 'step_started' &&
+        event.eventData?.input !== undefined
+      ) {
         throw new WorkflowWorldError('A batch step start cannot carry step input', { status: 400 });
       }
       const isRate = event.eventType === 'rate_created' || event.eventType === 'rate_acquired';
@@ -2699,10 +2704,17 @@ export function createEventsStorage(
           event.eventType === 'step_started' &&
           first.correlationId === event.correlationId
         ) {
+          if (event.eventData?.input !== undefined) {
+            throw new WorkflowWorldError('A paired step start cannot carry step input', {
+              status: 400,
+            });
+          }
           prior.push(request);
           continue;
         }
-        throw new WorkflowWorldError('A batch cannot update one entity twice', { status: 400 });
+        if (!params?.inBand) {
+          throw new WorkflowWorldError('A batch cannot update one entity twice', { status: 400 });
+        }
       }
       seen.add(key);
       groups.push([request]);
@@ -2720,7 +2732,19 @@ export function createEventsStorage(
       await lockSlotMarker(tx, runId);
       const results: BatchEventItemResult[] = [];
       let allocated = 0;
+      const refused = new Set<string>();
       for (const group of groups) {
+        const key = group[0].event.correlationId ?? '';
+        if (refused.has(key)) {
+          for (const _ of group) {
+            results.push({
+              status: 409,
+              error: 'batch-earlier-position-failed',
+              message: 'An earlier write for this entity was refused',
+            });
+          }
+          continue;
+        }
         try {
           const committed = await tx.transaction(async (savepoint) => {
             const state = { tx: savepoint, allocated: 0, purge: false };
@@ -2766,6 +2790,7 @@ export function createEventsStorage(
           const worldError = WorkflowWorldError.is(error) ? error : undefined;
           const status = worldError?.status ?? defaults[error.name];
           if (status === undefined || status >= 500) throw error;
+          refused.add(key);
           const code =
             worldError?.code ?? (error.name === 'EntityConflictError' ? 'conflict' : error.name);
           for (const _ of group) results.push({ status, message: error.message, error: code });

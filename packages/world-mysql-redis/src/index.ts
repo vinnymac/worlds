@@ -56,7 +56,10 @@ export function createWorld(
   const db = drizzle(pool, { schema, mode: 'default' });
 
   const queue = createQueue(redis, config);
-  const storage = createStorage(db, { maxEventsPerRun: config.maxEventsPerRun });
+  const storage = createStorage(db, {
+    maxEventsPerRun: config.maxEventsPerRun,
+    rateLimitScope: config.jobPrefix,
+  });
   const streamer = createStreamer(db);
 
   let stopPurgeBackstop: (() => Promise<void>) | undefined;
@@ -82,7 +85,7 @@ export function createWorld(
       void stop?.();
     },
     async close() {
-      queue.stop();
+      await queue.close();
       await stopPurgeBackstop?.();
       stopPurgeBackstop = undefined;
       await pool.end();
