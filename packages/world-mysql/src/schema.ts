@@ -84,6 +84,8 @@ export const runs = schema.table(
     completedAt: timestamp('completed_at', { fsp: 3 }),
     startedAt: timestamp('started_at', { fsp: 3 }),
     specVersion: int('spec_version'),
+    dynamicWorkflowCode: Cbor<WorkflowRun['dynamicWorkflowCode']>()('dynamic_workflow_code'),
+    startHook: Cbor<NonNullable<WorkflowRun['startHook']>>()('start_hook'),
     expiredAt: timestamp('expired_at', { fsp: 3 }),
   } satisfies DrizzlishOfType<
     Cborized<
@@ -174,6 +176,10 @@ export const steps = schema.table(
   ],
 );
 
+export const hookTokenLocks = schema.table('workflow_hook_token_locks', {
+  token: varchar('token', { length: 255 }).primaryKey(),
+});
+
 export const hooks = schema.table(
   'workflow_hooks',
   {
@@ -193,6 +199,7 @@ export const hooks = schema.table(
     isSystem: boolean('is_system').default(false),
     // Server-synthesized resume slice. Not carried by hook_created, so this
     // backend leaves it null; reads fall back to runs.get.
+    claimedFrom: Cbor<NonNullable<Hook['claimedFrom']>>()('claimed_from'),
     resumeContext: Cbor<NonNullable<Hook['resumeContext']>>()('resume_context'),
     // `resumeCapabilities` is response-only (attested fresh per by-token
     // lookup, never persisted), so it must not become a column.
@@ -261,6 +268,7 @@ export const jobs = schema.table(
     payload: blob('payload').notNull(),
     status: mysqlEnum('status', ['pending', 'processing', 'failed']).notNull().default('pending'),
     attempt: int('attempt').notNull().default(0),
+    deliveryCount: int('delivery_count').notNull().default(0),
     maxAttempts: int('max_attempts').notNull().default(3),
     createdAt: timestamp('created_at', { fsp: 3 }).defaultNow().notNull(),
     updatedAt: timestamp('updated_at', { fsp: 3 })

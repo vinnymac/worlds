@@ -8,7 +8,13 @@ import {
   type ValidQueueName,
   WorkflowInvokePayloadSchema,
 } from '@workflow/world';
-import { createWorkflowUrl } from '@workflow/utils';
+import {
+  createWorkflowUrl,
+  getQueueAuthKey,
+  isWellFormedQueueAuthKey,
+  QUEUE_AUTH_HEADER,
+  setQueueAuthKeySource,
+} from '@workflow/utils';
 import { decode, encode } from 'cbor-x';
 import { eq, sql } from 'drizzle-orm';
 import type { MySql2Database } from 'drizzle-orm/mysql2';
@@ -66,6 +72,7 @@ interface RawJobRow {
   status: string;
   attempt: number;
   max_attempts: number;
+  delivery_count: number;
   created_at: Date;
   updated_at: Date;
   locked_at: Date | null;
@@ -230,6 +237,7 @@ async function fetchJob(
           \`locked_at\` = NOW(),
           \`locked_by\` = ${workerId},
           \`attempt\` = \`attempt\` + 1,
+          \`delivery_count\` = \`delivery_count\` + 1,
           \`updated_at\` = NOW()
       WHERE \`id\` = ${job.id}
     `);
@@ -239,6 +247,7 @@ async function fetchJob(
       status: 'processing',
       locked_by: workerId,
       attempt: (job.attempt ?? 0) + 1,
+      delivery_count: job.delivery_count + 1,
     };
   });
 }
@@ -426,6 +435,15 @@ export function createQueue(
     });
   };
 
+  const queueAuthKey = process.env.WORKFLOW_QUEUE_AUTH_KEY ?? getQueueAuthKey();
+  if (!isWellFormedQueueAuthKey(queueAuthKey)) {
+    throw new Error('WORKFLOW_QUEUE_AUTH_KEY must be a base64url-encoded 32-byte key');
+  }
+  setQueueAuthKeySource('fantasticfour/workflow-queue', {
+    current: () => queueAuthKey,
+    reload: async () => queueAuthKey,
+  });
+
   const createQueueHandler: Queue['createQueueHandler'] = (queueNamePrefix, handler) => {
     return async (req) => {
       const reqQueueName = req.headers.get('x-vqs-queue-name') as ValidQueueName | null;
@@ -440,16 +458,27 @@ export function createQueue(
       }
 
       const attempt = Number.parseInt(attemptStr, 10);
+      const invocationStartedAt = Date.now();
+      const createdAt = req.headers.get('x-workflow-message-created-at');
+      const deliveryCount = req.headers.get('x-workflow-message-delivery-count');
       try {
         // Tagged-JSON transport: restores Uint8Array values that dispatch()
         // encoded, keeping binary payloads (e.g. runInput.input) intact.
         const body = decodeTaggedJson(await req.text());
         const result = await handler(body, {
           attempt,
+          invocationStartedAt,
+          ...(createdAt ? { createdAt: new Date(createdAt) } : {}),
+          ...(deliveryCount ? { deliveryCount: Number(deliveryCount) } : {}),
           queueName: reqQueueName,
           messageId: reqMessageId,
         });
-        if (result && typeof result.timeoutSeconds === 'number') {
+        if (
+          result !== null &&
+          typeof result === 'object' &&
+          'timeoutSeconds' in result &&
+          typeof result.timeoutSeconds === 'number'
+        ) {
           return Response.json({ timeoutSeconds: result.timeoutSeconds }, { status: 503 });
         }
         return Response.json({ ok: true });
@@ -459,11 +488,7 @@ export function createQueue(
     };
   };
 
-  async function dispatch(
-    envelope: JobEnvelope,
-    messageId: string,
-    attempt: number,
-  ): Promise<Response> {
+  async function dispatch(envelope: JobEnvelope, job: RawJobRow): Promise<Response> {
     const baseUrl = resolveBaseUrl(config);
     // Everything executes in the combined flow handler; the /step endpoint
     // no longer exists in v5.
@@ -472,9 +497,12 @@ export function createQueue(
       method: 'POST',
       headers: {
         'content-type': 'application/json',
+        [QUEUE_AUTH_HEADER]: queueAuthKey,
         'x-vqs-queue-name': envelope.queueName,
-        'x-vqs-message-id': messageId,
-        'x-vqs-message-attempt': String(attempt),
+        'x-vqs-message-id': job.job_id,
+        'x-vqs-message-attempt': String(job.attempt),
+        'x-workflow-message-created-at': new Date(job.created_at).toISOString(),
+        'x-workflow-message-delivery-count': String(job.delivery_count),
       },
       body: encodeTaggedJson(envelope.message),
       signal: AbortSignal.timeout(httpTimeoutMs),
@@ -499,7 +527,7 @@ export function createQueue(
 
     await runSerialized(serializationKey, async () => {
       try {
-        const response = await dispatch(envelope, job.job_id, job.attempt ?? 1);
+        const response = await dispatch(envelope, job);
 
         if (response.ok) {
           await completeJob(db, job);
@@ -577,6 +605,7 @@ export function createQueue(
   }
 
   return {
+    queueAuthMode: 'loopback' as const,
     createQueueHandler,
     getDeploymentId,
     queue,
