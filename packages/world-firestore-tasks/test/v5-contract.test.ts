@@ -984,6 +984,43 @@ describe('stable v5 contract (Firestore integration)', () => {
     });
   });
 
+  describe('runs.getMany and runs.waitForTerminalStatus', () => {
+    it('returns runs in input order with null for a missing id and repeats kept', async () => {
+      const a = await createRun();
+      const b = await createRun();
+      const out = await storage.runs.getMany!([b.runId, 'wrun_missing', a.runId, b.runId], {
+        resolveData: 'none',
+      });
+      expect(out.map((run) => run?.runId ?? null)).toEqual([b.runId, null, a.runId, b.runId]);
+      expect(out[0]).not.toHaveProperty('input');
+    });
+
+    it('returns a non-terminal snapshot at the deadline', async () => {
+      const run = await createRun();
+      const started = Date.now();
+      const snapshot = await storage.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 400 });
+      expect(snapshot.status).toBe('pending');
+      expect(Date.now() - started).toBeGreaterThanOrEqual(350);
+    });
+
+    it('resolves as soon as the run ends and fails for a missing run', async () => {
+      const run = await createRun();
+      await storage.events.create(run.runId, { eventType: 'run_started' });
+      const waiting = storage.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 10_000 });
+      setTimeout(() => {
+        void storage.events.create(run.runId, {
+          eventType: 'run_completed',
+          eventData: { output: [] },
+        });
+      }, 300);
+      const done = await waiting;
+      expect(done.status).toBe('completed');
+      await expect(
+        storage.runs.waitForTerminalStatus!('wrun_missing', { timeoutMs: 10 }),
+      ).rejects.toSatisfy((err) => WorkflowRunNotFoundError.is(err));
+    });
+  });
+
   describe('runs.deleteDataMany', () => {
     it('reports each outcome and is idempotent', async () => {
       const running = await createRun();
