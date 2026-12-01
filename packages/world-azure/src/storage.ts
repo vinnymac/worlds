@@ -28,6 +28,7 @@ import type {
   GetHookParams,
   GetStepParams,
   GetWorkflowRunParams,
+  SnapshotMetadata,
   Hook,
   ListEventsByCorrelationIdParams,
   ListEventsParams,
@@ -57,6 +58,8 @@ import {
   isChildEntityCreationEvent,
   isHookEventRequiringExistence,
   isStartHookId,
+  decodeSnapshotEnvelope,
+  encodeSnapshotEnvelope,
   isLegacySpecVersion,
   isStepEventType,
   isTerminalRunEventType,
@@ -106,7 +109,9 @@ type DocType =
   | 'attrclaim'
   | 'resume'
   | 'startdecision'
-  | 'fence';
+  | 'fence'
+  | 'snapshot'
+  | 'snapchunk';
 
 type CosmosDoc = Record<string, unknown>;
 
@@ -2169,13 +2174,177 @@ export function createStorage(
     return readRunPartitionDoc(runId, `event:${runId}:${claim.eventId as string}`);
   }
 
+  /** Raw bytes per snapshot chunk document; base64 keeps it well under the 2 MB item cap. */
+  const SNAPSHOT_CHUNK_BYTES = 512 * 1024;
+  const SNAPSHOT_WRITE_CONCURRENCY = 4;
+  const SNAPSHOT_FLIP_ATTEMPTS = 10;
+
+  const snapshotManifestId = (runId: string) => `snapshot:${runId}`;
+  const snapshotChunkId = (runId: string, generation: string, index: number) =>
+    `snapchunk:${runId}:${generation}:${String(index).padStart(6, '0')}`;
+
+  async function deleteDocQuietly(runId: string, id: string): Promise<void> {
+    try {
+      await withCosmosRetry(() => container.item(id, runId).delete());
+    } catch (error: unknown) {
+      if (!isNotFoundError(error)) throw error;
+    }
+  }
+
+  async function deleteSnapshotChunks(
+    runId: string,
+    generation: string,
+    count: number,
+  ): Promise<void> {
+    for (let from = 0; from < count; from += SNAPSHOT_WRITE_CONCURRENCY) {
+      await Promise.all(
+        Array.from({ length: Math.min(SNAPSHOT_WRITE_CONCURRENCY, count - from) }, (_, i) =>
+          deleteDocQuietly(runId, snapshotChunkId(runId, generation, from + i)),
+        ),
+      );
+    }
+  }
+
+  /** Drop the manifest first so a reader sees a miss, then every chunk document. */
+  async function deleteSnapshot(runId: string): Promise<void> {
+    await deleteDocQuietly(runId, snapshotManifestId(runId));
+    const { resources } = await withCosmosRetry(() =>
+      container.items
+        .query<{ id: string }>(
+          {
+            query: 'SELECT c.id FROM c WHERE c.type = "snapchunk" AND c.runId = @runId',
+            parameters: [{ name: '@runId', value: runId }],
+          },
+          { partitionKey: runId },
+        )
+        .fetchAll(),
+    );
+    for (let from = 0; from < resources.length; from += SNAPSHOT_WRITE_CONCURRENCY) {
+      await Promise.all(
+        resources
+          .slice(from, from + SNAPSHOT_WRITE_CONCURRENCY)
+          .map(({ id }) => deleteDocQuietly(runId, id)),
+      );
+    }
+  }
+
+  /**
+   * Chunks are written under a fresh generation, then one batch replaces the
+   * run document behind its etag and publishes the manifest. A run that ends
+   * in between changes that etag, so the publish fails and the chunks are
+   * dropped instead of outliving the run.
+   */
+  async function saveSnapshot(
+    runId: string,
+    data: Uint8Array,
+    metadata: SnapshotMetadata,
+  ): Promise<void> {
+    const first = await getRunDoc(runId);
+    if (!first) throw new WorkflowRunNotFoundError(runId);
+    if (isTerminalWorkflowRunStatus(first.status as string)) return;
+
+    const envelope = encodeSnapshotEnvelope(metadata, data);
+    const generation = ulid();
+    const count = Math.max(1, Math.ceil(envelope.byteLength / SNAPSHOT_CHUNK_BYTES));
+    for (let from = 0; from < count; from += SNAPSHOT_WRITE_CONCURRENCY) {
+      await Promise.all(
+        Array.from({ length: Math.min(SNAPSHOT_WRITE_CONCURRENCY, count - from) }, (_, i) => {
+          const index = from + i;
+          const slice = envelope.subarray(
+            index * SNAPSHOT_CHUNK_BYTES,
+            (index + 1) * SNAPSHOT_CHUNK_BYTES,
+          );
+          return withCosmosRetry(() =>
+            container.items.upsert({
+              id: snapshotChunkId(runId, generation, index),
+              type: 'snapchunk' as DocType,
+              runId,
+              data: Buffer.from(slice).toString('base64'),
+            }),
+          );
+        }),
+      );
+    }
+
+    for (let attempt = 0; attempt < SNAPSHOT_FLIP_ATTEMPTS; attempt++) {
+      const runDoc = await getRunDoc(runId);
+      if (!runDoc || isTerminalWorkflowRunStatus(runDoc.status as string)) {
+        await deleteSnapshotChunks(runId, generation, count);
+        return;
+      }
+      const current = await readRunPartitionDoc(runId, snapshotManifestId(runId));
+      const manifest = {
+        id: snapshotManifestId(runId),
+        type: 'snapshot' as DocType,
+        runId,
+        generation,
+        chunks: count,
+        bytes: envelope.byteLength,
+      };
+      try {
+        await commitBatch(
+          [
+            {
+              operationType: BulkOperationType.Replace,
+              id: runDoc.id as string,
+              ...(typeof runDoc._etag === 'string' && { ifMatch: runDoc._etag }),
+              resourceBody: toResourceBody(runDoc),
+            },
+            current
+              ? {
+                  operationType: BulkOperationType.Replace,
+                  id: manifest.id,
+                  ...(typeof current._etag === 'string' && { ifMatch: current._etag }),
+                  resourceBody: toResourceBody(manifest),
+                }
+              : { operationType: BulkOperationType.Create, resourceBody: toResourceBody(manifest) },
+          ],
+          runId,
+        );
+      } catch (error: unknown) {
+        if (isWrappedBatchError(error) || isPreconditionFailedError(error)) continue;
+        throw error;
+      }
+      if (current && typeof current.generation === 'string') {
+        await deleteSnapshotChunks(runId, current.generation, Number(current.chunks));
+      }
+      return;
+    }
+    await deleteSnapshotChunks(runId, generation, count);
+    throw new WorkflowWorldError(`Snapshot save for run "${runId}" kept losing its race`);
+  }
+
+  async function loadSnapshot(
+    runId: string,
+  ): Promise<{ data: Uint8Array; metadata: SnapshotMetadata } | null> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const manifest = await readRunPartitionDoc(runId, snapshotManifestId(runId));
+      if (!manifest) return null;
+      const generation = String(manifest.generation);
+      const count = Number(manifest.chunks);
+      const parts: Buffer[] = [];
+      let complete = true;
+      for (let index = 0; index < count && complete; index++) {
+        const doc = await readRunPartitionDoc(runId, snapshotChunkId(runId, generation, index));
+        if (!doc) complete = false;
+        else parts.push(Buffer.from(String(doc.data), 'base64'));
+      }
+      // A chunk missing under a live manifest means a newer save replaced it.
+      if (!complete) continue;
+      const decoded = decodeSnapshotEnvelope(Buffer.concat(parts));
+      return decoded ? { data: decoded.data, metadata: decoded.metadata } : null;
+    }
+    throw new WorkflowWorldError(`Snapshot of run "${runId}" kept changing while it was read`);
+  }
+
   /**
    * Internal: cleanup (delete) all hooks and waits for a run when it reaches
    * a terminal state, releasing hook tokens for reuse.
    */
   async function cleanupRunScopedEntities(runId: string, keepRetained = false): Promise<void> {
     const querySpec: SqlQuerySpec = {
-      query: 'SELECT * FROM c WHERE (c.type = "hook" OR c.type = "wait") AND c.runId = @runId',
+      query:
+        'SELECT * FROM c WHERE (c.type = "hook" OR c.type = "wait" OR c.type = "snapshot" OR c.type = "snapchunk") AND c.runId = @runId',
       parameters: [{ name: '@runId', value: runId }],
     };
 
@@ -3202,6 +3371,12 @@ export function createStorage(
   }) as Storage['events']['create'];
 
   return {
+    experimental_snapshots: {
+      save: saveSnapshot,
+      load: loadSnapshot,
+      delete: deleteSnapshot,
+    },
+
     runs: {
       async get(runId: string, params?: GetWorkflowRunParams) {
         const run = await getRun(runId);

@@ -413,6 +413,131 @@ describe.skipIf(IS_WINDOWS)('hookForceClaim (real Cosmos DB emulator)', () => {
     });
   });
 
+  describe('experimental_snapshots', () => {
+    const snaps = (s: ReturnType<typeof createStorage>) => {
+      if (!s.experimental_snapshots) throw new Error('snapshots are not exposed');
+      return s.experimental_snapshots;
+    };
+    const meta = (cursor: string | null) => ({
+      eventsCursor: cursor,
+      createdAt: new Date(1_700_000_000_000),
+    });
+    const bytes = (length: number, seed: number) =>
+      Uint8Array.from({ length }, (_, i) => (i * 31 + seed) % 251);
+    const sameBytes = (a: Uint8Array | undefined, b: Uint8Array) =>
+      Buffer.from(a ?? []).equals(Buffer.from(b));
+    async function newRun(s: ReturnType<typeof createStorage> = storage()) {
+      const created = await s.events.create(null, {
+        eventType: 'run_created',
+        eventData: { deploymentId: DEPLOYMENT, workflowName: `snap-${n++}`, input: [] },
+      });
+      if (!created.run) throw new Error('run not created');
+      await s.events.create(created.run.runId, { eventType: 'run_started' });
+      return created.run.runId;
+    }
+    const countDocs = async (runId: string) =>
+      (
+        await runsContainer.items
+          .query(
+            {
+              query:
+                'SELECT VALUE COUNT(1) FROM c WHERE c.runId = @r AND (c.type = "snapchunk" OR c.type = "snapshot")',
+              parameters: [{ name: '@r', value: runId }],
+            },
+            { partitionKey: runId },
+          )
+          .fetchAll()
+      ).resources[0] as number;
+
+    it('round trips bytes and metadata across several chunks', async () => {
+      const s = storage();
+      const runId = await newRun(s);
+      expect(await snaps(s).load(runId)).toBeNull();
+      const data = bytes(1_300_000, 7);
+      await snaps(s).save(runId, data, meta('evnt_1'));
+      const loaded = await snaps(storage()).load(runId);
+      expect(loaded?.metadata.eventsCursor).toBe('evnt_1');
+      expect(sameBytes(loaded?.data, data)).toBe(true);
+      expect(await countDocs(runId)).toBe(1 + 3);
+    });
+
+    it('replaces the previous snapshot and removes its chunks', async () => {
+      const s = storage();
+      const runId = await newRun(s);
+      await snaps(s).save(runId, bytes(1_300_000, 1), meta('a'));
+      await snaps(s).save(runId, bytes(10, 2), meta('b'));
+      const loaded = await snaps(s).load(runId);
+      expect(loaded?.metadata.eventsCursor).toBe('b');
+      expect(loaded?.data).toHaveLength(10);
+      expect(await countDocs(runId)).toBe(2);
+    });
+
+    it('refuses a missing run, skips a terminal one and deletes idempotently', async () => {
+      const s = storage();
+      await expect(snaps(s).save('wrun_missing', bytes(5, 1), meta(null))).rejects.toSatisfy(
+        (err) => WorkflowRunNotFoundError.is(err),
+      );
+      const runId = await newRun(s);
+      await s.events.create(runId, { eventType: 'run_completed', eventData: { output: [] } });
+      await snaps(s).save(runId, bytes(5, 1), meta(null));
+      expect(await snaps(s).load(runId)).toBeNull();
+      await snaps(s).delete(runId);
+      await snaps(s).delete(runId);
+    });
+
+    it('drops the snapshot when the run ends', async () => {
+      const s = storage();
+      const runId = await newRun(s);
+      await snaps(s).save(runId, bytes(900_000, 3), meta('x'));
+      await s.events.create(runId, { eventType: 'run_failed', eventData: { error: 'boom' } });
+      expect(await snaps(s).load(runId)).toBeNull();
+      expect(await countDocs(runId)).toBe(0);
+    });
+
+    it('leaves nothing behind when the run ends between the chunks and the publish', async () => {
+      const s = storage();
+      const runId = await newRun(s);
+      let hook: (() => Promise<unknown>) | undefined = () =>
+        newStorage().events.create(runId, {
+          eventType: 'run_completed',
+          eventData: { output: [] },
+        });
+      const racing = new Proxy(runsContainer, {
+        get(target, prop, receiver) {
+          if (prop !== 'items') return Reflect.get(target, prop, receiver);
+          return new Proxy(target.items, {
+            get(items, name, itemsReceiver) {
+              if (name !== 'batch') return Reflect.get(items, name, itemsReceiver);
+              return async (...args: Parameters<typeof items.batch>) => {
+                const run = hook;
+                hook = undefined;
+                await run?.();
+                return items.batch(...args);
+              };
+            },
+          });
+        },
+      });
+      await snaps(newStorage(racing)).save(runId, bytes(900_000, 9), meta('r'));
+      expect(await snaps(s).load(runId)).toBeNull();
+      expect(await countDocs(runId)).toBe(0);
+    });
+
+    it('keeps one consistent snapshot under concurrent saves', async () => {
+      const s = storage();
+      const runId = await newRun(s);
+      await Promise.all(
+        [1, 2, 3, 4].map((k) =>
+          snaps(newStorage()).save(runId, bytes(600_000 * k, k), meta(`m${k}`)),
+        ),
+      );
+      const loaded = await snaps(s).load(runId);
+      const k = Number(loaded?.metadata.eventsCursor?.slice(1));
+      expect(sameBytes(loaded?.data, bytes(600_000 * k, k))).toBe(true);
+      expect(await countDocs(runId)).toBe(1 + Math.ceil((600_000 * k + 200) / (512 * 1024)));
+    });
+  });
+
   describe('events.subscribe', () => {
     async function waitFor(condition: () => boolean, label: string) {
       const deadline = Date.now() + 20_000;
