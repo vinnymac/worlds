@@ -36,6 +36,7 @@ import type {
 import {
   AttributeValidationError,
   EventSchema,
+  type EventListResponse,
   HookSchema,
   SPEC_VERSION_CURRENT,
   StepSchema,
@@ -295,7 +296,11 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         // KV pagination, so a page may return fewer than `limit` matches
         // while hasMore is still true.
         const statusFiltered = params?.status
-          ? filtered.filter((r) => r.status === params.status)
+          ? filtered.filter((r) =>
+              Array.isArray(params.status)
+                ? params.status.includes(r.status)
+                : r.status === params.status,
+            )
           : filtered;
 
         return {
@@ -466,7 +471,8 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         return stripEventDataRefs(parseEvent(event), params?.resolveData ?? 'all');
       },
 
-      async list(params: ListEventsParams): Promise<PaginatedResponse<Event>> {
+      async list(params: ListEventsParams): Promise<EventListResponse> {
+        params.signal?.throwIfAborted();
         const { runId } = params;
         const limit = params?.pagination?.limit ?? 100;
         const resolveData = params?.resolveData ?? 'all';
@@ -479,6 +485,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         });
 
         return {
+          maxEvents: maxEventsPerRun,
           data: result.data.map((e) => stripEventDataRefs(parseEvent(e), resolveData)),
           cursor: result.cursor,
           hasMore: result.hasMore,
