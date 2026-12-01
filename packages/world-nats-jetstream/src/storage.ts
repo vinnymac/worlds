@@ -1969,7 +1969,6 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     let wait: Wait | undefined;
     if (
       data.eventType === 'hook_received' ||
-      data.eventType === 'hook_disposed' ||
       (data.eventType === 'hook_created' && data.eventData.force)
     ) {
       const redirect = await getLiveEntry(
@@ -3044,6 +3043,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
   async function get(runId: string, eventId: string, params?: GetEventParams): Promise<Event> {
     await initBuckets();
+    await helpTransfer(runId);
     let entry = await getLiveEntry(eventsBucket, eventKey(runId, eventId));
     if (!entry) {
       throw new WorkflowWorldError(`Event not found: ${eventId}`, {
@@ -3283,6 +3283,7 @@ export function createStepsStorage(config: NatsStorageConfig): Storage['steps'] 
 export function createHooksStorage(config: NatsStorageConfig): Storage['hooks'] {
   const { getJetStream, keyPrefix } = config;
   let hooksBucket: KV;
+  let identities: KV;
   let hooksTokenBucket: Awaited<ReturnType<typeof tokenIndex>>;
   let hooksByRunBucket: KV;
 
@@ -3290,6 +3291,7 @@ export function createHooksStorage(config: NatsStorageConfig): Storage['hooks'] 
   const initBuckets = () =>
     (bucketsReady ??= (async () => {
       const jetstream = await getJetStream();
+      identities = await new Kvm(jetstream).create(keyPrefix + 'hook_identities', { history: 1 });
       hooksBucket = await new Kvm(jetstream).create(`${keyPrefix}hooks`, {
         history: 10,
       });
@@ -3302,7 +3304,10 @@ export function createHooksStorage(config: NatsStorageConfig): Storage['hooks'] 
   return {
     async get(hookId: string, params?: GetHookParams): Promise<Hook> {
       await initBuckets();
-      if (hookId.startsWith('hook_')) await config.recoverRun?.('wrun_' + hookId.slice(5));
+      const identity =
+        (await getLiveEntry(identities, hookId)) ?? (await getLiveEntry(hooksBucket, hookId));
+      if (identity) await config.recoverToken?.(parse<{ token: string }>(identity.string()).token);
+      else if (hookId.startsWith('hook_')) await config.recoverRun?.('wrun_' + hookId.slice(5));
       const entry = await getLiveEntry(hooksBucket, hookId);
       if (!entry) {
         // Core treats HookNotFoundError as benign "already disposed".
@@ -3336,6 +3341,7 @@ export function createHooksStorage(config: NatsStorageConfig): Storage['hooks'] 
         return { data: [], cursor: null, hasMore: false };
       }
 
+      await config.recoverRun?.(params.runId);
       const hooks: Hook[] = [];
 
       const hookIds = await collectIndexKeys(hooksByRunBucket, `${params.runId}.`);
