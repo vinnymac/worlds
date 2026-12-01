@@ -168,6 +168,12 @@ Declared capabilities:
   The feed is polled every 250 ms (`eventFeedPollIntervalMs`), and an idle poll
   costs about one request unit.
 
+- `streams.createWriteSession`: an ordered writer per stream. Groups commit in
+  same-partition batches (at most 100 operations and about 1.5 MB) under chunk
+  ids fixed at the first attempt; a 409 on retry means the batch already
+  landed. A group already durable is accepted again without a write; a gap or a
+  write after close is refused.
+
 Not declared:
 
 | Capability   | Why                         |

@@ -2,6 +2,7 @@
  * Real-emulator retention and resume-dedup tests. storage.test.ts covers the
  * same rules against an in-memory mock; here a purge is interrupted partway
  * through by a faulty container and finished by a fresh storage instance.
+ * The stream write session tests share the emulator.
  */
 import { CosmosClient } from '@azure/cosmos';
 import type { Container } from '@azure/cosmos';
@@ -241,6 +242,71 @@ describe.skipIf(IS_WINDOWS)('Retention and resume dedup (real Cosmos DB emulator
 
       const log = (await second.storage.events.list({ runId })).data;
       expect(log.filter((e) => e.eventType === 'hook_received')).toHaveLength(1);
+    });
+  });
+  describe('streams.createWriteSession', () => {
+    /** Applies the first stream batch, then reports it as failed: the reply was lost. */
+    function loseFirstReply(container: Container): Container {
+      let armed = true;
+      const items = new Proxy(container.items, {
+        get(target, prop, receiver) {
+          if (prop !== 'batch') return Reflect.get(target, prop, receiver);
+          return async (...args: Parameters<typeof target.batch>) => {
+            const response = await target.batch(...args);
+            if (!armed) return response;
+            armed = false;
+            throw new Error('simulated lost reply');
+          };
+        },
+      });
+      return new Proxy(container, {
+        get(target, prop, receiver) {
+          return prop === 'items' ? items : Reflect.get(target, prop, receiver);
+        },
+      });
+    }
+    const text = (chunks: { data: Uint8Array }[]) =>
+      chunks.map((chunk) => Buffer.from(chunk.data).toString());
+    let n = 0;
+
+    it('stores groups in order across batch limits and closes the stream', async () => {
+      const runId = `wrun_session_${n++}`;
+      const { streamer } = newStorage();
+      const session = streamer.streams.createWriteSession!(runId, `${runId}-out`, {
+        writerId: 'wrtr_test',
+      });
+      const first = Array.from({ length: 250 }, (_, i) => `a${i}`);
+      await session.write(0, first);
+      await session.write(250, ['b0', 'b1']);
+      await session.close();
+      const info = await streamer.streams.getInfo(runId, `${runId}-out`);
+      expect(info.done).toBe(true);
+      const read = await streamer.streams.getChunks(runId, `${runId}-out`, { limit: 1000 });
+      expect(text(read.data)).toEqual([...first, 'b0', 'b1']);
+    });
+
+    it('stores a retried group once when the first attempt committed', async () => {
+      const runId = `wrun_session_${n++}`;
+      const flaky = createStreamer({ streamsContainer: loseFirstReply(streamsContainer) });
+      const session = flaky.streams.createWriteSession!(runId, `${runId}-retry`, {
+        writerId: 'wrtr_test',
+      });
+      await expect(session.write(0, ['x', 'y'])).rejects.toThrow('simulated lost reply');
+      await session.write(0, ['x', 'y']);
+      await session.write(2, ['z']);
+      await session.write(0, ['x', 'y']);
+      const read = await newStorage().streamer.streams.getChunks(runId, `${runId}-retry`);
+      expect(text(read.data)).toEqual(['x', 'y', 'z']);
+    });
+
+    it('refuses a gap and a write after close', async () => {
+      const runId = `wrun_session_${n++}`;
+      const session = newStorage().streamer.streams.createWriteSession!(runId, `${runId}-gap`, {
+        writerId: 'wrtr_test',
+      });
+      await expect(session.write(3, ['late'])).rejects.toThrow('Expected stream chunk sequence 0');
+      await session.close();
+      await expect(session.write(0, ['after'])).rejects.toThrow('closed');
     });
   });
 });
