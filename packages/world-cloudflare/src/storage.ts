@@ -1,3 +1,4 @@
+import { bulkCancel } from './bulk-cancel.js';
 import { requestedStart, type Candidate } from './admission.js';
 import type { HookPointer } from './token.js';
 import {
@@ -327,7 +328,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
     ]);
   };
 
-  return {
+  const storage: Storage = {
     experimental_snapshots: {
       save: (runId, data, metadata) =>
         getRunDO(runId).saveSnapshot(encodeSnapshotEnvelope(metadata, data)),
@@ -502,7 +503,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
       async create(
         runId: string | null,
         data: RunCreatedEventRequest | CreateEventRequest,
-        params?: CreateEventParams,
+        params?: CreateEventParams & { cancelIfActive?: boolean },
       ): Promise<EventResult> {
         // For run_created events, generate a runId server-side if absent.
         let effectiveRunId: string;
@@ -521,6 +522,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         const request = {
           runId: effectiveRunId,
           data,
+          cancelIfActive: params?.cancelIfActive,
           inBand: params?.inBand,
           expectedSeqInBand: params?.expectedSeqInBand,
           occurredAt: params?.occurredAt,
@@ -803,4 +805,6 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
       },
     },
   };
+  storage.runs.cancelMany = bulkCancel(storage);
+  return storage;
 }

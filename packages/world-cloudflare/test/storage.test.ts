@@ -82,6 +82,22 @@ describe('Storage (Cloudflare Durable Objects integration)', () => {
     await expect(snapshots.save(run.runId, data, metadata)).rejects.toThrow();
   });
 
+  it('reports ordered bulk cancellation outcomes and cancels a run once', async () => {
+    const run = await createRun({ deploymentId: 'd', workflowName: 'bulk', input: [] });
+    const results = await storage.runs.cancelMany!({
+      runIds: [run.runId, 'missing-bulk'],
+      cancelReason: 'bulk test',
+    });
+    expect(results.results.map((r) => r.outcome)).toEqual(['cancelled', 'not_found']);
+    expect(results.summary).toMatchObject({ requested: 2, cancelled: 1, notFound: 1 });
+    const repeated = await storage.runs.cancelMany!({ runIds: [run.runId] });
+    expect(repeated.summary.alreadyCancelled).toBe(1);
+    expect(
+      (await storage.events.list({ runId: run.runId })).data.filter(
+        (e) => e.eventType === 'run_cancelled',
+      ),
+    ).toHaveLength(1);
+  });
   it('returns ordered bulk snapshots including repeated and missing ids', async () => {
     const run = await createRun({
       deploymentId: 'test',
