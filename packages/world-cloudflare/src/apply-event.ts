@@ -117,6 +117,8 @@ export interface ApplyEventRequest {
    * Current holder of the hook token per the global KV token index
    * (hook_created only). `null` means the token is unclaimed.
    */
+  claimedFrom?: Hook['claimedFrom'];
+  forceRefusedReason?: 'victim-spec-version';
   tokenHolder?: { runId: string; hookId: string } | null;
   /** `CreateEventParams.eventCount`: how many events the writer held when it
    * decided to write. A committed slot above `eventCount + 1` triggers the
@@ -138,6 +140,11 @@ export type ApplyEventErrorCode =
   | 'START_REJECTED'
   | 'START_CONFLICT'
   | 'START_CANCELLED'
+  | 'TRANSFER_FAILED'
+  | 'TRANSFER_BUSY'
+  | 'VICTIM_GONE'
+  | 'VICTIM_OLD'
+  | 'HOOK_REDIRECT'
   | 'FENCE_INVALID'
   | 'SUPERSEDED'
   | 'WAIT_OUT_OF_BAND'
@@ -159,6 +166,8 @@ export interface ApplyEventFailure {
   message: string;
   reason?: string;
   conflictingRunId?: string;
+  blockedToken?: string;
+  successor?: { token: string; runId: string; hookId: string };
   /** Seconds until retry is allowed (TOO_EARLY only). */
   retryAfterSeconds?: number;
   /** The run's spec version (RUN_NOT_SUPPORTED only). */
@@ -350,6 +359,21 @@ export async function applyEvent(
   store: EventStore,
   ctx: ApplyEventContext,
 ): Promise<ApplyEventOutcome> {
+  const lock = await store.get<{ token: string }>('transferLock');
+  if (lock)
+    return {
+      ok: false,
+      code: 'TRANSFER_BUSY',
+      blockedToken: lock.token,
+      message: 'Hook transfer pending',
+    };
+  if (ctx.data.eventType === 'hook_received') {
+    const successor = await store.get<{ token: string; runId: string; hookId: string }>(
+      'redirect:' + ctx.data.correlationId,
+    );
+    if (successor)
+      return { ok: false, code: 'HOOK_REDIRECT', message: 'Hook was force claimed', successor };
+  }
   const start = requestedStart(ctx);
   let outcome: ApplyEventOutcome;
   if (start) {
@@ -1114,7 +1138,11 @@ async function applyEventCore(
         const event = buildEvent({
           eventType: 'hook_conflict',
           correlationId: hookId,
-          eventData: { token, conflictingRunId: holder.runId },
+          eventData: {
+            token,
+            conflictingRunId: holder.runId,
+            forceRefusedReason: ctx.forceRefusedReason,
+          },
         });
         await putEvent(event);
         return { ok: true, event, releasedHooks: [] };
@@ -1138,6 +1166,7 @@ async function applyEventCore(
           runId,
           hookId,
           token,
+          claimedFrom: ctx.claimedFrom,
           metadata: data.eventData.metadata,
           tokenRetentionUntil: data.eventData.tokenRetentionUntil,
           ownerId: '',
@@ -1158,7 +1187,10 @@ async function applyEventCore(
           isSystem: data.eventData.isSystem,
         }),
       );
-      const event = buildEvent({ ...data });
+      const event = buildEvent({
+        ...data,
+        eventData: { ...data.eventData, forceClaimedFrom: ctx.claimedFrom },
+      });
       await store.put(hookKey, hook);
       await store.put(markerKey, event.eventId);
       await putEvent(event);

@@ -1,3 +1,4 @@
+import type { prepareTransfer, Transfer, TransferRole } from './transfer.js';
 import { bulkCancel } from './bulk-cancel.js';
 import { requestedStart, type Candidate } from './admission.js';
 import type { HookPointer } from './token.js';
@@ -5,6 +6,7 @@ import {
   EntityConflictError,
   InBandSupersededError,
   HookConflictError,
+  HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -75,6 +77,13 @@ function resolveEvent(event: Event, mode: EventsResolveData): Event {
 }
 
 export interface WorkflowRunDOStub {
+  prepareTransfer(
+    transfer: Transfer,
+    role: TransferRole,
+    origin?: Hook['claimedFrom'],
+  ): ReturnType<typeof prepareTransfer>;
+  applyTransfer(id: string): Promise<void>;
+  releaseTransfer(id: string): Promise<void>;
   prepareAdmission(request: ApplyEventRequest): Promise<ApplyEventFailure | null>;
   getCandidate(): Promise<Candidate | undefined>;
   readRunRevision(includeRun: boolean): Promise<{ run: WorkflowRun | null; revision: number }>;
@@ -234,6 +243,13 @@ function throwOutcomeError(
         status: 409,
         code: 'START_HOOK_CANDIDATE_CANCELLED',
       });
+    case 'TRANSFER_FAILED':
+    case 'TRANSFER_BUSY':
+      throw new WorkflowWorldError(outcome.message, { status: 503 });
+    case 'VICTIM_OLD':
+    case 'VICTIM_GONE':
+    case 'HOOK_REDIRECT':
+      throw new WorkflowWorldError(outcome.message, { status: 409 });
     case 'FENCE_INVALID':
       throw new WorkflowWorldError(outcome.message, { status: 400 });
     case 'SUPERSEDED':
@@ -537,10 +553,25 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         }
         const token =
           start?.token ?? (data.eventType === 'hook_created' ? data.eventData.token : undefined);
-        const outcome =
+        const dispatch = () =>
           token !== undefined
-            ? await getRunDO('token:' + token).createTokenHook(token, request)
-            : await stub.applyEvent(request);
+            ? getRunDO('token:' + token).createTokenHook(token, request)
+            : stub.applyEvent(request);
+        let outcome = await dispatch();
+        if (!outcome.ok && outcome.code === 'TRANSFER_BUSY' && outcome.blockedToken) {
+          const blocked = outcome.blockedToken;
+          await getRunDO('token:' + blocked).getTokenHook(blocked);
+          outcome = await dispatch();
+        }
+        if (!outcome.ok && outcome.successor) {
+          const prior = outcome.successor;
+          const current = await getRunDO('token:' + prior.token).getTokenHook(prior.token);
+          throw new HookForceClaimedError(
+            prior.token,
+            current?.runId ?? prior.runId,
+            current?.hookId ?? prior.hookId,
+          );
+        }
 
         if (
           data.eventType === 'hook_disposed' ||
