@@ -1135,6 +1135,22 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     return min;
   }
 
+  async function projectWaitCompletion(runId: string, correlationId: string, committedAt: Date) {
+    const result = await casMutate<Wait>(waitsBucket, runId + '.' + correlationId, (existing) => ({
+      write: existing.status !== 'completed',
+      value:
+        existing.status === 'completed'
+          ? existing
+          : {
+              ...existing,
+              status: 'completed',
+              completedAt: committedAt,
+              updatedAt: committedAt,
+            },
+    }));
+    return result.type === 'missing' ? undefined : WaitSchema.parse(compact(result.value));
+  }
+
   async function releaseHookToken(token: string, hookId: string) {
     const owner = await getLiveEntry(hooksTokenBucket, token);
     if (owner?.string() === hookId) {
@@ -2289,6 +2305,23 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       }
       const claimKey = `${effectiveRunId}.${data.correlationId}.wait_completed`;
       if (!(await tryCreate(creationClaimsBucket, claimKey, 'claimed'))) {
+        const committed = await findCreationEvent(
+          logBuckets(),
+          effectiveRunId,
+          'wait_completed',
+          data.correlationId,
+        );
+        if (committed) {
+          const slot = eventIdToSlot(committed.eventId);
+          const terminalSlot = await firstTerminalEventSlot(effectiveRunId);
+          if (
+            slot !== null &&
+            slot <= (await readEventCount(logBuckets(), effectiveRunId)) &&
+            (await getLiveEntry(runsBucket, effectiveRunId)) &&
+            (terminalSlot === null || slot < terminalSlot)
+          )
+            await projectWaitCompletion(effectiveRunId, data.correlationId, committed.createdAt);
+        }
         throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
       }
       waitCompletionClaimKey = claimKey;
@@ -2352,24 +2385,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     // wait that vanished in between was reaped by the run's own terminal
     // cleanup, which is its correct final state; the log still carries the
     // completion ahead of the terminal event.
-    if (waitCompletionClaimKey) {
-      const result = await casMutate<Wait>(
-        waitsBucket,
-        `${effectiveRunId}.${data.correlationId}`,
-        (existing) => ({
-          write: true,
-          value: {
-            ...existing,
-            status: 'completed' as const,
-            completedAt: now,
-            updatedAt: now,
-          },
-        }),
-      );
-      if (result.type !== 'missing') {
-        wait = WaitSchema.parse(compact(result.value));
-      }
-    }
+    if (waitCompletionClaimKey && data.eventType === 'wait_completed')
+      wait = await projectWaitCompletion(effectiveRunId, data.correlationId, storedEvent.createdAt);
 
     // Preload all events for run_started to reduce TTFB
     let eventPage: { events: Event[]; cursor: string | null; hasMore: boolean } | undefined;
