@@ -273,6 +273,7 @@ describe('adversarial v5 surfaces (Redis integration)', () => {
         indexKeyOf(runId),
         '__unused__',
         runKeyOf(runId),
+        '__unused__',
         `${keyPrefix}events:stream:${runId}`,
         `${keyPrefix}run_expired:${runId}`,
         `${keyPrefix}event:${runId}:`,
@@ -281,6 +282,7 @@ describe('adversarial v5 surfaces (Redis integration)', () => {
         '0',
         '',
         '',
+        '0',
         '0',
       )) as string;
       const stored = JSON.parse((await redis.get(`${keyPrefix}event:${runId}:${committedId}`))!);
