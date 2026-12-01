@@ -28,6 +28,7 @@ const MIGRATION_FILES = [
   '0007_workflow_v5_slots.sql',
   '0008_stable_v5.sql',
   '0009_atomic_start_hook.sql',
+  '0010_in_band_fences.sql',
 ];
 
 // Files that must run OUTSIDE a transaction, statement by statement: 0006

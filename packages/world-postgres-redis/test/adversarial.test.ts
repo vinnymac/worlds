@@ -14,7 +14,7 @@ import type { WorkflowRun } from '@workflow/world';
 import { eventIdToSlot, slotToEventId, SPEC_VERSION_MAX_SUPPORTED } from '@workflow/world';
 import postgres from 'postgres';
 import { ulid } from 'ulid';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, test, vi } from 'vitest';
 import { createClient } from '../src/drizzle/index.js';
 import { createRunUpdateSubscriber } from '../src/notify.js';
 import { createEventsStorage, createRunsStorage } from '../src/storage.js';
@@ -57,6 +57,7 @@ describe('Adversarial audit (Postgres integration)', () => {
   let runs: ReturnType<typeof createRunsStorage>;
 
   beforeAll(async () => {
+    vi.stubEnv('WORKFLOW_SPEC_VERSION', '8');
     container = await new PostgreSqlContainer('postgres:15-alpine').start();
     dbUrl = container.getConnectionUri();
     execSync('pnpm db:push', {
@@ -74,10 +75,11 @@ describe('Adversarial audit (Postgres integration)', () => {
   }, 180_000);
 
   beforeEach(async () => {
-    await sql`TRUNCATE TABLE workflow.workflow_events, workflow.workflow_event_slots, workflow.workflow_steps, workflow.workflow_hooks, workflow.workflow_waits, workflow.workflow_runs, workflow.workflow_stream_chunks RESTART IDENTITY CASCADE`;
+    await sql`TRUNCATE TABLE workflow.workflow_in_band_fences, workflow.workflow_events, workflow.workflow_event_slots, workflow.workflow_steps, workflow.workflow_hooks, workflow.workflow_waits, workflow.workflow_runs, workflow.workflow_stream_chunks RESTART IDENTITY CASCADE`;
   });
 
   afterAll(async () => {
+    vi.unstubAllEnvs();
     await sql?.end({ timeout: 5 });
     await sqlB?.end({ timeout: 5 });
     await container?.stop();
@@ -487,10 +489,11 @@ describe('Adversarial audit (Postgres integration)', () => {
         env: { ...process.env, WORKFLOW_POSTGRES_URL: legacyUrl, DATABASE_URL: legacyUrl },
       });
       const tags = await lsql`SELECT tag FROM workflow.__migrations ORDER BY tag`;
-      expect(tags.length).toBe(10);
+      expect(tags.length).toBe(11);
       expect(String(tags[7].tag)).toBe('0007_workflow_v5_slots');
       expect(String(tags[8].tag)).toBe('0008_stable_v5');
       expect(String(tags[9].tag)).toBe('0009_atomic_start_hook');
+      expect(String(tags[10].tag)).toBe('0010_in_band_fences');
 
       const ldrizzle = createClient(lsql);
       const lruns = createRunsStorage(ldrizzle);
