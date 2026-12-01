@@ -23,6 +23,7 @@ export const MIGRATION_FILES = [
   '0009_stable_v5.sql',
   '0010_atomic_start_hook.sql',
   '0011_in_band_fences.sql',
+  '0012_event_timestamp_precision.sql',
 ];
 
 /**

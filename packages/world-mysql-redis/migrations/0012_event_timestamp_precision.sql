@@ -1,0 +1,3 @@
+ALTER TABLE `workflow`.`workflow_events`
+  MODIFY COLUMN `created_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  MODIFY COLUMN `occurred_at` TIMESTAMP(3) NULL;
