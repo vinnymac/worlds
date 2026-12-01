@@ -50,6 +50,7 @@ import {
   FIRST_EVENT_SLOT,
   HookSchema,
   isChildEntityCreationEvent,
+  isRateEventType,
   isHookEventRequiringExistence,
   isLegacySpecVersion,
   isStepEventType,
@@ -1405,6 +1406,8 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     data: CreateEventRequest | RunCreatedEventRequest,
     params?: CreateEventParams & { cancelIfActive?: boolean },
   ): Promise<EventResult> {
+    if (isRateEventType(data.eventType))
+      throw new WorkflowWorldError('This world does not reserve rate limit slots', { status: 400 });
     await initBuckets();
     const now = new Date();
     const resolveData = params?.resolveData ?? 'all';
