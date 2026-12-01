@@ -1,6 +1,7 @@
 import type { HookPointer } from './token.js';
 import {
   EntityConflictError,
+  InBandSupersededError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -44,7 +45,7 @@ import {
   entityResolveData,
   type EventListResponse,
   HookSchema,
-  SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   StepSchema,
   stripEventDataRefs,
   WorkflowRunSchema,
@@ -89,7 +90,7 @@ export interface WorkflowRunDOStub {
     limit?: number;
     cursor?: string;
     sortOrder?: 'asc' | 'desc';
-  }): Promise<{ data: Event[]; cursor: string | null; hasMore: boolean }>;
+  }): Promise<EventListResponse>;
   listSteps(params?: {
     limit?: number;
     cursor?: string;
@@ -202,6 +203,15 @@ function throwOutcomeError(
   data: CreateEventRequest | RunCreatedEventRequest,
 ): never {
   switch (outcome.code) {
+    case 'FENCE_INVALID':
+      throw new WorkflowWorldError(outcome.message, { status: 400 });
+    case 'SUPERSEDED':
+      throw new InBandSupersededError(outcome.message);
+    case 'WAIT_OUT_OF_BAND':
+      throw new WorkflowWorldError(outcome.message, {
+        status: 409,
+        code: 'wait-completion-in-band-only',
+      });
     case 'RUN_NOT_FOUND':
       throw new WorkflowRunNotFoundError(runId);
     case 'STEP_NOT_FOUND':
@@ -223,7 +233,7 @@ function throwOutcomeError(
     case 'ATTRIBUTE_INVALID':
       throw new AttributeValidationError(outcome.message);
     case 'RUN_NOT_SUPPORTED':
-      throw new RunNotSupportedError(outcome.runSpecVersion ?? 0, SPEC_VERSION_CURRENT);
+      throw new RunNotSupportedError(outcome.runSpecVersion ?? 0, SPEC_VERSION_SINGLE_ORCHESTRATOR);
     case 'LEGACY_RUN_NOT_SUPPORTED':
       throw new WorkflowWorldError(outcome.message, { status: 422 });
   }
@@ -386,7 +396,10 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
             throw new WorkflowRunNotFoundError(runId);
           }
           if (outcome.code === 'RUN_NOT_SUPPORTED') {
-            throw new RunNotSupportedError(outcome.runSpecVersion, SPEC_VERSION_CURRENT);
+            throw new RunNotSupportedError(
+              outcome.runSpecVersion,
+              SPEC_VERSION_SINGLE_ORCHESTRATOR,
+            );
           }
           throw new AttributeValidationError(outcome.message);
         }
@@ -417,6 +430,9 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
         const request = {
           runId: effectiveRunId,
           data,
+          inBand: params?.inBand,
+          expectedSeqInBand: params?.expectedSeqInBand,
+          occurredAt: params?.occurredAt,
           eventCount: params?.eventCount,
           skipPreload: params?.skipPreload === true,
           sinceCursor: params?.sinceCursor,
@@ -557,6 +573,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
 
         return {
           maxEvents: maxEventsPerRun,
+          snapshot: result.snapshot,
           data: result.data.map((e) => resolveEvent(parseEvent(e), resolveData)),
           cursor: result.cursor,
           hasMore: result.hasMore,

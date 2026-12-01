@@ -12,7 +12,7 @@ import type { CloudflareStorageConfig } from './storage.js';
 import type { AttributeChange, Event, Hook, Step, WorkflowRun } from '@workflow/world';
 import {
   applyAttributeChanges,
-  SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   validateAttributeChanges,
   WorkflowRunSchema,
 } from '@workflow/world';
@@ -26,6 +26,7 @@ import {
   type EventStoreListOptions,
   HOOK_KEY_PREFIX,
   listByPrefix,
+  lastCommittedSlot,
   STEP_KEY_PREFIX,
 } from './apply-event.js';
 import type { SetAttributesOutcome } from './durable-objects/WorkflowRunDO.js';
@@ -159,11 +160,11 @@ class MockWorkflowRunDOStub {
       return { ok: false, code: 'RUN_NOT_FOUND', message: 'Run not found' };
     }
     // Mirrors WorkflowRunDO.setAttributes: refuse newer-spec runs.
-    if (run.specVersion !== undefined && run.specVersion > SPEC_VERSION_CURRENT) {
+    if (run.specVersion !== undefined && run.specVersion > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
       return {
         ok: false,
         code: 'RUN_NOT_SUPPORTED',
-        message: `Run requires a newer world (run specVersion ${run.specVersion}, world ${SPEC_VERSION_CURRENT})`,
+        message: `Run requires a newer world (run specVersion ${run.specVersion}, world ${SPEC_VERSION_SINGLE_ORCHESTRATOR})`,
         runSpecVersion: run.specVersion,
       };
     }
@@ -223,21 +224,23 @@ class MockWorkflowRunDOStub {
     return event ?? null;
   }
 
-  async listEvents(params?: {
-    limit?: number;
-    cursor?: string;
-    sortOrder?: 'asc' | 'desc';
-  }): Promise<{ data: Event[]; cursor: string | null; hasMore: boolean }> {
-    return listByPrefix<Event>(
-      this.store,
-      EVENT_KEY_PREFIX,
-      {
-        limit: params?.limit,
-        cursor: params?.cursor,
-        sortOrder: params?.sortOrder ?? 'asc',
-      },
-      (event) => event.eventId,
-    );
+  async listEvents(params?: { limit?: number; cursor?: string; sortOrder?: 'asc' | 'desc' }) {
+    return this.serialize(async () => {
+      const store = this.store;
+      const seq = await lastCommittedSlot(store);
+      const seqInBand = (await store.get<number>('seqInBand')) ?? (seq ? 1 : 0);
+      const page = await listByPrefix<Event>(
+        store,
+        EVENT_KEY_PREFIX,
+        {
+          limit: params?.limit,
+          cursor: params?.cursor,
+          sortOrder: params?.sortOrder ?? 'asc',
+        },
+        (event) => event.eventId,
+      );
+      return { ...page, snapshot: seq === null ? undefined : { seq, seqInBand } };
+    });
   }
 
   async listSteps(params?: {
