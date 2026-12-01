@@ -46,13 +46,21 @@ export function validateBatch({ items, params }: Batch) {
     if (rateTail && !rate) return 'Rate items must end the batch';
     rateTail = rate;
     const id = event.correlationId ?? '';
-    if (type === 'step_started' && event.eventData && !(params.inBand && event.eventData.inline))
+    if (
+      type === 'step_started' &&
+      event.eventData?.input !== undefined &&
+      !(params.inBand && event.eventData.inline)
+    )
       return 'A batched step_started payload requires an in-band inline step';
     const previous = targets.get(id);
     if (
       previous &&
       !params.inBand &&
-      !(previous === 'step_created' && type === 'step_started' && !event.eventData)
+      !(
+        previous === 'step_created' &&
+        type === 'step_started' &&
+        event.eventData?.input === undefined
+      )
     )
       return 'Duplicate batch target: ' + id;
     targets.set(id, type);
