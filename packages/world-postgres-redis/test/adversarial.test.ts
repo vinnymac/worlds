@@ -489,11 +489,12 @@ describe('Adversarial audit (Postgres integration)', () => {
         env: { ...process.env, WORKFLOW_POSTGRES_URL: legacyUrl, DATABASE_URL: legacyUrl },
       });
       const tags = await lsql`SELECT tag FROM workflow.__migrations ORDER BY tag`;
-      expect(tags.length).toBe(11);
+      expect(tags.length).toBe(12);
       expect(String(tags[7].tag)).toBe('0007_workflow_v5_slots');
       expect(String(tags[8].tag)).toBe('0008_stable_v5');
       expect(String(tags[9].tag)).toBe('0009_atomic_start_hook');
       expect(String(tags[10].tag)).toBe('0010_in_band_fences');
+      expect(String(tags[11].tag)).toBe('0011_stream_write_locks');
 
       const ldrizzle = createClient(lsql);
       const lruns = createRunsStorage(ldrizzle);

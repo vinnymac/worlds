@@ -5,78 +5,40 @@ import type {
   StreamChunksResponse,
   StreamInfoResponse,
   Streamer,
+  StreamWriteSession,
 } from '@workflow/world';
-import { and, asc, eq, gt, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gt, sql } from 'drizzle-orm';
 import type { Sql } from 'postgres';
-import { monotonicFactory } from 'ulid';
+import { decodeTime, monotonicFactory } from 'ulid';
 import { type Drizzle, Schema } from './drizzle/index.js';
-import { Mutex } from './util.js';
-
-interface StreamPublishMessage {
-  streamId: string;
-  chunkId: `chnk_${string}`;
-}
-
-function parseStreamPublishMessage(raw: string): StreamPublishMessage | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== 'object') return null;
-  const { streamId, chunkId } = parsed as Record<string, unknown>;
-  if (typeof streamId !== 'string' || typeof chunkId !== 'string') return null;
-  if (!chunkId.startsWith('chnk_')) return null;
-  return { streamId, chunkId: chunkId as `chnk_${string}` };
-}
-
-interface StreamChunkEvent {
-  id: `chnk_${string}`;
-  data: Uint8Array;
-  eof: boolean;
-  runId: string | null;
-}
-
-class Rc<T extends { drop(): void }> {
-  private refCount = 0;
-  constructor(private resource: T) {}
-  acquire() {
-    this.refCount++;
-    return {
-      ...this.resource,
-      [Symbol.dispose]: () => {
-        this.release();
-      },
-    };
-  }
-  release() {
-    this.refCount--;
-    if (this.refCount <= 0) {
-      this.resource.drop();
-    }
-  }
-}
 
 export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
   const ulid = monotonicFactory();
-  const events = new EventEmitter<{
-    [key: `strm:${string}`]: [StreamChunkEvent];
-  }>();
-  const { streams, runs } = Schema;
-  const genChunkId = () => `chnk_${ulid()}` as const;
-  const mutexes = new Map<string, Rc<{ drop(): void; mutex: Mutex }>>();
-  const getMutex = (key: string) => {
-    let mutex = mutexes.get(key);
-    if (!mutex) {
-      mutex = new Rc({
-        mutex: new Mutex(),
-        drop: () => mutexes.delete(key),
-      });
-      mutexes.set(key, mutex);
-    }
-    return mutex.acquire();
-  };
+  const events = new EventEmitter<{ [key: `strm:${string}`]: [] }>();
+  const { streams, runs, streamWriteLocks } = Schema;
+  const topic = 'workflow_event_chunk';
+
+  void postgres
+    .listen(topic, (message) => {
+      let data: unknown;
+      try {
+        data = JSON.parse(message);
+      } catch (error: unknown) {
+        console.error('Invalid Workflow stream notification', error);
+        return;
+      }
+      if (
+        typeof data === 'object' &&
+        data !== null &&
+        'streamId' in data &&
+        typeof data.streamId === 'string'
+      ) {
+        events.emit(`strm:${data.streamId}`);
+      }
+    })
+    .catch((error: unknown) => {
+      console.error('Could not listen for Workflow stream updates', error);
+    });
 
   function liveScope(runId: string) {
     return and(
@@ -94,214 +56,171 @@ export function createStreamer(postgres: Sql, drizzle: Drizzle): Streamer {
     return Boolean(run?.expiredAt);
   }
 
-  async function appendChunks(runId: string, rows: (typeof streams.$inferInsert)[]) {
-    return drizzle.transaction(async (tx) => {
-      const [run] = await tx
-        .select({ expiredAt: runs.expiredAt })
-        .from(runs)
-        .where(eq(runs.runId, runId))
-        .for('share');
-      if (run?.expiredAt) return false;
-      await tx.insert(streams).values(rows);
-      return true;
-    });
+  async function appendChunks(
+    owner: string | Promise<string>,
+    name: string,
+    chunks: (string | Uint8Array)[],
+    eof = false,
+  ): Promise<void> {
+    if (chunks.length === 0) return;
+    const runId = await owner;
+    await drizzle.transaction(
+      async (tx) => {
+        const [run] = await tx
+          .select({ expiredAt: runs.expiredAt })
+          .from(runs)
+          .where(eq(runs.runId, runId))
+          .for('share');
+        if (run?.expiredAt) return;
+
+        await tx.insert(streamWriteLocks).values({ runId, streamId: name }).onConflictDoNothing();
+        await tx
+          .select({ runId: streamWriteLocks.runId })
+          .from(streamWriteLocks)
+          .where(and(eq(streamWriteLocks.runId, runId), eq(streamWriteLocks.streamId, name)))
+          .for('update');
+        const [last] = await tx
+          .select({ id: streams.chunkId })
+          .from(streams)
+          .where(and(liveScope(runId), eq(streams.streamId, name)))
+          .orderBy(desc(streams.chunkId))
+          .limit(1);
+        let time = Date.now();
+        let nextId = `chnk_${ulid(time)}` as const;
+        if (last && nextId <= last.id) {
+          time = decodeTime(last.id.slice('chnk_'.length)) + 1;
+          nextId = `chnk_${ulid(time)}`;
+        }
+        const rows = chunks.map((chunk, i) => ({
+          chunkId: i === 0 ? nextId : (`chnk_${ulid(time)}` as const),
+          streamId: name,
+          runId,
+          chunkData: typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk),
+          eof,
+        }));
+        await tx.insert(streams).values(rows);
+        await tx.execute(sql`
+        SELECT pg_notify(${topic}, payload)
+        FROM jsonb_array_elements_text(${JSON.stringify(
+          rows.map(({ chunkId }) => JSON.stringify({ streamId: name, chunkId })),
+        )}::jsonb)
+          WITH ORDINALITY AS notifications(payload, ordinal)
+        ORDER BY ordinal
+      `);
+      },
+      { isolationLevel: 'read committed' },
+    );
   }
 
-  const STREAM_TOPIC = 'workflow_event_chunk';
-  postgres.listen(STREAM_TOPIC, async (msg) => {
-    const parsed = parseStreamPublishMessage(msg);
-    if (!parsed) return;
+  function closeStream(runId: string, name: string) {
+    return appendChunks(runId, name, [''], true);
+  }
 
-    const key = `strm:${parsed.streamId}` as const;
-    if (!events.listenerCount(key)) {
-      return;
-    }
-
-    const resource = getMutex(key);
-    await resource.mutex.andThen(async () => {
-      const [value] = await drizzle
-        .select({ eof: streams.eof, data: streams.chunkData, runId: streams.runId })
-        .from(streams)
-        .where(and(eq(streams.streamId, parsed.streamId), eq(streams.chunkId, parsed.chunkId)))
-        .limit(1);
-      if (!value) return;
-      events.emit(key, { id: parsed.chunkId, ...value });
-    });
-  });
-
-  const notifyChunk = (name: string, chunkId: `chnk_${string}`) => {
-    postgres.notify(
-      STREAM_TOPIC,
-      JSON.stringify({ streamId: name, chunkId } satisfies StreamPublishMessage),
-    );
-  };
+  function createWriteSession(runId: string, name: string): StreamWriteSession {
+    let nextSequence = 0;
+    let pending = Promise.resolve();
+    let closing: Promise<void> | undefined;
+    return {
+      async write(chunkSeq, chunks) {
+        if (closing) throw new Error('Stream writer is closed');
+        if (chunkSeq !== nextSequence)
+          throw new Error(`Expected stream chunk sequence ${nextSequence}`);
+        nextSequence += chunks.length;
+        pending = pending.then(() => appendChunks(runId, name, chunks));
+        await pending;
+      },
+      close() {
+        closing ??= pending.then(() => closeStream(runId, name));
+        return closing;
+      },
+    };
+  }
 
   return {
     streams: {
-      async write(_runId: string | Promise<string>, name: string, chunk: string | Uint8Array) {
-        // Await runId if it's a promise to ensure proper flushing
-        const runId = await _runId;
-
-        const chunkId = genChunkId();
-        const written = await appendChunks(runId, [
-          {
-            chunkId,
-            streamId: name,
-            runId,
-            chunkData: !Buffer.isBuffer(chunk) ? Buffer.from(chunk) : chunk,
-            eof: false,
-          },
-        ]);
-        if (written) notifyChunk(name, chunkId);
+      createWriteSession,
+      write(runId, name, chunk) {
+        return appendChunks(runId, name, [chunk]);
       },
-
-      async writeMulti(
-        _runId: string | Promise<string>,
-        name: string,
-        chunks: (string | Uint8Array)[],
-      ) {
-        if (chunks.length === 0) return;
-        const runId = await _runId;
-
-        const values = chunks.map((chunk) => ({
-          chunkId: genChunkId(),
-          streamId: name,
-          runId,
-          chunkData: !Buffer.isBuffer(chunk) ? Buffer.from(chunk) : chunk,
-          eof: false,
-        }));
-        if (!(await appendChunks(runId, values))) return;
-        for (const value of values) {
-          notifyChunk(name, value.chunkId);
-        }
-      },
-
-      async close(_runId: string | Promise<string>, name: string): Promise<void> {
-        // Await runId if it's a promise to ensure proper flushing
-        const runId = await _runId;
-
-        const chunkId = genChunkId();
-        const written = await appendChunks(runId, [
-          {
-            chunkId,
-            streamId: name,
-            runId,
-            chunkData: Buffer.from([]),
-            eof: true,
-          },
-        ]);
-        if (written) notifyChunk(name, chunkId);
-      },
+      writeMulti: appendChunks,
+      close: closeStream,
 
       async get(
         runId: string,
         name: string,
         startIndex?: number,
       ): Promise<ReadableStream<Uint8Array>> {
-        const cleanups: (() => void)[] = [];
         let closed = false;
+        let reading = false;
+        let readAgain = false;
+        let offset = startIndex ?? 0;
+        let lastChunkId = '';
+        let poll: ReturnType<typeof setInterval> | undefined;
+        let wake: (() => void) | undefined;
+        const key = `strm:${name}` as const;
         function cleanup() {
           closed = true;
-          for (const fn of cleanups.splice(0)) fn();
+          clearInterval(poll);
+          if (wake) events.off(key, wake);
         }
 
         return new ReadableStream<Uint8Array>({
-          async start(controller) {
-            function close() {
+          start(controller) {
+            async function read() {
+              try {
+                do {
+                  readAgain = false;
+                  if (await runExpired(runId)) {
+                    if (!closed) controller.close();
+                    cleanup();
+                    return;
+                  }
+                  const chunks = await drizzle
+                    .select({ id: streams.chunkId, eof: streams.eof, data: streams.chunkData })
+                    .from(streams)
+                    .where(
+                      and(
+                        liveScope(runId),
+                        eq(streams.streamId, name),
+                        sql`${streams.chunkId} > ${lastChunkId}`,
+                      ),
+                    )
+                    .orderBy(streams.chunkId);
+                  if (offset < 0)
+                    offset = Math.max(0, chunks.filter((chunk) => !chunk.eof).length + offset);
+                  for (const chunk of chunks) {
+                    if (closed) return;
+                    if (chunk.eof) {
+                      controller.close();
+                      cleanup();
+                      return;
+                    }
+                    lastChunkId = chunk.id;
+                    if (offset > 0) offset--;
+                    else if (chunk.data.byteLength) controller.enqueue(new Uint8Array(chunk.data));
+                  }
+                } while (readAgain && !closed);
+              } catch (error: unknown) {
+                if (!closed) controller.error(error);
+                cleanup();
+              } finally {
+                reading = false;
+              }
+            }
+            wake = () => {
               if (closed) return;
-              cleanup();
-              controller.close();
-            }
-            if (await runExpired(runId)) {
-              close();
-              return;
-            }
-            // an empty string is always < than any string,
-            // so `'' < ulid()` and `ulid() < ulid()` (maintaining order)
-            let lastChunkId = '';
-            let offset = startIndex ?? 0;
-            let buffer = [] as StreamChunkEvent[] | null;
-
-            const shouldSkipChunk = (chunkId: string): boolean => {
-              return lastChunkId >= chunkId;
+              if (reading) readAgain = true;
+              else {
+                reading = true;
+                void read();
+              }
             };
-
-            const enqueueChunkData = (msg: {
-              id: string;
-              data: Uint8Array;
-              eof: boolean;
-            }): void => {
-              if (msg.data.byteLength) {
-                controller.enqueue(new Uint8Array(msg.data));
-              }
-              if (msg.eof) {
-                close();
-              }
-              lastChunkId = msg.id;
-            };
-
-            function enqueue(msg: { id: string; data: Uint8Array; eof: boolean }) {
-              if (closed || shouldSkipChunk(msg.id)) return;
-              if (!msg.eof && offset > 0) {
-                offset--;
-                lastChunkId = msg.id;
-                return;
-              }
-              enqueueChunkData(msg);
-            }
-
-            function onData(data: StreamChunkEvent) {
-              if (closed || (data.runId !== null && data.runId !== runId)) return;
-              if (buffer) {
-                buffer.push(data);
-                return;
-              }
-              enqueue(data);
-            }
-            events.on(`strm:${name}`, onData);
-            cleanups.push(() => {
-              events.off(`strm:${name}`, onData);
-            });
-
-            const chunks = await drizzle
-              .select({
-                id: streams.chunkId,
-                eof: streams.eof,
-                data: streams.chunkData,
-              })
-              .from(streams)
-              .where(and(liveScope(runId), eq(streams.streamId, name)))
-              .orderBy(streams.chunkId);
-
-            if (await runExpired(runId)) {
-              close();
-              return;
-            }
-            if (closed) return;
-            const expiry = setInterval(() => {
-              void runExpired(runId)
-                .then((expired) => {
-                  if (expired) close();
-                })
-                .catch((error: unknown) => {
-                  if (closed) return;
-                  cleanup();
-                  controller.error(error);
-                });
-            }, 1000);
-            expiry.unref();
-            cleanups.push(() => clearInterval(expiry));
-            if (offset < 0) {
-              offset = Math.max(0, chunks.filter((chunk) => !chunk.eof).length + offset);
-            }
-            for (const chunk of [...chunks, ...(buffer ?? [])]) {
-              enqueue(chunk);
-            }
-            buffer = null;
+            events.on(key, wake);
+            poll = setInterval(wake, 1_000);
+            poll.unref();
+            wake();
           },
-          cancel() {
-            cleanup();
-          },
+          cancel: cleanup,
         });
       },
 
