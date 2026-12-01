@@ -1,3 +1,4 @@
+import { prepareCandidate, type Candidate } from '../admission.js';
 import { RunChange } from '../run-change.js';
 import { deleteSnapshot, loadSnapshot, saveSnapshot } from '../snapshots.js';
 import { tokenCoordinator, type HookPointer } from '../token.js';
@@ -145,6 +146,13 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
    * outcomes (not thrown) because typed errors do not survive the RPC
    * boundary with their `name` intact.
    */
+  async prepareAdmission(request: ApplyEventRequest) {
+    return this.ctx.storage.transaction((txn) => prepareCandidate(storeFrom(txn), request));
+  }
+  async getCandidate() {
+    return this.ctx.storage.get<Candidate>('candidate');
+  }
+
   async createTokenHook(token: string, request: ApplyEventRequest) {
     return this.ctx.blockConcurrencyWhile(() =>
       tokenCoordinator(storeFrom(this.ctx.storage), this.env, token).create(request),
