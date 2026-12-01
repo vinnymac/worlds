@@ -1,3 +1,4 @@
+import { prepareRate, type RateResult, type RatePending } from './rate.js';
 import { admitCandidate, requestedStart, type Candidate } from './admission.js';
 import { deleteSnapshot } from './snapshots.js';
 /**
@@ -60,6 +61,7 @@ import {
   isTerminalWorkflowRunStatus,
   mintedSpecVersion,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  SPEC_VERSION_RATE_LIMITS,
   slotToEventId,
   StepSchema,
   validateAttributeChanges,
@@ -128,6 +130,7 @@ export interface ApplyEventRequest {
   inBand?: boolean;
   expectedSeqInBand?: number;
   occurredAt?: Date;
+  rateRequestId?: string;
   eventCount?: number;
   /** `CreateEventParams.skipPreload`: omit the run_started event preload. */
   skipPreload?: boolean;
@@ -146,7 +149,8 @@ export type ApplyEventErrorCode =
   | 'VICTIM_GONE'
   | 'VICTIM_OLD'
   | 'HOOK_REDIRECT'
-  | 'RATE_UNSUPPORTED'
+  | 'RATE_PENDING'
+  | 'RATE_INVALID'
   | 'FENCE_INVALID'
   | 'SUPERSEDED'
   | 'WAIT_OUT_OF_BAND'
@@ -169,6 +173,7 @@ export interface ApplyEventFailure {
   reason?: string;
   conflictingRunId?: string;
   blockedToken?: string;
+  pending?: RatePending;
   successor?: { token: string; runId: string; hookId: string };
   /** Seconds until retry is allowed (TOO_EARLY only). */
   retryAfterSeconds?: number;
@@ -207,6 +212,7 @@ export type ApplyEventOutcome = ApplyEventSuccess | ApplyEventFailure;
 
 interface ApplyEventContext extends ApplyEventRequest {
   now: Date;
+  rateDecision?: RateResult;
 }
 
 function failure(
@@ -361,8 +367,9 @@ export async function applyEvent(
   store: EventStore,
   ctx: ApplyEventContext,
 ): Promise<ApplyEventOutcome> {
-  if (isRateEventType(ctx.data.eventType))
-    return failure('RATE_UNSUPPORTED', 'This world does not reserve rate limit slots');
+  const pending = await store.get<RatePending>('ratePending');
+  if (pending)
+    return { ok: false, code: 'RATE_PENDING', message: 'A rate reservation is pending', pending };
   const lock = await store.get<{ token: string }>('transferLock');
   if (lock)
     return {
@@ -487,7 +494,7 @@ async function applyEventCore(
   const specVersion =
     storedRun?.specVersion ??
     data.specVersion ??
-    mintedSpecVersion(process.env, { inBandFence: true });
+    mintedSpecVersion(process.env, { inBandFence: true, rateLimits: true });
 
   // Slot base for this transaction. The DO serializes applyEvent calls and
   // the storage transaction makes the read atomic with every append below,
@@ -509,7 +516,7 @@ async function applyEventCore(
       return failure('SUPERSEDED', 'Another orchestrator has written to this run');
   }
   if (
-    specVersion === SPEC_VERSION_SINGLE_ORCHESTRATOR &&
+    specVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR &&
     data.eventType === 'wait_completed' &&
     !ctx.inBand
   )
@@ -627,10 +634,10 @@ async function applyEventCore(
   // VERSION COMPATIBILITY
   // ============================================================
   if (currentRun) {
-    if ((currentRun.specVersion ?? 0) > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+    if ((currentRun.specVersion ?? 0) > SPEC_VERSION_RATE_LIMITS) {
       return failure(
         'RUN_NOT_SUPPORTED',
-        `Run "${runId}" requires a newer world (run specVersion ${currentRun.specVersion}, world ${SPEC_VERSION_SINGLE_ORCHESTRATOR})`,
+        `Run "${runId}" requires a newer world (run specVersion ${currentRun.specVersion}, world ${SPEC_VERSION_RATE_LIMITS})`,
         { runSpecVersion: currentRun.specVersion },
       );
     }
@@ -759,6 +766,15 @@ async function applyEventCore(
   // ============================================================
   // EVENT + ENTITY WRITES (single transaction)
   // ============================================================
+  if (isRateEventType(data.eventType)) {
+    const decision =
+      ctx.rateDecision ?? (await prepareRate(store, ctx, currentRun, baseSlot + 1, now));
+    if ('ok' in decision) return decision;
+    const event = buildEvent({ ...data, ...decision });
+    await putEvent(event);
+    return { ok: true, event, releasedHooks: [] };
+  }
+
   switch (data.eventType) {
     case 'run_created': {
       const existing = await store.get<WorkflowRun>(RUN_KEY);
@@ -1276,4 +1292,27 @@ async function applyEventCore(
       return { ok: true, event, releasedHooks: [] };
     }
   }
+}
+
+export async function finishRate(
+  store: EventStore,
+  pending: RatePending,
+  result: RateResult | null,
+): Promise<ApplyEventOutcome> {
+  const current = await store.get<RatePending>('ratePending');
+  if (!current || current.slot !== pending.slot) {
+    const event = await store.get<Event>(EVENT_KEY_PREFIX + slotToEventId(pending.slot));
+    if (!event) throw new Error('Missing committed rate event');
+    return decorateWithEventPage(
+      store,
+      { ...pending.request, now: pending.now },
+      { ok: true, event, releasedHooks: [] },
+    );
+  }
+  if (!result) throw new Error('Missing reservation decision');
+  const ctx = { ...current.request, now: current.now, rateDecision: result };
+  const outcome = await applyEventCore(store, ctx);
+  if (!outcome.ok) throw new Error('Reserved rate write refused: ' + outcome.message);
+  await store.delete('ratePending');
+  return decorateWithEventPage(store, ctx, outcome);
 }

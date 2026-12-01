@@ -1,3 +1,5 @@
+import { reserveRate, type RatePending, type RateResult } from './rate.js';
+import { finishRate } from './apply-event.js';
 import {
   applyTransfer,
   releaseTransfer,
@@ -23,7 +25,7 @@ import type { AttributeChange, Event, Hook, Step, WorkflowRun } from '@workflow/
 import {
   applyAttributeChanges,
   isTerminalWorkflowRunStatus,
-  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  SPEC_VERSION_RATE_LIMITS,
   validateAttributeChanges,
   WorkflowRunSchema,
 } from '@workflow/world';
@@ -125,6 +127,16 @@ class MockWorkflowRunDOStub {
     return next;
   }
 
+  async reserveRate(pending: RatePending) {
+    return this.serialize(() => reserveRate(this.store, pending));
+  }
+
+  async finishRate(pending: RatePending, decision: RateResult | null) {
+    const result = await this.serialize(() => finishRate(this.store, pending, decision));
+    this.changes.notify();
+    return result;
+  }
+
   async prepareTransfer(transfer: Transfer, role: TransferRole, origin?: Hook['claimedFrom']) {
     return this.serialize(() => prepareTransfer(this.store, transfer, role, origin));
   }
@@ -212,11 +224,11 @@ class MockWorkflowRunDOStub {
       return { ok: false, code: 'RUN_NOT_FOUND', message: 'Run not found' };
     }
     // Mirrors WorkflowRunDO.setAttributes: refuse newer-spec runs.
-    if (run.specVersion !== undefined && run.specVersion > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+    if (run.specVersion !== undefined && run.specVersion > SPEC_VERSION_RATE_LIMITS) {
       return {
         ok: false,
         code: 'RUN_NOT_SUPPORTED',
-        message: `Run requires a newer world (run specVersion ${run.specVersion}, world ${SPEC_VERSION_SINGLE_ORCHESTRATOR})`,
+        message: `Run requires a newer world (run specVersion ${run.specVersion}, world ${SPEC_VERSION_RATE_LIMITS})`,
         runSpecVersion: run.specVersion,
       };
     }

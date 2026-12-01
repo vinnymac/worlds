@@ -1,3 +1,4 @@
+import type { RatePending, RateResult } from './rate.js';
 import type { prepareTransfer, Transfer, TransferRole } from './transfer.js';
 import { bulkCancel } from './bulk-cancel.js';
 import { requestedStart, type Candidate } from './admission.js';
@@ -54,7 +55,7 @@ import {
   entityResolveData,
   type EventListResponse,
   HookSchema,
-  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  SPEC_VERSION_RATE_LIMITS,
   StepSchema,
   stripEventDataRefs,
   WorkflowRunSchema,
@@ -98,6 +99,8 @@ export interface WorkflowRunDOStub {
   pendingHookReleases(): Promise<Array<{ hookId: string; token: string }>>;
   finishHookRelease(hookId: string): Promise<void>;
   purgeData(runId: string): Promise<DeleteRunDataResult>;
+  reserveRate(pending: RatePending): Promise<RateResult | null>;
+  finishRate(pending: RatePending, result: RateResult | null): Promise<ApplyEventOutcome>;
   createTokenHook(token: string, request: ApplyEventRequest): Promise<ApplyEventOutcome>;
   getTokenHook(token: string): Promise<Hook | null>;
   releaseTokenHook(token: string, runId: string, hookId: string): Promise<void>;
@@ -250,7 +253,9 @@ function throwOutcomeError(
     case 'VICTIM_GONE':
     case 'HOOK_REDIRECT':
       throw new WorkflowWorldError(outcome.message, { status: 409 });
-    case 'RATE_UNSUPPORTED':
+    case 'RATE_PENDING':
+      throw new WorkflowWorldError(outcome.message, { status: 503 });
+    case 'RATE_INVALID':
     case 'FENCE_INVALID':
       throw new WorkflowWorldError(outcome.message, { status: 400 });
     case 'SUPERSEDED':
@@ -281,7 +286,7 @@ function throwOutcomeError(
     case 'ATTRIBUTE_INVALID':
       throw new AttributeValidationError(outcome.message);
     case 'RUN_NOT_SUPPORTED':
-      throw new RunNotSupportedError(outcome.runSpecVersion ?? 0, SPEC_VERSION_SINGLE_ORCHESTRATOR);
+      throw new RunNotSupportedError(outcome.runSpecVersion ?? 0, SPEC_VERSION_RATE_LIMITS);
     case 'LEGACY_RUN_NOT_SUPPORTED':
       throw new WorkflowWorldError(outcome.message, { status: 422 });
   }
@@ -482,10 +487,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
             throw new WorkflowRunNotFoundError(runId);
           }
           if (outcome.code === 'RUN_NOT_SUPPORTED') {
-            throw new RunNotSupportedError(
-              outcome.runSpecVersion,
-              SPEC_VERSION_SINGLE_ORCHESTRATOR,
-            );
+            throw new RunNotSupportedError(outcome.runSpecVersion, SPEC_VERSION_RATE_LIMITS);
           }
           throw new AttributeValidationError(outcome.message);
         }
@@ -543,6 +545,7 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           inBand: params?.inBand,
           expectedSeqInBand: params?.expectedSeqInBand,
           occurredAt: params?.occurredAt,
+          rateRequestId: data.eventType.startsWith('rate_') ? ulid() : undefined,
           eventCount: params?.eventCount,
           skipPreload: params?.skipPreload === true,
           sinceCursor: params?.sinceCursor,
@@ -563,6 +566,15 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           const blocked = outcome.blockedToken;
           await getRunDO('token:' + blocked).getTokenHook(blocked);
           outcome = await dispatch();
+        }
+        while (!outcome.ok && outcome.pending) {
+          const pending = outcome.pending;
+          const result = await getRunDO('rate:' + pending.call.key).reserveRate(pending);
+          const finished = await getRunDO(pending.runId).finishRate(pending, result);
+          outcome =
+            request.rateRequestId && request.rateRequestId === pending.request.rateRequestId
+              ? finished
+              : await dispatch();
         }
         if (!outcome.ok && outcome.successor) {
           const prior = outcome.successor;
