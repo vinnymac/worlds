@@ -104,6 +104,10 @@ describe('stable v5 contract (Firestore integration)', () => {
     secondEvents: () => createStorage({ firestore, deploymentId: 'v5-deployment' }).events,
   });
   const actualNow = Date.now;
+  let advanced = 0;
+  // stageUnacknowledgedClaim and stageAcceptedRowlessCandidate stay unset:
+  // admission claims the token, writes the decision and creates the run in one
+  // transaction, so a claim without a run cannot exist.
   atomicStartHookConformance({
     name: 'firestore',
     storage: () => storage,
@@ -112,10 +116,13 @@ describe('stable v5 contract (Firestore integration)', () => {
     secondEvents: () => createStorage({ firestore, deploymentId: 'v5-deployment' }).events,
     retentionReadsAdvanceClock: true,
     advanceClock(ms) {
-      if (ms === 0) vi.useRealTimers();
-      else {
+      if (ms === 0) {
+        advanced = 0;
+        vi.useRealTimers();
+      } else {
+        advanced += ms;
         vi.useFakeTimers({ toFake: ['Date'] });
-        vi.setSystemTime(actualNow() + ms);
+        vi.setSystemTime(actualNow() + advanced);
       }
     },
   });
