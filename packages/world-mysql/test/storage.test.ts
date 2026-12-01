@@ -1,6 +1,10 @@
 import { ulid } from 'ulid';
 import { createStreamer } from '../src/streamer.js';
-import { expectEventType, expectRejectedWith } from '@fantasticfour/testing';
+import {
+  describeStorageContract,
+  expectEventType,
+  expectRejectedWith,
+} from '@fantasticfour/testing';
 import { MySqlContainer } from '@testcontainers/mysql';
 import { EntityConflictError, TooEarlyError } from '@workflow/errors';
 import type { Step, WorkflowRun } from '@workflow/world';
@@ -113,6 +117,8 @@ describe('Storage (MySQL integration)', () => {
     await connection?.end();
     await container?.stop();
   });
+
+  describeStorageContract(() => ({ events, runs, steps }));
 
   it('matches status arrays and strips only step inputs from create and list', async () => {
     const pending = await createRun();
