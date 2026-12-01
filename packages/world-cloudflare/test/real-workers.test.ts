@@ -205,6 +205,28 @@ describe('Real Cloudflare Durable Objects', () => {
     expect(expectFailure(await stub.applyEvent(request)).code).toBe('VALUE_TOO_LARGE');
     expect(await stub.getRun()).toBeNull();
     expect((await stub.listEvents()).data).toHaveLength(0);
+    expectOk(await stub.applyEvent(runCreated()));
+    const world = createWorld({ env });
+    if (!world.events.createBatch) throw new Error('Missing batch support');
+    await expect(
+      world.events.createBatch(runId, [
+        {
+          event: {
+            eventType: 'wait_created',
+            correlationId: 'prefix',
+            eventData: { resumeAt: new Date() },
+          },
+        },
+        {
+          event: {
+            eventType: 'step_created',
+            correlationId: 'oversized',
+            eventData: { stepName: 's', input },
+          },
+        },
+      ]),
+    ).rejects.toThrow();
+    expect((await stub.listEvents()).data.map((e) => e.eventType)).toEqual(['run_created']);
     const stream = env.WORKFLOW_STREAMS.get(env.WORKFLOW_STREAMS.idFromName(runId));
     expect(await stream.writeChunk(input)).toBe('too-large');
     expect(await stream.getInfo()).toMatchObject({ tailIndex: -1 });
