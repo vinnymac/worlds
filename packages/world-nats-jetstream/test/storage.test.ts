@@ -11,7 +11,7 @@ import { jetstream } from '@nats-io/jetstream';
 import { Kvm } from '@nats-io/kv';
 import { ulid } from 'ulid';
 import { afterAll, beforeAll, describe, expect, it, test } from 'vitest';
-import { expectEventType, expectRejectedWith } from '@fantasticfour/testing';
+import { describeStorageContract, expectEventType, expectRejectedWith } from '@fantasticfour/testing';
 import { parse, stringify } from '@fantasticfour/shared';
 import { createWorld } from '../src/index.js';
 import {
@@ -32,6 +32,8 @@ describe('Storage (NATS JetStream integration)', () => {
   let container: StartedTestContainer;
   let world: ReturnType<typeof createWorld>;
   let natsUrl: string;
+
+  describeStorageContract(() => world);
 
   async function createRun(workflowName = 'test-workflow'): Promise<WorkflowRun> {
     const result = await world.events.create(null, {
