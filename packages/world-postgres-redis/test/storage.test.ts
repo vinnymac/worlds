@@ -2288,7 +2288,7 @@ describe('Storage (Postgres integration)', () => {
       // Committed at the next free slot instead of rejecting.
       expect(eventIdToSlot(result.event!.eventId)).toBe(4);
       expect(result.events?.map((e) => e.eventId)).toEqual([slotToEventId(2), slotToEventId(3)]);
-      expect(result.cursor).toBe(slotToEventId(3));
+      expect(result.cursor).toBeNull();
       expect(result.hasMore).toBe(false);
     });
 
