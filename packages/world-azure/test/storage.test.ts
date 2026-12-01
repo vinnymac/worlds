@@ -1,13 +1,22 @@
 import type { Container, FeedOptions, JSONValue, SqlQuerySpec } from '@azure/cosmos';
-import { EntityConflictError, HookNotFoundError, WorkflowRunNotFoundError } from '@workflow/errors';
+import {
+  EntityConflictError,
+  HookNotFoundError,
+  RunExpiredError,
+  WorkflowRunNotFoundError,
+} from '@workflow/errors';
 import type { Event, WorkflowRun, Step } from '@workflow/world';
 import {
+  ATTRIBUTE_EVENT_DATA_MAX_BYTES,
   eventIdToSlot,
+  RETENTION_ATTRIBUTE,
+  RETENTION_ZERO,
   FIRST_EVENT_SLOT,
   slotToEventId,
   SPEC_VERSION_MAX_SUPPORTED,
 } from '@workflow/world';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { encodeCbor } from '../src/cbor.js';
 import { createStorage } from '../src/storage.js';
 
 // Mirrors the unexported CosmosDoc shape in src/storage.ts, plus an index signature for the rest.
@@ -115,6 +124,16 @@ describe('Storage (Azure Cosmos DB integration)', () => {
                 if (query.includes('c.type = "step"') && doc.type !== 'step') continue;
                 if (query.includes('c.type = "hook"') && doc.type !== 'hook') continue;
                 if (query.includes('c.type = "event"') && doc.type !== 'event') continue;
+                if (paramMap['@type'] && doc.type !== paramMap['@type']) continue;
+                if (query.includes('NOT IS_DEFINED(c.purged)') && doc.purged !== undefined)
+                  continue;
+                if (query.includes('c.purgePending = true') && doc.purgePending !== true) continue;
+                if (query.includes('c.status IN')) {
+                  const wanted = Object.entries(paramMap)
+                    .filter(([name]) => name.startsWith('@status'))
+                    .map(([, value]) => value);
+                  if (!wanted.includes(doc.status as JSONValue)) continue;
+                }
                 if (paramMap['@runId'] && doc.runId !== paramMap['@runId']) continue;
                 if (paramMap['@stepId'] && doc.stepId !== paramMap['@stepId']) continue;
                 if (paramMap['@hookId'] && doc.hookId !== paramMap['@hookId']) continue;
@@ -147,9 +166,9 @@ describe('Storage (Azure Cosmos DB integration)', () => {
               }
 
               const limit = paramMap['@limit'];
-              return {
-                resources: typeof limit === 'number' ? resources.slice(0, limit) : resources,
-              };
+              const top = /SELECT TOP (\d+)/.exec(query)?.[1];
+              const cap = typeof limit === 'number' ? limit : top ? Number(top) : undefined;
+              return { resources: cap === undefined ? resources : resources.slice(0, cap) };
             },
           }),
         ),
@@ -428,8 +447,8 @@ describe('Storage (Azure Cosmos DB integration)', () => {
     expect(resolved.runId).toBe(run.runId);
   });
 
-  describe('run_failed error mapping', () => {
-    it('should persist eventData.errorCode and structured errors', async () => {
+  describe('run_failed error storage', () => {
+    it('should store the error verbatim and persist errorCode', async () => {
       const run = await createRun();
       await storage.events.create(run.runId, { eventType: 'run_started' });
 
@@ -442,14 +461,11 @@ describe('Storage (Azure Cosmos DB integration)', () => {
       });
 
       expect(result.run?.status).toBe('failed');
-      expect(result.run?.error).toEqual({
-        message: 'boom',
-        stack: 'stack-trace',
-        code: 'RUNTIME_ERROR',
-      });
+      expect(result.run?.error).toEqual({ message: 'boom', stack: 'stack-trace' });
+      expect(result.run?.errorCode).toBe('RUNTIME_ERROR');
     });
 
-    it('should preserve plain string errors', async () => {
+    it('should store plain string errors untouched', async () => {
       const run = await createRun();
       await storage.events.create(run.runId, { eventType: 'run_started' });
 
@@ -459,7 +475,7 @@ describe('Storage (Azure Cosmos DB integration)', () => {
       });
 
       expect(result.run?.status).toBe('failed');
-      expect(result.run?.error).toEqual({ message: 'plain failure' });
+      expect(result.run?.error).toBe('plain failure');
     });
   });
 
@@ -1036,6 +1052,386 @@ describe('Storage (Azure Cosmos DB integration)', () => {
 
       const stepCreated = started.events!.find((e) => e.eventType === 'step_created');
       expect(eventDataOf(stepCreated)).toEqual({ stepName: 'chargeCard', input: [{ amount: 42 }] });
+    });
+  });
+
+  describe('stable v5 contract', () => {
+    async function runWithRetention(retention?: string): Promise<WorkflowRun> {
+      const result = await storage.events.create(null, {
+        eventType: 'run_created',
+        eventData: {
+          deploymentId: 'test-deployment',
+          workflowName: 'retention-workflow',
+          input: ['secret-input'],
+          ...(retention !== undefined && {
+            attributes: { [RETENTION_ATTRIBUTE]: retention },
+            allowReservedAttributes: true as const,
+          }),
+        },
+      });
+      if (!result.run) throw new Error('Expected run to be created');
+      return result.run;
+    }
+
+    function eventData(event: Event | undefined): Record<string, unknown> {
+      return ((event as { eventData?: Record<string, unknown> } | undefined)?.eventData ??
+        {}) as Record<string, unknown>;
+    }
+
+    describe('runs.list status filter', () => {
+      it('matches a single status, an array of statuses, and nothing for []', async () => {
+        const pending = await createRun();
+        const running = await createRun();
+        await storage.events.create(running.runId, { eventType: 'run_started' });
+        const done = await createRun();
+        await storage.events.create(done.runId, { eventType: 'run_started' });
+        await storage.events.create(done.runId, { eventType: 'run_completed', eventData: {} });
+
+        const ids = async (
+          status: Parameters<typeof storage.runs.list>[0] extends infer P
+            ? P extends { status?: infer S }
+              ? S
+              : never
+            : never,
+        ) => (await storage.runs.list({ status })).data.map((run) => run.runId).sort();
+
+        expect(await ids('running')).toEqual([running.runId]);
+        expect(await ids(['pending', 'running'])).toEqual([pending.runId, running.runId].sort());
+        expect(await ids([])).toEqual([]);
+      });
+    });
+
+    describe('dynamicWorkflowCode', () => {
+      it('persists on the run, not in the event log, and honors resolveData', async () => {
+        const created = await storage.events.create(null, {
+          eventType: 'run_created',
+          eventData: {
+            deploymentId: 'test-deployment',
+            workflowName: 'dynamic',
+            input: [],
+            dynamicWorkflowCode: new Uint8Array([1, 2, 3]),
+          },
+        });
+        const runId = created.run!.runId;
+        expect(eventData(created.event)).not.toHaveProperty('dynamicWorkflowCode');
+
+        const full = await storage.runs.get(runId, { resolveData: 'all' });
+        expect(Array.from((full as WorkflowRun).dynamicWorkflowCode as Uint8Array)).toEqual([
+          1, 2, 3,
+        ]);
+        const none = await storage.runs.get(runId, { resolveData: 'none' });
+        expect(none).not.toHaveProperty('dynamicWorkflowCode');
+      });
+
+      it('rejects dynamicWorkflowCodeRef loudly', async () => {
+        await expect(
+          storage.events.create(null, {
+            eventType: 'run_created',
+            eventData: {
+              deploymentId: 'test-deployment',
+              workflowName: 'dynamic',
+              input: [],
+              dynamicWorkflowCodeRef: 'ref-1',
+            },
+          }),
+        ).rejects.toMatchObject({ status: 400 });
+      });
+    });
+
+    describe('lazy step_started', () => {
+      const lazy = {
+        eventType: 'step_started' as const,
+        correlationId: 'lazy-step',
+        eventData: { stepName: 'charge', input: ['in'] },
+      };
+
+      it('creates the step and both events in one commit, only for the winner', async () => {
+        const run = await createRun();
+        await storage.events.create(run.runId, { eventType: 'run_started' });
+
+        const won = await storage.events.create(run.runId, lazy);
+        expect(won.stepCreated).toBe(true);
+        expect(won.step?.status).toBe('running');
+        expect(won.step?.attempt).toBe(1);
+        expect(won.step?.input).toEqual(['in']);
+
+        const events = (await storage.events.list({ runId: run.runId })).data;
+        const types = events.map((e) => e.eventType);
+        expect(types.slice(-2)).toEqual(['step_created', 'step_started']);
+        const started = events.find((e) => e.eventType === 'step_started');
+        expect(eventData(started)).not.toHaveProperty('input');
+
+        await expect(storage.events.create(run.runId, lazy)).rejects.toSatisfy((err) =>
+          EntityConflictError.is(err),
+        );
+      });
+
+      it('refuses a start on a terminal run even when the step reads running', async () => {
+        const run = await createRun();
+        await storage.events.create(run.runId, { eventType: 'run_started' });
+        await storage.events.create(run.runId, lazy);
+        await storage.events.create(run.runId, { eventType: 'run_completed', eventData: {} });
+
+        await expect(
+          storage.events.create(run.runId, { ...lazy, eventData: { stepName: 'charge' } }),
+        ).rejects.toSatisfy((err) => RunExpiredError.is(err));
+        await expect(
+          storage.events.create(run.runId, {
+            eventType: 'step_started',
+            correlationId: 'lazy-step',
+          }),
+        ).rejects.toSatisfy((err) => RunExpiredError.is(err));
+      });
+    });
+
+    describe('hook_received resume dedup', () => {
+      async function runWithHook(token: string) {
+        const run = await createRun();
+        await storage.events.create(run.runId, { eventType: 'run_started' });
+        await storage.events.create(run.runId, {
+          eventType: 'hook_created',
+          correlationId: 'hook-r',
+          eventData: { token },
+        });
+        return run;
+      }
+      const received = (token: string) =>
+        ({
+          eventType: 'hook_received' as const,
+          correlationId: 'hook-r',
+          eventData: { token, payload: new Uint8Array([9]) },
+        }) as const;
+
+      it('collapses repeated deliveries of one resumeId onto one event', async () => {
+        const run = await runWithHook('resume-token');
+        const first = await storage.events.create(run.runId, received('resume-token'), {
+          resumeId: 'resume-1',
+        });
+        const again = await storage.events.create(run.runId, received('resume-token'), {
+          resumeId: 'resume-1',
+        });
+        expect(again.event?.eventId).toBe(first.event?.eventId);
+        expect(first.event).toMatchObject({ resumeId: 'resume-1' });
+
+        const log = (await storage.events.list({ runId: run.runId })).data;
+        expect(log.filter((e) => e.eventType === 'hook_received')).toHaveLength(1);
+
+        const other = await storage.events.create(run.runId, received('resume-token'), {
+          resumeId: 'resume-2',
+        });
+        expect(other.event?.eventId).not.toBe(first.event?.eventId);
+      });
+
+      it('answers a committed resume after the run ended, and refuses a payload mismatch', async () => {
+        const run = await runWithHook('resume-token-2');
+        const first = await storage.events.create(run.runId, received('resume-token-2'), {
+          resumeId: 'resume-x',
+          resumePayloadDigest: 'digest-a',
+        });
+        await storage.events.create(run.runId, { eventType: 'run_completed', eventData: {} });
+
+        const again = await storage.events.create(run.runId, received('resume-token-2'), {
+          resumeId: 'resume-x',
+          resumePayloadDigest: 'digest-a',
+        });
+        expect(again.event?.eventId).toBe(first.event?.eventId);
+
+        await expect(
+          storage.events.create(run.runId, received('resume-token-2'), {
+            resumeId: 'resume-x',
+            resumePayloadDigest: 'digest-b',
+          }),
+        ).rejects.toSatisfy((err) => EntityConflictError.is(err));
+      });
+    });
+
+    describe('attr_set size cap', () => {
+      it('rejects an event whose data exceeds the attribute event cap', async () => {
+        const run = await createRun();
+        await storage.events.create(run.runId, { eventType: 'run_started' });
+        await expect(
+          storage.events.create(run.runId, {
+            eventType: 'attr_set',
+            eventData: {
+              writer: { type: 'workflow' },
+              changes: [{ key: 'big', value: 'x'.repeat(ATTRIBUTE_EVENT_DATA_MAX_BYTES + 1) }],
+            },
+          }),
+        ).rejects.toThrow();
+      });
+    });
+
+    describe('hook token reclaim', () => {
+      it('lets a new run claim a token left behind by a terminal run', async () => {
+        const first = await createRun();
+        await storage.events.create(first.runId, { eventType: 'run_started' });
+        await storage.events.create(first.runId, {
+          eventType: 'hook_created',
+          correlationId: 'hook-old',
+          eventData: { token: 'reused-token' },
+        });
+        const stale = mockHooksByTokenData.get('reused-token');
+        await storage.events.create(first.runId, { eventType: 'run_completed', eventData: {} });
+        // Simulate a crash between the terminal commit and the token release.
+        mockHooksByTokenData.set('reused-token', stale as MockDoc);
+
+        const second = await createRun();
+        await storage.events.create(second.runId, { eventType: 'run_started' });
+        const result = await storage.events.create(second.runId, {
+          eventType: 'hook_created',
+          correlationId: 'hook-new',
+          eventData: { token: 'reused-token' },
+        });
+        expect(result.hook?.runId).toBe(second.runId);
+        expect(result.event?.eventType).toBe('hook_created');
+      });
+    });
+
+    describe('retention', () => {
+      async function seedPayloads(retention?: string) {
+        const run = await runWithRetention(retention);
+        await storage.events.create(run.runId, { eventType: 'run_started' });
+        await storage.events.create(run.runId, {
+          eventType: 'step_created',
+          correlationId: 'step-ret',
+          eventData: { stepName: 'work', input: ['step-secret'] },
+        });
+        await storage.events.create(run.runId, {
+          eventType: 'step_started',
+          correlationId: 'step-ret',
+        });
+        return run;
+      }
+
+      it('keeps user data under the default retention', async () => {
+        const run = await seedPayloads();
+        await storage.events.create(run.runId, {
+          eventType: 'run_completed',
+          eventData: { output: ['kept'] },
+        });
+        const stored = (await storage.runs.get(run.runId)) as WorkflowRun;
+        expect(stored.output).toEqual(['kept']);
+        expect(stored.expiredAt).toBeUndefined();
+      });
+
+      it('purges payloads after a zero-retention run finishes, keeping metadata', async () => {
+        const run = await seedPayloads(RETENTION_ZERO);
+        const finished = await storage.events.create(run.runId, {
+          eventType: 'run_completed',
+          eventData: { output: ['gone'] },
+        });
+        expect(finished.run?.status).toBe('completed');
+
+        const stored = (await storage.runs.get(run.runId)) as WorkflowRun;
+        expect(stored.status).toBe('completed');
+        expect(stored.workflowName).toBe('retention-workflow');
+        expect(stored.input).toBeUndefined();
+        expect(stored.output).toBeUndefined();
+        expect(stored.expiredAt).toBeInstanceOf(Date);
+
+        const step = await storage.steps.get(run.runId, 'step-ret');
+        expect(step.input).toBeUndefined();
+
+        const log = (await storage.events.list({ runId: run.runId })).data;
+        for (const event of log) {
+          expect(JSON.stringify(eventData(event))).not.toMatch(/secret|gone/);
+        }
+        expect([...mockData.values()].some((doc) => doc.purgePending === true)).toBe(false);
+      });
+
+      it('does not let a late step write restore purged data', async () => {
+        const run = await seedPayloads(RETENTION_ZERO);
+        await storage.events.create(run.runId, { eventType: 'run_completed', eventData: {} });
+
+        const late = await storage.events.create(run.runId, {
+          eventType: 'step_completed',
+          correlationId: 'step-ret',
+          eventData: { result: ['late-secret'] },
+        });
+        expect(JSON.stringify(eventData(late.event))).not.toContain('late-secret');
+        const step = await storage.steps.get(run.runId, 'step-ret');
+        expect(step.status).toBe('completed');
+        expect(step.output).toBeUndefined();
+        const log = (await storage.events.list({ runId: run.runId })).data;
+        expect(JSON.stringify(log.map(eventData))).not.toContain('late-secret');
+      });
+
+      it('finishes an interrupted purge on resumePendingPurges', async () => {
+        const run = await seedPayloads(RETENTION_ZERO);
+        await storage.events.create(run.runId, { eventType: 'run_completed', eventData: {} });
+        // Rewind the purge: payloads back on one step, run flagged pending.
+        const stepDoc = [...mockData.values()].find((d) => d.type === 'step') as MockDoc;
+        delete stepDoc.purged;
+        stepDoc.input = encodeCbor(['step-secret']);
+        const runDoc = mockData.get(`run:${run.runId}`) as MockDoc;
+        runDoc.purgePending = true;
+
+        expect(await storage.resumePendingPurges()).toBe(1);
+        expect((await storage.steps.get(run.runId, 'step-ret')).input).toBeUndefined();
+        expect(runDoc.purgePending).toBeUndefined();
+        expect(await storage.resumePendingPurges()).toBe(0);
+      });
+
+      it('rejects an oversized purge batch gracefully across more than one page', async () => {
+        const run = await runWithRetention(RETENTION_ZERO);
+        await storage.events.create(run.runId, { eventType: 'run_started' });
+        for (let i = 0; i < 120; i++) {
+          await storage.events.create(run.runId, {
+            eventType: 'step_created',
+            correlationId: `bulk-${i}`,
+            eventData: { stepName: 'work', input: [`secret-${i}`] },
+          });
+        }
+        await storage.events.create(run.runId, { eventType: 'run_completed', eventData: {} });
+        const remaining = [...mockData.values()].filter(
+          (d) => d.runId === run.runId && (d.type === 'step' || d.type === 'event') && !d.purged,
+        );
+        expect(remaining).toHaveLength(0);
+      });
+    });
+
+    describe('runs.deleteDataMany', () => {
+      it('reports each outcome and is idempotent', async () => {
+        const running = await createRun();
+        await storage.events.create(running.runId, { eventType: 'run_started' });
+        const finished = await createRun();
+        await storage.events.create(finished.runId, { eventType: 'run_started' });
+        await storage.events.create(finished.runId, {
+          eventType: 'run_completed',
+          eventData: { output: ['out'] },
+        });
+
+        const request = {
+          runIds: [running.runId, finished.runId, 'wrun_01ARZ3NDEKTSV4RRFFQ69G5FAV'],
+        };
+        const first = await storage.runs.deleteDataMany!(request);
+        expect(first.summary).toMatchObject({
+          requested: 3,
+          deleted: 1,
+          skipped: 1,
+          notFound: 1,
+          alreadyDeleted: 0,
+          failed: 0,
+        });
+        expect(first.results.map((r) => r.outcome)).toEqual(['skipped', 'deleted', 'not_found']);
+        const stored = (await storage.runs.get(finished.runId)) as WorkflowRun;
+        expect(stored.output).toBeUndefined();
+        const expiredAt = stored.expiredAt;
+        expect(expiredAt).toBeInstanceOf(Date);
+
+        const second = await storage.runs.deleteDataMany!({ runIds: [finished.runId] });
+        expect(second.results[0]?.outcome).toBe('already_deleted');
+        const after = (await storage.runs.get(finished.runId)) as WorkflowRun;
+        expect(after.expiredAt).toEqual(expiredAt);
+      });
+    });
+
+    describe('events.list', () => {
+      it('reports the per-run event ceiling', async () => {
+        const run = await createRun();
+        const page = await storage.events.list({ runId: run.runId });
+        expect(page.maxEvents).toBeGreaterThan(0);
+      });
     });
   });
 });
