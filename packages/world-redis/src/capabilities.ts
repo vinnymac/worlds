@@ -13,4 +13,7 @@ export const capabilities: WorldCapabilities = {
   atomicStartHook: { active: true },
   // Every append script checks and advances the run's in-band count.
   inBandFence: true,
+  // One script checks the key's arrival time and commits the decided event;
+  // rate events are single writes since this World has no events.createBatch.
+  rateLimits: true,
 };

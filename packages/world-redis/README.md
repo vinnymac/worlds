@@ -66,10 +66,10 @@ await world.start();
 
 ## Workflow Spec Version
 
-The World mints spec version 9 (single-orchestrator runs) and honours
-`WORKFLOW_SPEC_VERSION` from 6 to 9. Spec 10 needs rate limit reservations,
-which this World does not keep, so a request for it mints spec 9 and a run
-stamped 10 is refused.
+The World mints spec version 10 (rate limits on single-orchestrator runs) and
+honours `WORKFLOW_SPEC_VERSION` from 6 to 10. Keep `WORKFLOW_SPEC_VERSION=8`
+until every worker has upgraded: once a spec 9 or 10 run exists, every worker
+that handles it must support that spec.
 
 Declared capabilities:
 
@@ -86,8 +86,14 @@ Declared capabilities:
   append script checks the expected count and advances it in the same
   script, so a stale orchestrator write is refused before anything is
   written.
+- `rateLimits`: each key's arrival time lives in `rate:{sha256(key)}`, shared
+  by every run under the same `keyPrefix`. One script checks that neither the
+  key nor the call moved since the decision, stores the new arrival time and
+  commits the decided event; a lost race decides again. The arrival time
+  expires once it lapses.
 
-Not declared: `hookResumeDedup`, `rateLimits`, `maxConcurrency`.
+Not declared: `hookResumeDedup`, `maxConcurrency`, and `rateEventsInBatch`
+(the World has no `events.createBatch`, so rate events are single writes).
 
 Every entity change commits in one Lua script together with its event, so a
 run or step never changes state without the matching event in the log.
