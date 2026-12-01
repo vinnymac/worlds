@@ -302,6 +302,41 @@ describe('Storage (Postgres integration)', () => {
     expect((await runs.deleteDataMany!({ runIds: [run.runId] })).summary.alreadyDeleted).toBe(1);
   });
 
+  it('releases a retained hook token when its retention ends', async () => {
+    const run = await createRun(events, {
+      deploymentId: 'stable',
+      workflowName: 'stable',
+      input: [],
+    });
+    const token = 'retention-token';
+    const hookId = 'retention-hook';
+    await events.create(run.runId, {
+      eventType: 'hook_created',
+      correlationId: hookId,
+      eventData: { token, tokenRetentionUntil: new Date(Date.now() + 60_000) },
+    });
+    await events.create(run.runId, { eventType: 'run_cancelled' });
+    expect(await hooks.getByToken(token)).toMatchObject({ hookId });
+
+    await sql`UPDATE workflow.workflow_hooks SET token_retention_until = now() - interval '1 hour'
+      WHERE hook_id = ${hookId}`;
+    await expect(hooks.getByToken(token)).rejects.toMatchObject({ name: 'HookNotFoundError' });
+    await expect(hooks.get(hookId)).rejects.toMatchObject({ name: 'HookNotFoundError' });
+    expect((await hooks.list({ runId: run.runId })).data).toEqual([]);
+
+    const next = await createRun(events, {
+      deploymentId: 'stable',
+      workflowName: 'stable',
+      input: [],
+    });
+    const created = await events.create(next.runId, {
+      eventType: 'hook_created',
+      correlationId: 'subsequent-hook',
+      eventData: { token },
+    });
+    expect(created.hook?.runId).toBe(next.runId);
+  });
+
   it('transfers hook ownership and directs an in-flight resume to the winner', async () => {
     const victim = await createRun(events, {
       deploymentId: 'stable',
