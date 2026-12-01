@@ -58,6 +58,7 @@ import {
   StepSchema,
   stripEventDataRefs,
   TERMINAL_STEP_STATUSES,
+  TERMINAL_WORKFLOW_RUN_STATUSES,
   validateAttributeChanges,
   validateUlidTimestamp,
   WaitSchema,
@@ -74,6 +75,7 @@ import {
   isNull,
   lt,
   lte,
+  notExists,
   notInArray,
   or,
   type SQL,
@@ -2152,17 +2154,28 @@ export function createEventsStorage(
 }
 
 export function createHooksStorage(drizzle: Drizzle): Storage['hooks'] {
-  const { hooks } = Schema;
+  const { hooks, runs } = Schema;
+  const ownerIsTerminal = drizzle
+    .select({ runId: runs.runId })
+    .from(runs)
+    .where(
+      and(eq(runs.runId, hooks.runId), inArray(runs.status, [...TERMINAL_WORKFLOW_RUN_STATUSES])),
+    );
+  const available = or(gt(hooks.tokenRetentionUntil, sql`NOW()`), notExists(ownerIsTerminal));
   const getByToken = drizzle
     .select()
     .from(hooks)
-    .where(eq(hooks.token, sql.placeholder('token')))
+    .where(and(eq(hooks.token, sql.placeholder('token')), available))
     .limit(1)
     .prepare('workflow_hooks_get_by_token');
 
   return {
     async get(hookId, params) {
-      const [value] = await drizzle.select().from(hooks).where(eq(hooks.hookId, hookId)).limit(1);
+      const [value] = await drizzle
+        .select()
+        .from(hooks)
+        .where(and(eq(hooks.hookId, hookId), available))
+        .limit(1);
       if (!value) {
         throw new HookNotFoundError(hookId);
       }
@@ -2187,6 +2200,7 @@ export function createHooksStorage(drizzle: Drizzle): Storage['hooks'] {
         .from(hooks)
         .where(
           and(
+            available,
             map(params.runId, (id) => eq(hooks.runId, id)),
             map(fromCursor, (c) => lt(hooks.hookId, c)),
           ),
