@@ -26,6 +26,7 @@ import {
   createHooksStorage,
   createRunsStorage,
   createStepsStorage,
+  startPurgeBackstop,
 } from '../src/storage.js';
 import { createStreamer } from '../src/streamer.js';
 import { applyMigrations, MIGRATION_FILES } from '../src/migrate.js';
@@ -59,6 +60,7 @@ describe('Storage (MySQL + Redis integration)', () => {
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_waits`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_event_slots`');
     await connection.query('TRUNCATE TABLE `workflow`.`workflow_stream_chunks`');
+    await connection.query('TRUNCATE TABLE `workflow`.`workflow_pending_purges`');
     await connection.query('SET FOREIGN_KEY_CHECKS = 1');
     await redisClient.flushdb();
   }
@@ -126,6 +128,82 @@ describe('Storage (MySQL + Redis integration)', () => {
     await connection?.end();
     await mysqlContainer?.stop();
     await redisContainer?.stop();
+  });
+
+  it('matches status arrays and strips only step inputs from create and list', async () => {
+    const pending = await createRun();
+    const running = await createRun();
+    await events.create(running.runId, { eventType: 'run_started' });
+    const ids = (await runs.list({ status: ['pending', 'running'] })).data.map((run) => run.runId);
+    expect(ids).toEqual(expect.arrayContaining([pending.runId, running.runId]));
+    expect((await runs.list({ status: [] })).data).toEqual([]);
+
+    const result = await events.create(
+      running.runId,
+      {
+        eventType: 'step_created',
+        correlationId: 'stable-replay',
+        eventData: { stepName: 'replay', input: ['step-input'] },
+      },
+      { resolveData: 'skip-step-inputs' },
+    );
+    expect(result.step?.input).toEqual(['step-input']);
+    expect(result.event).toMatchObject({
+      eventType: 'step_created',
+      eventData: { stepName: 'replay' },
+    });
+    expect(result.event).not.toHaveProperty('eventData.input');
+    await events.create(running.runId, {
+      eventType: 'step_completed',
+      correlationId: 'stable-replay',
+      eventData: { result: [42] },
+    });
+    const log = await events.list({ runId: running.runId, resolveData: 'skip-step-inputs' });
+    expect(log.data[0]).toHaveProperty('eventData.input');
+    expect(log.data[2]).not.toHaveProperty('eventData.input');
+    expect(log.data[3]).toHaveProperty('eventData.result', [42]);
+  });
+
+  it('recovers a pending retention purge from the database', async () => {
+    const { run } = await events.create(null, {
+      eventType: 'run_created',
+      eventData: { deploymentId: 'stable', workflowName: 'purge-backstop', input: ['secret'] },
+    });
+    if (!run) throw new Error('Expected a run');
+    await events.create(run.runId, { eventType: 'run_cancelled' });
+    await db.insert(schema.pendingPurges).values({ runId: run.runId });
+
+    await startPurgeBackstop(db)();
+
+    expect((await runs.get(run.runId)).expiredAt).toBeInstanceOf(Date);
+    expect(await db.select().from(schema.pendingPurges)).toEqual([]);
+  });
+
+  it('refuses a force claim against a live owner on spec seven', async () => {
+    const { run: victim } = await events.create(null, {
+      eventType: 'run_created',
+      specVersion: 7,
+      eventData: { deploymentId: 'stable', workflowName: 'old-owner', input: [] },
+    });
+    if (!victim) throw new Error('Expected a run');
+    const contender = await createRun();
+    const token = 'older-hook-token';
+    await events.create(victim.runId, {
+      eventType: 'hook_created',
+      correlationId: 'older-hook',
+      specVersion: 7,
+      eventData: { token },
+    });
+    const result = await events.create(contender.runId, {
+      eventType: 'hook_created',
+      correlationId: 'newer-hook',
+      eventData: { token, force: true },
+    });
+    expect(result.event).toMatchObject({
+      eventType: 'hook_conflict',
+      eventData: { forceRefusedReason: 'victim-spec-version' },
+    });
+    expect(await hooks.getByToken(token)).toHaveProperty('runId', victim.runId);
   });
 
   it('bootstraps run_started at slot one and retains the creation payload', async () => {

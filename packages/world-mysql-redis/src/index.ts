@@ -8,7 +8,7 @@ import type { MysqlRedisWorldConfig } from './config.js';
 import { getHealth, type MysqlRedisHealthResult } from './health.js';
 import { createQueue } from './queue.js';
 import * as schema from './schema.js';
-import { createStorage } from './storage.js';
+import { createStorage, startPurgeBackstop } from './storage.js';
 import { createStreamer } from './streamer.js';
 
 export type MysqlRedisWorld = World &
@@ -58,6 +58,8 @@ export function createWorld(
   const storage = createStorage(db, { maxEventsPerRun: config.maxEventsPerRun });
   const streamer = createStreamer(db);
 
+  let stopPurgeBackstop: (() => Promise<void>) | undefined;
+
   return {
     specVersion: mintedSpecVersion(),
     capabilities: {
@@ -75,13 +77,19 @@ export function createWorld(
     },
     async start() {
       await queue.start();
+      stopPurgeBackstop ??= startPurgeBackstop(db);
       await reenqueueActiveRuns(storage.runs, queue.queue, 'world-mysql-redis');
     },
     stop() {
       queue.stop();
+      const stop = stopPurgeBackstop;
+      stopPurgeBackstop = undefined;
+      void stop?.();
     },
     async close() {
       queue.stop();
+      await stopPurgeBackstop?.();
+      stopPurgeBackstop = undefined;
       await pool.end();
       redis.disconnect();
     },
