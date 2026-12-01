@@ -41,7 +41,7 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "clean": "rm -rf dist",
-    "test": "vitest run && pnpm test:workers && pnpm test:runtime",
+    "test": "tsdown --config tsdown.conformance.config.ts && vitest run && pnpm test:workers && pnpm test:runtime",
     "test:workers": "vitest run --config vitest.workers.config.ts",
     "test:all": "pnpm test",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
