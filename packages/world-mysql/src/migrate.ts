@@ -22,6 +22,7 @@ export const MIGRATION_FILES = [
   '0009_stream_write_locks.sql',
   '0010_snapshots.sql',
   '0011_rate_limits.sql',
+  '0012_orchestrator_leases.sql',
 ];
 
 /**

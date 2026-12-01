@@ -83,7 +83,7 @@ export function createMysqlWorld(
       void stop?.();
     },
     async close() {
-      queue.stop();
+      await queue.close();
       await stopPurgeBackstop?.();
       stopPurgeBackstop = undefined;
       await pool.end();

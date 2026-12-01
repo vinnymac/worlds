@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { WorkflowWorldError } from '@workflow/errors';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   MessageId,
+  isSingleOrchestratorMessage,
   parseQueueName,
+  singleOrchestratorRunIdOf,
   QueuePayloadSchema,
   type QueueBatchResult,
   type Queue,
@@ -19,7 +22,7 @@ import {
   setQueueAuthKeySource,
 } from '@workflow/utils';
 import { decode, encode } from 'cbor-x';
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, lte, sql } from 'drizzle-orm';
 import type { MySql2Database } from 'drizzle-orm/mysql2';
 import { monotonicFactory } from 'ulid';
 import { type QueueMetrics, metrics } from './metrics.js';
@@ -380,6 +383,7 @@ export function createQueue(
   config: MysqlQueueConfig = {},
 ): Queue & {
   start(): Promise<void>;
+  close(): Promise<void>;
   stop(): void;
   getMetrics(queueName: string): Promise<QueueMetrics>;
 } {
@@ -418,6 +422,29 @@ export function createQueue(
       });
     inflightWorkflowRuns.set(key, execution);
     return execution;
+  }
+
+  const leases = schema.orchestratorLeases;
+  async function claimRun(runId: string, owner: string): Promise<boolean> {
+    const expires = sql`TIMESTAMPADD(MICROSECOND, ${(httpTimeoutMs + 30_000) * 1000}, NOW(3))`;
+    return db.transaction(async (tx) => {
+      await tx
+        .insert(leases)
+        .values({ runId, owner, expiresAt: expires })
+        .onDuplicateKeyUpdate({ set: { runId: sql`${leases.runId}` } });
+      const [existing] = await tx
+        .select({ owner: leases.owner })
+        .from(leases)
+        .where(eq(leases.runId, runId))
+        .for('update');
+      if (!existing) throw new Error(`Missing orchestrator lease for run "${runId}"`);
+      if (existing.owner === owner) return true;
+      const [updated] = await tx
+        .update(leases)
+        .set({ owner, expiresAt: expires })
+        .where(and(eq(leases.runId, runId), lte(leases.expiresAt, sql`NOW(3)`)));
+      return updated.affectedRows === 1;
+    });
   }
 
   const getDeploymentId: Queue['getDeploymentId'] = async () => 'mysql';
@@ -547,12 +574,33 @@ export function createQueue(
     }
     // Stable across redeliveries: the message id doubles as the inline-step
     // ownership liveness lease (ownerMessageId), so it must not be re-minted.
+    const spec9 = isSingleOrchestratorMessage(envelope.message);
+    const runId = singleOrchestratorRunIdOf(envelope.message);
     const invoke = WorkflowInvokePayloadSchema.safeParse(envelope.message);
-    const serializationKey =
-      invoke.success && !invoke.data.stepId ? `workflow:${invoke.data.runId}` : undefined;
+    const legacyKey =
+      !spec9 && invoke.success && !invoke.data.stepId ? `workflow:${invoke.data.runId}` : undefined;
 
-    await runSerialized(serializationKey, async () => {
+    await runSerialized(legacyKey, async () => {
+      const owner = randomUUID();
+      let leased = false;
       try {
+        if (runId) {
+          leased = await claimRun(runId, owner);
+          if (!leased) {
+            await db
+              .update(schema.jobs)
+              .set({
+                status: 'pending',
+                lockedAt: null,
+                lockedBy: null,
+                scheduledFor: new Date(Date.now() + 250),
+                attempt: job.attempt - 1,
+                deliveryCount: job.delivery_count - 1,
+              })
+              .where(eq(schema.jobs.id, job.id));
+            return;
+          }
+        }
         const response = await dispatch(envelope, job);
 
         if (response.ok) {
@@ -573,10 +621,12 @@ export function createQueue(
           if (
             parsed &&
             typeof parsed === 'object' &&
-            typeof (parsed as { timeoutSeconds?: unknown }).timeoutSeconds === 'number'
+            'timeoutSeconds' in parsed &&
+            typeof parsed.timeoutSeconds === 'number' &&
+            Number.isFinite(parsed.timeoutSeconds) &&
+            parsed.timeoutSeconds >= 0
           ) {
-            const timeoutMs = (parsed as { timeoutSeconds: number }).timeoutSeconds * 1000;
-            // Re-schedule without consuming an attempt.
+            const timeoutMs = Math.min(parsed.timeoutSeconds, 86400) * 1000;
             await db
               .update(schema.jobs)
               .set({
@@ -584,7 +634,7 @@ export function createQueue(
                 lockedAt: null,
                 lockedBy: null,
                 scheduledFor: new Date(Date.now() + timeoutMs),
-                attempt: Math.max(0, (job.attempt ?? 1) - 1),
+                attempt: spec9 && timeoutMs > 0 ? job.attempt : job.attempt - 1,
               })
               .where(eq(schema.jobs.id, job.id));
             return;
@@ -600,6 +650,15 @@ export function createQueue(
           error instanceof Error ? error.message : error,
         );
         await handleJobFailure(db, job, error);
+      } finally {
+        if (leased && runId) {
+          await db
+            .delete(leases)
+            .where(and(eq(leases.runId, runId), eq(leases.owner, owner)))
+            .catch((error: unknown) =>
+              console.error('Could not release Workflow orchestrator lease', error),
+            );
+        }
       }
     });
   }
@@ -622,12 +681,41 @@ export function createQueue(
     }
   }
 
+  const workerLoops: Promise<void>[] = [];
+  let cleanup: Promise<void> | undefined;
+
+  function stop() {
+    running = false;
+    if (cleanupTimer) {
+      clearInterval(cleanupTimer);
+      cleanupTimer = null;
+    }
+    debug('Stopped queue workers and cleanup timer');
+  }
+
   function startWorkers() {
     for (let i = 0; i < concurrency; i++) {
-      worker(i).catch((error) => {
-        console.error(`[world-mysql] Worker for ${FLOW_QUEUE} crashed:`, error);
-      });
+      workerLoops.push(
+        worker(i).catch((error: unknown) => {
+          console.error(`[world-mysql] Worker for ${FLOW_QUEUE} crashed:`, error);
+        }),
+      );
     }
+  }
+
+  function scheduleCleanup() {
+    if (cleanup) return;
+    cleanup = (async () => {
+      await cleanupExpiredIdempotencyKeys(db, idempotencyTtlMs);
+      await reclaimStaleJobs(db, visibilityTimeoutMs);
+      await db.delete(leases).where(lte(leases.expiresAt, sql`NOW(3)`));
+    })()
+      .catch((error: unknown) => {
+        debug('Error cleaning up the queue', { error });
+      })
+      .finally(() => {
+        cleanup = undefined;
+      });
   }
 
   return {
@@ -649,18 +737,7 @@ export function createQueue(
 
       startWorkers();
 
-      cleanupTimer = setInterval(async () => {
-        try {
-          await cleanupExpiredIdempotencyKeys(db, idempotencyTtlMs);
-        } catch (error) {
-          debug('Error in idempotency cleanup', { error });
-        }
-        try {
-          await reclaimStaleJobs(db, visibilityTimeoutMs);
-        } catch (error) {
-          debug('Error reclaiming stale jobs', { error });
-        }
-      }, cleanupIntervalMs);
+      cleanupTimer = setInterval(scheduleCleanup, cleanupIntervalMs);
 
       debug('Started queue workers and cleanup timer', {
         concurrency,
@@ -670,13 +747,12 @@ export function createQueue(
         visibilityTimeoutMs,
       });
     },
-    stop() {
-      running = false;
-      if (cleanupTimer) {
-        clearInterval(cleanupTimer);
-        cleanupTimer = null;
-      }
-      debug('Stopped queue workers and cleanup timer');
+    stop,
+    async close() {
+      stop();
+      await Promise.all(workerLoops);
+      workerLoops.length = 0;
+      await cleanup;
     },
     async getMetrics(queueName: string): Promise<QueueMetrics> {
       return metrics.getMetrics(db, queueName);

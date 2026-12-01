@@ -384,6 +384,20 @@ describe('Storage (MySQL integration)', () => {
         },
       },
       { event: { eventType: 'step_started' as const, correlationId: 'paired' } },
+      {
+        event: {
+          eventType: 'step_started' as const,
+          correlationId: 'standalone-inline',
+          eventData: { inline: true, stepName: 'inline', input: new Uint8Array([2]) },
+        },
+      },
+      {
+        event: {
+          eventType: 'step_completed' as const,
+          correlationId: 'standalone-inline',
+          eventData: { result: new Uint8Array([3]) },
+        },
+      },
       { event: rateRequest('rate-a', 'batch-key') },
       { event: rateRequest('rate-invalid', '$reserved') },
       { event: rateRequest('rate-b', 'batch-key') },
@@ -391,10 +405,12 @@ describe('Storage (MySQL integration)', () => {
     ];
     const params = { inBand: true, expectedSeqInBand: 1, eventCount: 1 };
     const batch = await events.createBatch(runId, requests, params);
-    expect(batch.allocated).toBe(5);
+    expect(batch.allocated).toBe(7);
     expect(batch.results.map((entry) => entry.event?.eventType ?? entry.status)).toEqual([
       'step_created',
       'step_started',
+      'step_started',
+      'step_completed',
       'rate_acquired',
       400,
       'rate_created',
@@ -403,13 +419,32 @@ describe('Storage (MySQL integration)', () => {
     expect(batch.events?.map((event) => event.eventId)).toEqual([slotToEventId(2)]);
     expect(batch.results[1]?.step?.status).toBe('running');
     const list = await events.list({ runId });
-    expect(list.snapshot).toEqual({ seq: 7, seqInBand: 6 });
+    expect(list.snapshot).toEqual({ seq: 9, seqInBand: 8 });
     expect(list.data.map((event) => event.eventId)).toEqual(
-      Array.from({ length: 7 }, (_, index) => slotToEventId(index + 1)),
+      Array.from({ length: 9 }, (_, index) => slotToEventId(index + 1)),
     );
     await expect(events.createBatch(runId, requests, params)).rejects.toMatchObject({
       name: 'InBandSupersededError',
     });
+    const duplicate = await events.createBatch(
+      runId,
+      [
+        requests[0],
+        {
+          event: {
+            eventType: 'step_completed',
+            correlationId: 'paired',
+            eventData: { result: [] },
+          },
+        },
+      ],
+      { inBand: true, expectedSeqInBand: 8, eventCount: 9 },
+    );
+    expect(duplicate.allocated).toBe(0);
+    expect(duplicate.results.map((item) => item.error)).toEqual([
+      'conflict',
+      'batch-earlier-position-failed',
+    ]);
     expect((await events.list({ runId })).snapshot).toEqual(list.snapshot);
   });
 
