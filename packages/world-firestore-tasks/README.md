@@ -130,6 +130,11 @@ Declared capabilities:
   subscription holds one listener open, so Firestore bills a read per delivered
   event.
 
+- `streams.createWriteSession`: an ordered writer per stream. Groups commit in
+  batches of up to 500 writes under chunk ids fixed at the first attempt, so a
+  retry after a lost reply overwrites itself. A group already durable is
+  accepted again without a write; a gap or a write after close is refused.
+
 Not declared:
 
 | Capability   | Why                         |

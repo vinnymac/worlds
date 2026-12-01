@@ -5,6 +5,7 @@ import type {
   StreamChunk,
   StreamChunksResponse,
   StreamInfoResponse,
+  StreamWriteSession,
   Streamer,
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
@@ -329,9 +330,81 @@ export function createStreamer(config: StreamerConfig | FirestoreStreamerConfig)
     }
   }
 
+  /** Firestore commits at most 500 writes per batch. */
+  const MAX_BATCH_WRITES = 500;
+
+  /**
+   * An ordered writer for one stream. Chunks go out in batches under ids fixed
+   * at the first attempt, so a retried group overwrites itself instead of
+   * storing its chunks twice.
+   */
+  function createWriteSession(runId: string, name: string): StreamWriteSession {
+    let durable = 0;
+    let closed = false;
+    let tail: Promise<unknown> = Promise.resolve();
+    let attempt: { seq: number; ids: `chnk_${string}`[] } | undefined;
+    let closeId: `chnk_${string}` | undefined;
+    const serial = <T>(task: () => Promise<T>): Promise<T> => {
+      const next = tail.then(task);
+      tail = next.catch(() => undefined);
+      return next;
+    };
+    const commit = async (docs: { id: `chnk_${string}`; data: Buffer; eof: boolean }[]) => {
+      await registerStreamForRun(runId, name);
+      for (let start = 0; start < docs.length; start += MAX_BATCH_WRITES) {
+        const batch = firestore.batch();
+        for (const doc of docs.slice(start, start + MAX_BATCH_WRITES)) {
+          batch.set(chunksCol(runId, name).doc(doc.id), {
+            chunkId: doc.id,
+            streamId: name,
+            chunkData: doc.data.toString('base64'),
+            eof: doc.eof,
+            createdAt: new Date(),
+          });
+        }
+        await batch.commit();
+      }
+    };
+    return {
+      write(chunkSeq, chunks) {
+        return serial(async () => {
+          if (closed) throw new Error('Stream writer is closed');
+          const end = chunkSeq + chunks.length;
+          if (end <= durable) return;
+          if (chunkSeq !== durable) {
+            throw new Error(`Expected stream chunk sequence ${durable}, got ${chunkSeq}`);
+          }
+          const ids =
+            attempt?.seq === chunkSeq && attempt.ids.length === chunks.length
+              ? attempt.ids
+              : chunks.map(() => `chnk_${ulid()}` as const);
+          attempt = { seq: chunkSeq, ids };
+          await commit(
+            chunks.map((chunk, index) => ({
+              id: ids[index] as `chnk_${string}`,
+              data: Buffer.from(chunk),
+              eof: false,
+            })),
+          );
+          durable = end;
+          attempt = undefined;
+        });
+      },
+      close() {
+        return serial(async () => {
+          if (closed) return;
+          closeId ??= `chnk_${ulid()}`;
+          await commit([{ id: closeId, data: Buffer.from([]), eof: true }]);
+          closed = true;
+        });
+      },
+    };
+  }
+
   return {
     purgeRun,
     streams: {
+      createWriteSession,
       async write(runId: string, name: string, chunk: string | Uint8Array) {
         // Generate the chunkId synchronously BEFORE any await so ULID order
         // matches call order across concurrent writers in this process.

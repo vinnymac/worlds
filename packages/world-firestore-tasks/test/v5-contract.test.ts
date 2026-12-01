@@ -870,6 +870,78 @@ describe('stable v5 contract (Firestore integration)', () => {
     });
   });
 
+  describe('streams.createWriteSession', () => {
+    /** Commits the first batch, then reports it as failed: the reply was lost. */
+    function loseFirstReply(real: Firestore): Firestore {
+      let armed = true;
+      return new Proxy(real, {
+        get(target, prop) {
+          const value: unknown = Reflect.get(target, prop, target);
+          if (prop !== 'batch' || typeof value !== 'function') {
+            return typeof value === 'function' ? value.bind(target) : value;
+          }
+          return () => {
+            const batch = value.call(target) as FirebaseFirestore.WriteBatch;
+            return new Proxy(batch, {
+              get(inner, name) {
+                const member: unknown = Reflect.get(inner, name, inner);
+                if (name === 'commit') {
+                  return async () => {
+                    const result = await inner.commit();
+                    if (!armed) return result;
+                    armed = false;
+                    throw new Error('simulated lost reply');
+                  };
+                }
+                return typeof member === 'function' ? member.bind(inner) : member;
+              },
+            });
+          };
+        },
+      });
+    }
+    const text = (chunks: { data: Uint8Array }[]) =>
+      chunks.map((chunk) => Buffer.from(chunk.data).toString());
+
+    it('stores groups in order across batch limits and closes the stream', async () => {
+      const runId = `wrun_session_${seq}_a`;
+      const streamer = createStreamer({ firestore });
+      const session = streamer.streams.createWriteSession!(runId, 'out', {
+        writerId: 'wrtr_test',
+      });
+      const first = Array.from({ length: 520 }, (_, i) => `a${i}`);
+      await session.write(0, first);
+      await session.write(520, ['b0', 'b1']);
+      await session.close();
+      expect((await streamer.streams.getInfo(runId, 'out')).done).toBe(true);
+      const read = await streamer.streams.getChunks(runId, 'out', { limit: 1000 });
+      expect(text(read.data)).toEqual([...first, 'b0', 'b1']);
+    });
+
+    it('stores a retried group once when the first attempt committed', async () => {
+      const runId = `wrun_session_${seq}_b`;
+      const session = createStreamer({
+        firestore: loseFirstReply(firestore),
+      }).streams.createWriteSession!(runId, 'retry', { writerId: 'wrtr_test' });
+      await expect(session.write(0, ['x', 'y'])).rejects.toThrow('simulated lost reply');
+      await session.write(0, ['x', 'y']);
+      await session.write(2, ['z']);
+      await session.write(0, ['x', 'y']);
+      const read = await createStreamer({ firestore }).streams.getChunks(runId, 'retry');
+      expect(text(read.data)).toEqual(['x', 'y', 'z']);
+    });
+
+    it('refuses a gap and a write after close', async () => {
+      const runId = `wrun_session_${seq}_c`;
+      const session = createStreamer({ firestore }).streams.createWriteSession!(runId, 'gap', {
+        writerId: 'wrtr_test',
+      });
+      await expect(session.write(3, ['late'])).rejects.toThrow('Expected stream chunk sequence 0');
+      await session.close();
+      await expect(session.write(0, ['after'])).rejects.toThrow('closed');
+    });
+  });
+
   describe('runs.deleteDataMany', () => {
     it('reports each outcome and is idempotent', async () => {
       const running = await createRun();
