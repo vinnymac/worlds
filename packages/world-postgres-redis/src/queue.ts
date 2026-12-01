@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { WorkflowWorldError } from '@workflow/errors';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   MessageId,
   parseQueueName,
+  isSingleOrchestratorMessage,
+  singleOrchestratorRunIdOf,
   type Queue,
   type QueueBatchResult,
   QueuePayloadSchema,
@@ -413,7 +416,22 @@ export function createQueue(
       }
     };
 
+    const runId = singleOrchestratorRunIdOf(envelope.message);
+    const lease = runId ? `${listKey}:orchestrator:${runId}` : undefined;
+    const owner = randomUUID();
+    let leased = false;
     try {
+      if (lease) {
+        leased = (await workerRedis.set(lease, owner, 'PX', visibilityMs, 'NX')) === 'OK';
+        if (!leased) {
+          await workerRedis
+            .multi()
+            .zadd(delayedKey, Date.now() + 250, item)
+            .zrem(inflightKey, item)
+            .exec();
+          return;
+        }
+      }
       const deliveryKey = `${listKey}:delivery-count:${envelope.messageId}`;
       const count = await workerRedis.eval(
         "local count = redis.call('INCR', KEYS[1]); redis.call('EXPIRE', KEYS[1], 2678400); return count",
@@ -444,24 +462,28 @@ export function createQueue(
         if (
           parsed &&
           typeof parsed === 'object' &&
-          typeof (parsed as { timeoutSeconds?: unknown }).timeoutSeconds === 'number'
+          'timeoutSeconds' in parsed &&
+          typeof parsed.timeoutSeconds === 'number' &&
+          Number.isFinite(parsed.timeoutSeconds) &&
+          parsed.timeoutSeconds >= 0
         ) {
-          const timeoutMs = (parsed as { timeoutSeconds: number }).timeoutSeconds * 1000;
-          // Durable delayed redelivery: park the message in the delayed
-          // sorted set so the wake-up survives process restarts.
-          await workerRedis.zadd(delayedKey, Date.now() + timeoutMs, item);
+          const timeoutMs = Math.min(parsed.timeoutSeconds, 86400) * 1000;
+          const next =
+            isSingleOrchestratorMessage(envelope.message) && timeoutMs > 0
+              ? JSON.stringify({ ...envelope, attempt: envelope.attempt + 1 })
+              : item;
+          await workerRedis
+            .multi()
+            .zadd(delayedKey, Date.now() + timeoutMs, next)
+            .zrem(inflightKey, item)
+            .exec();
           if (envelope.idempotencyKey) {
-            // Keep the enqueue-dedup key alive at least as long as the delay.
-            try {
-              await workerRedis.pexpire(
-                dedupKeyFor(listKey, envelope.idempotencyKey),
-                timeoutMs + DEDUP_TTL_MS,
+            await workerRedis
+              .pexpire(dedupKeyFor(listKey, envelope.idempotencyKey), timeoutMs + DEDUP_TTL_MS)
+              .catch((error: unknown) =>
+                console.error('Could not extend Workflow queue deduplication', error),
               );
-            } catch (err) {
-              debug('Queue: failed to extend dedup TTL:', err);
-            }
           }
-          await ack();
           return;
         }
       }
@@ -470,6 +492,19 @@ export function createQueue(
     } catch (error) {
       console.error(`[world-postgres-redis worker] dispatch error on ${listKey}:`, error);
       await scheduleRetry(String(error));
+    } finally {
+      if (leased && lease) {
+        await workerRedis
+          .eval(
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end",
+            1,
+            lease,
+            owner,
+          )
+          .catch((error: unknown) =>
+            console.error('Could not release Workflow orchestrator lease', error),
+          );
+      }
     }
   }
 
