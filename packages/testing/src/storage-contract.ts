@@ -271,10 +271,10 @@ export function describeStorageContract(getStorage: StorageUnderTest): void {
   describe('runs', () => {
     it('keeps run_created attributes and applies attr_set changes', async () => {
       const storage = getStorage();
-      const parent = await createRun(storage);
-      const lineage = { $parentRunId: parent.runId, $rootRunId: parent.runId };
-      const child = await createRun(storage, lineage);
-      expect(child.attributes).toEqual(lineage);
+      // Plain keys: reserved `$` keys need allowReservedAttributes.
+      const initial = { team: 'core', region: 'iad' };
+      const child = await createRun(storage, initial);
+      expect(child.attributes).toEqual(initial);
 
       await storage.events.create(child.runId, { eventType: 'run_started' });
       await storage.events.create(child.runId, {
@@ -282,7 +282,7 @@ export function describeStorageContract(getStorage: StorageUnderTest): void {
         eventData: { writer: { type: 'workflow' }, changes: [{ key: 'tenant', value: 'acme' }] },
       });
       const reread = await storage.runs.get(child.runId);
-      expect(reread.attributes).toEqual({ ...lineage, tenant: 'acme' });
+      expect(reread.attributes).toEqual({ ...initial, tenant: 'acme' });
     });
 
     it('filters runs.list by one status, several, or none', async () => {
