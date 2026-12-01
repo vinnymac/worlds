@@ -1,5 +1,6 @@
 import {
   EntityConflictError,
+  HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -20,6 +21,7 @@ import type {
   GetStepParams,
   GetWorkflowRunParams,
   Hook,
+  HookClaimedFrom,
   ListEventsByCorrelationIdParams,
   ListEventsParams,
   ListHooksParams,
@@ -54,6 +56,7 @@ import {
   readRunRetention,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   StepSchema,
   validateAttributeChanges,
@@ -98,6 +101,20 @@ function casRetryDelay(attempt: number): number {
  * observability mirror cannot grow unbounded. Trimming is approximate (`~`)
  * for efficiency. */
 const EVENT_STREAM_MAXLEN = 1000;
+
+/** Attempts at claiming a hook token before a changing owner is an error. */
+const HOOK_CLAIM_ATTEMPTS = 8;
+
+/** What a hook_created does about the token's current owner. */
+interface HookCreatePlan {
+  mode: 'create' | 'conflict' | 'claim';
+  /** The owning hookId as read, '' when unclaimed. */
+  expectedHookId: string;
+  /** Another hook holding the token. */
+  owner?: { hookId: string; runId: string; run?: WorkflowRun; finished: boolean };
+  /** A force claim refused because the owner's runtime cannot read it. */
+  refused: boolean;
+}
 
 /** Per-run event ceiling reported to core, mirroring the Vercel World. */
 const DEFAULT_MAX_EVENTS_PER_RUN = 25_000;
@@ -237,17 +254,19 @@ function refuseUndeclaredStartFields(eventData: {
 const LUA_APPEND_EVENT_FN = `
   local SLOT_SPEC = ${SPEC_VERSION_SUPPORTS_SLOT_IDENTITY}
   -- Mirror into the run's event stream unless the run's data was purged.
-  -- Every script that appends passes the mirror and expiry marker keys last.
-  local function mirrorEvent(eventId, json)
-    if redis.call('EXISTS', KEYS[#KEYS]) == 1 then
+  -- Every script that appends passes the mirror and expiry marker keys last;
+  -- an append to another run's log passes that run's pair explicitly.
+  local function mirrorEvent(eventId, json, mirrorKey, expiredKey)
+    if redis.call('EXISTS', expiredKey or KEYS[#KEYS]) == 1 then
       return
     end
     local eventType = string.match(json, '^{"eventType":"([^"]*)"')
       or cjson.decode(json)['eventType']
-    redis.call('XADD', KEYS[#KEYS - 1], 'MAXLEN', '~', ${EVENT_STREAM_MAXLEN}, '*',
+    redis.call('XADD', mirrorKey or KEYS[#KEYS - 1], 'MAXLEN', '~', ${EVENT_STREAM_MAXLEN}, '*',
       'eventId', eventId, 'eventType', eventType, 'payload', json)
   end
-  local function appendEvent(byRunKey, byCorrKey, eventKeyPrefix, eventJson, placeholder, runKey)
+  local function appendEvent(byRunKey, byCorrKey, eventKeyPrefix, eventJson, placeholder, runKey,
+      mirrorKey, expiredKey)
     local top = redis.call('ZREVRANGE', byRunKey, 0, 0, 'WITHSCORES')
     local slot = 1
     if top[2] then
@@ -276,7 +295,7 @@ const LUA_APPEND_EVENT_FN = `
     if byCorrKey ~= '' then
       redis.call('ZADD', byCorrKey, slot, eventId)
     end
-    mirrorEvent(eventId, json)
+    mirrorEvent(eventId, json, mirrorKey, expiredKey)
     return eventId
   end
 `;
@@ -293,11 +312,15 @@ const LUA_APPEND_EVENT_FN = `
  * set, the commit re-reads the run and refuses when it is already terminal,
  * closing the check-then-append TOCTOU at the store.
  *
+ * Existence guard (ARGV[8]): a hook delivery commits only while KEYS[4], the
+ * hook entity, still exists, so a disposal or force claim refuses it.
+ *
  * KEYS[1] = events by run index key
  * KEYS[2] = events by correlation index key (or placeholder)
  * KEYS[3] = run key
- * KEYS[4] = event mirror stream key
- * KEYS[5] = expiry marker key
+ * KEYS[4] = guarded entity key (or placeholder)
+ * KEYS[5] = event mirror stream key
+ * KEYS[6] = expiry marker key
  * ARGV[1] = event key prefix (event:{runId}:)
  * ARGV[2] = event JSON (with placeholder id in slot mode, final in explicit)
  * ARGV[3] = placeholder
@@ -305,6 +328,7 @@ const LUA_APPEND_EVENT_FN = `
  * ARGV[5] = explicit event ID ('' = allocate a slot)
  * ARGV[6] = explicit score ('' unless explicit)
  * ARGV[7] = reject when the run is terminal ("1" or "0")
+ * ARGV[8] = reject when KEYS[4] is missing ("1" or "0")
  * Returns: the committed event ID
  */
 const LUA_APPEND_EVENT = `${LUA_APPEND_EVENT_FN}
@@ -317,6 +341,9 @@ const LUA_APPEND_EVENT = `${LUA_APPEND_EVENT_FN}
           .. ': run is ' .. status})
       end
     end
+  end
+  if ARGV[8] == '1' and redis.call('EXISTS', KEYS[4]) == 0 then
+    error({err = 'guarded entity missing: ' .. KEYS[4]})
   end
   if ARGV[5] ~= '' then
     local top = redis.call('ZREVRANGE', KEYS[1], 0, 0)
@@ -443,12 +470,16 @@ const LUA_CAS_UPDATE_ENTITY = `
 
 /**
  * Atomically claim a hook token and create the hook entity, indexes, and
- * creation event. The by-token key is the claim arbiter (SETNX):
- * - A DIFFERENT hookId already owning the token -> cross-run conflict; the
- *   rightful owner's token mapping is left untouched.
- * - The SAME hookId owning the token with the entity present -> duplicate.
- * Entity + event are written in the same atomic script, so a crash can
- * never leave a hook entity without its hook_created event (or vice versa).
+ * creation event, taking the token from another run when forced. The caller
+ * reads the current owner first and states what it saw (ARGV[8] owning hookId
+ * or '', ARGV[9] "1" when the owner's run is finished); if either changed the
+ * script writes nothing and returns 3 so the caller re-plans. ARGV[7] mode:
+ * - create: no other owner; claim the token.
+ * - conflict: keep the owner; append ARGV[4], a hook_conflict, instead.
+ * - claim: append ARGV[10], the owner's hook_disposed{forceClaimedBy}, to the
+ *   owner's log unless its run is finished, delete the owner's hook, re-point
+ *   the token, then create ours. Deleting the owner's hook is what refuses
+ *   any later hook_received for it (see the append script's guard).
  *
  * KEYS[1] = hook key
  * KEYS[2] = hooks by token key
@@ -456,30 +487,61 @@ const LUA_CAS_UPDATE_ENTITY = `
  * KEYS[4] = events by run index key
  * KEYS[5] = events by correlation index key
  * KEYS[6] = run key
- * KEYS[7] = event mirror stream key
- * KEYS[8] = expiry marker key
+ * KEYS[7..13] = owner's hook, run, hooks index, events index, correlation
+ *   index, mirror stream and expiry marker keys (placeholders when unowned)
+ * KEYS[14] = event mirror stream key
+ * KEYS[15] = expiry marker key
  * ARGV[1] = hook JSON
  * ARGV[2] = hook ID (correlationId)
  * ARGV[3] = score (timestamp)
  * ARGV[4] = event JSON (placeholder id)
  * ARGV[5] = placeholder
  * ARGV[6] = event key prefix
- * Returns: [2, owningHookId, ''] on token conflict,
+ * ARGV[7] = mode
+ * ARGV[8] = expected owning hook ID
+ * ARGV[9] = expected owner-finished flag
+ * ARGV[10] = owner's disposal event JSON (placeholder id)
+ * ARGV[11] = owner's event key prefix
+ * Returns: [3, '', ''] when the owner changed,
+ *          [2, owningHookId, eventId] on a recorded conflict,
  *          [0, hookJson, ''] when the hook already exists,
  *          [1, '', eventId] on success
  */
 const LUA_CREATE_HOOK_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
-  local claimed = redis.call('SETNX', KEYS[2], ARGV[2])
-  if claimed == 0 then
-    local owner = redis.call('GET', KEYS[2])
-    if owner ~= ARGV[2] then
-      return {2, owner, ''}
+  local existing = redis.call('GET', KEYS[1])
+  if existing then
+    return {0, existing, ''}
+  end
+  local owner = redis.call('GET', KEYS[2])
+  if (owner or '') ~= ARGV[8] then
+    return {3, '', ''}
+  end
+  if owner and owner ~= ARGV[2] then
+    local finished = '1'
+    local runJson = redis.call('GET', KEYS[8])
+    if runJson then
+      local status = cjson.decode(runJson)['status']
+      if status ~= 'completed' and status ~= 'failed' and status ~= 'cancelled' then
+        finished = '0'
+      end
     end
+    if finished ~= ARGV[9] then
+      return {3, '', ''}
+    end
+    if ARGV[7] == 'conflict' then
+      return {2, owner, appendEvent(KEYS[4], KEYS[5], ARGV[6], ARGV[4], ARGV[5], KEYS[6])}
+    end
+    if ARGV[7] ~= 'claim' then
+      error({err = 'hook create planned as ' .. ARGV[7] .. ' over owner ' .. owner})
+    end
+    if finished == '0' then
+      appendEvent(KEYS[10], KEYS[11], ARGV[11], ARGV[10], ARGV[5], KEYS[8], KEYS[12], KEYS[13])
+    end
+    redis.call('DEL', KEYS[7])
+    redis.call('ZREM', KEYS[9], owner)
   end
-  local wasCreated = redis.call('SETNX', KEYS[1], ARGV[1])
-  if wasCreated == 0 then
-    return {0, redis.call('GET', KEYS[1]), ''}
-  end
+  redis.call('SET', KEYS[2], ARGV[2])
+  redis.call('SET', KEYS[1], ARGV[1])
   redis.call('ZADD', KEYS[3], tonumber(ARGV[3]), ARGV[2])
   local eventId = appendEvent(KEYS[4], KEYS[5], ARGV[6], ARGV[4], ARGV[5], KEYS[6])
   return {1, '', eventId}
@@ -864,11 +926,11 @@ async function resolveCursorRank(
 /** Registered via `defineCommand` so ioredis dispatches with `EVALSHA` rather
  * than shipping the script body on every call. */
 const SCRIPTS = {
-  wfAppendEvent: { numberOfKeys: 5, lua: LUA_APPEND_EVENT },
+  wfAppendEvent: { numberOfKeys: 6, lua: LUA_APPEND_EVENT },
   wfCreateRunWithEvent: { numberOfKeys: 8, lua: LUA_CREATE_RUN_WITH_EVENT },
   wfCreateStepWithEvent: { numberOfKeys: 10, lua: LUA_CREATE_STEP_WITH_EVENT },
   wfCasUpdateEntity: { numberOfKeys: 1, lua: LUA_CAS_UPDATE_ENTITY },
-  wfCreateHookWithEvent: { numberOfKeys: 8, lua: LUA_CREATE_HOOK_WITH_EVENT },
+  wfCreateHookWithEvent: { numberOfKeys: 15, lua: LUA_CREATE_HOOK_WITH_EVENT },
   wfDisposeHook: { numberOfKeys: 3, lua: LUA_DISPOSE_HOOK },
   wfCreateWaitWithEvent: { numberOfKeys: 7, lua: LUA_CREATE_WAIT_WITH_EVENT },
   wfCasCompleteWaitWithEvent: { numberOfKeys: 6, lua: LUA_CAS_COMPLETE_WAIT_WITH_EVENT },
@@ -1319,10 +1381,14 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
   /** Append an event at the next free slot (allocated inside the Lua script,
    * at the commit, mirror included). Returns the event under its committed id.
    * With `rejectIfRunTerminal` the commit refuses on a terminal run, mapped
-   * to EntityConflictError as a permanent rejection. */
+   * to EntityConflictError as a permanent rejection. With `requireKey` it
+   * refuses once that key is gone, reported through `onMissing`. */
   async function appendEventAtNextSlot(
     event: Omit<StoredEventShape, 'eventId'>,
-    opts?: { rejectIfRunTerminal?: boolean },
+    opts?: {
+      rejectIfRunTerminal?: boolean;
+      requireKey?: { key: string; onMissing: () => Promise<never> };
+    },
   ): Promise<StoredEventShape> {
     const placeholder = eventIdPlaceholder();
     const payload = { ...event, eventId: placeholder };
@@ -1334,6 +1400,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           ? eventsByCorrelationKey(event.runId, event.correlationId)
           : '__unused__',
         runKey(event.runId),
+        opts?.requireKey?.key ?? '__unused__',
         eventMirrorKey(event.runId),
         runExpiredKey(event.runId),
         eventKeyPrefix(event.runId),
@@ -1343,8 +1410,16 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         '',
         '',
         opts?.rejectIfRunTerminal ? '1' : '0',
+        opts?.requireKey ? '1' : '0',
       )) as string;
     } catch (err) {
+      if (
+        opts?.requireKey &&
+        err instanceof Error &&
+        err.message.includes('guarded entity missing')
+      ) {
+        return opts.requireKey.onMissing();
+      }
       if (err instanceof Error && err.message.includes('post-terminal append rejected')) {
         throw new EntityConflictError(
           `Cannot append ${event.eventType} to run "${event.runId}" in a terminal state`,
@@ -1356,6 +1431,55 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     return stored;
   }
 
+  /** The token's current owner and what the create should do about it, or
+   * undefined when the owner moved between reads (the caller re-plans). */
+  async function planHookCreate(
+    token: string,
+    hookId: string,
+    force: boolean | undefined,
+  ): Promise<HookCreatePlan | undefined> {
+    const ownerHookId = await redis.get(hooksByTokenKey(token));
+    if (!ownerHookId || ownerHookId === hookId) {
+      return { mode: 'create', expectedHookId: ownerHookId ?? '', refused: false };
+    }
+    const ownerJson = await redis.get(hookKey(ownerHookId));
+    if (!ownerJson) return undefined;
+    const ownerRunId = parseWithUint8Array<Hook>(ownerJson).runId;
+    const runJson = await redis.get(runKey(ownerRunId));
+    const run = runJson ? parseWithUint8Array<WorkflowRun>(runJson) : undefined;
+    const finished = !run || isTerminalWorkflowRunStatus(run.status);
+    const refused =
+      force === true &&
+      !finished &&
+      (run.specVersion ?? 0) < SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM;
+    return {
+      mode: force === true && !refused ? 'claim' : 'conflict',
+      expectedHookId: ownerHookId,
+      owner: { hookId: ownerHookId, runId: ownerRunId, run, finished },
+      refused,
+    };
+  }
+
+  /** Refuse a delivery to a hook that no longer exists. A hook taken by a
+   * force claim answers with its successor so the caller can follow it. */
+  async function missingHook(runId: string, hookId: string): Promise<never> {
+    const [lastId] = await redis.zrevrange(eventsByCorrelationKey(runId, hookId), 0, 0);
+    const lastJson = lastId ? await redis.get(eventKey(runId, lastId)) : null;
+    const last = lastJson ? parseWithUint8Array<Partial<Event>>(lastJson) : undefined;
+    if (last?.eventType === 'hook_disposed' && last.eventData?.forceClaimedBy) {
+      const { forceClaimedBy, token } = last.eventData;
+      const successorId = token ? await redis.get(hooksByTokenKey(token)) : null;
+      const successorJson = successorId ? await redis.get(hookKey(successorId)) : null;
+      const successor = successorJson ? parseWithUint8Array<Hook>(successorJson) : undefined;
+      throw new HookForceClaimedError(
+        token ?? '',
+        successor?.runId ?? forceClaimedBy.runId,
+        successor?.hookId ?? forceClaimedBy.hookId,
+      );
+    }
+    throw new HookNotFoundError(hookId);
+  }
+
   /** Append a legacy (`wevt_` ULID) event with a time-based score. Only
    * pre-slot runs (specVersion < SPEC_VERSION_SUPPORTS_SLOT_IDENTITY) take
    * this path. */
@@ -1364,6 +1488,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       eventsIndexKey(event.runId),
       event.correlationId ? eventsByCorrelationKey(event.runId, event.correlationId) : '__unused__',
       runKey(event.runId),
+      '__unused__',
       eventMirrorKey(event.runId),
       runExpiredKey(event.runId),
       eventKeyPrefix(event.runId),
@@ -1372,6 +1497,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       event.correlationId ? '1' : '0',
       event.eventId,
       eventIdTime(event.eventId).toString(),
+      '0',
       '0',
     );
   }
@@ -2052,7 +2178,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     if (isHookEventRequiringExistence(data.eventType) && data.correlationId) {
       const existingHook = await redis.get(hookKey(data.correlationId));
       if (!existingHook) {
-        throw new HookNotFoundError(data.correlationId);
+        await missingHook(effectiveRunId, data.correlationId);
       }
     }
 
@@ -2223,69 +2349,109 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         specVersion: effectiveSpecVersion,
       };
 
-      const result = (await scripts.wfCreateHookWithEvent(
-        hookKey(data.correlationId),
-        hooksByTokenKey(eventData.token),
-        hooksIndexKey(effectiveRunId),
-        eventsIndexKey(effectiveRunId),
-        eventsByCorrelationKey(effectiveRunId, data.correlationId),
-        runKey(effectiveRunId),
-        eventMirrorKey(effectiveRunId),
-        runExpiredKey(effectiveRunId),
-        stringifyWithUint8Array(newHook),
-        data.correlationId,
-        now.getTime().toString(),
-        stringifyWithUint8Array(event),
-        placeholder,
-        eventKeyPrefix(effectiveRunId),
-      )) as [number, string, string];
+      for (let attempt = 0; attempt < HOOK_CLAIM_ATTEMPTS; attempt++) {
+        const plan = await planHookCreate(eventData.token, data.correlationId, eventData.force);
+        if (!plan) continue;
+        const owner = plan.owner;
+        const claimedFrom: HookClaimedFrom | undefined =
+          plan.mode === 'claim' && owner
+            ? compact({
+                runId: owner.runId,
+                hookId: owner.hookId,
+                workflowName: owner.run?.workflowName,
+                deploymentId: owner.run?.deploymentId,
+                runSpecVersion: owner.run?.specVersion,
+              })
+            : undefined;
+        const committed =
+          plan.mode === 'conflict' && owner
+            ? {
+                eventType: 'hook_conflict' as const,
+                correlationId: data.correlationId,
+                eventData: {
+                  token: eventData.token,
+                  conflictingRunId: owner.runId,
+                  ...(plan.refused ? { forceRefusedReason: 'victim-spec-version' as const } : {}),
+                },
+                runId: effectiveRunId,
+                eventId: placeholder,
+                createdAt: now,
+                specVersion: effectiveSpecVersion,
+              }
+            : claimedFrom
+              ? { ...event, eventData: { ...eventData, forceClaimedFrom: claimedFrom } }
+              : event;
+        const disposal =
+          plan.mode === 'claim' && owner
+            ? {
+                eventType: 'hook_disposed' as const,
+                correlationId: owner.hookId,
+                eventData: {
+                  token: eventData.token,
+                  forceClaimedBy: { runId: effectiveRunId, hookId: data.correlationId },
+                },
+                runId: owner.runId,
+                eventId: placeholder,
+                createdAt: now,
+                specVersion: owner.run?.specVersion ?? effectiveSpecVersion,
+              }
+            : undefined;
+        const ownerRunId = owner?.runId ?? effectiveRunId;
+        const ownerKeys = owner
+          ? [
+              hookKey(owner.hookId),
+              runKey(ownerRunId),
+              hooksIndexKey(ownerRunId),
+              eventsIndexKey(ownerRunId),
+              eventsByCorrelationKey(ownerRunId, owner.hookId),
+              eventMirrorKey(ownerRunId),
+              runExpiredKey(ownerRunId),
+            ]
+          : Array.from({ length: 7 }, () => '__unused__');
+        const result = (await scripts.wfCreateHookWithEvent(
+          hookKey(data.correlationId),
+          hooksByTokenKey(eventData.token),
+          hooksIndexKey(effectiveRunId),
+          eventsIndexKey(effectiveRunId),
+          eventsByCorrelationKey(effectiveRunId, data.correlationId),
+          runKey(effectiveRunId),
+          ...ownerKeys,
+          eventMirrorKey(effectiveRunId),
+          runExpiredKey(effectiveRunId),
+          stringifyWithUint8Array(claimedFrom ? { ...newHook, claimedFrom } : newHook),
+          data.correlationId,
+          now.getTime().toString(),
+          stringifyWithUint8Array(committed),
+          placeholder,
+          eventKeyPrefix(effectiveRunId),
+          plan.mode,
+          plan.expectedHookId,
+          owner?.finished ? '1' : '0',
+          disposal ? stringifyWithUint8Array(disposal) : '',
+          eventKeyPrefix(ownerRunId),
+        )) as [number, string, string];
 
-      debug('hook_created lua result', { result: result[0], hookId: data.correlationId });
+        debug('hook_created lua result', { result: result[0], hookId: data.correlationId });
+        if (result[0] === 3) continue;
 
-      if (result[0] === 2) {
-        // Cross-hook conflict: a DIFFERENT hookId owns this token. Record
-        // a hook_conflict event (with the owning run for diagnostics) so
-        // the workflow can fail gracefully when the hook is awaited. The
-        // rightful owner's token mapping is left untouched.
-        const owningHookId = result[1];
-        let conflictingRunId: string | undefined;
-        const owningHookData = await redis.get(hookKey(owningHookId));
-        if (owningHookData) {
-          conflictingRunId = parseWithUint8Array<Hook>(owningHookData).runId;
+        if (result[0] === 0) {
+          // Same (runId, hookId) already fully created: entity and event are
+          // written atomically, so the event is already in the log. The
+          // runtime's concurrent-replay path swallows this.
+          throw new EntityConflictError(`Hook "${data.correlationId}" already created`);
         }
 
-        const conflictEvent = await appendEventAtNextSlot({
-          eventType: 'hook_conflict' as const,
-          correlationId: data.correlationId,
-          eventData: {
-            token: eventData.token,
-            ...(conflictingRunId ? { conflictingRunId } : {}),
-          },
-          runId: effectiveRunId,
-          createdAt: now,
-          specVersion: effectiveSpecVersion,
-        });
-
-        const parsedConflict = EventSchema.parse(conflictEvent);
-        return {
-          event: resolveEventData(parsedConflict, resolveData),
-          hook: undefined,
-        };
+        const parsed = EventSchema.parse({ ...committed, eventId: result[2] });
+        if (result[0] === 2) {
+          return { event: resolveEventData(parsed, resolveData), hook: undefined };
+        }
+        hook = HookSchema.parse(compact(claimedFrom ? { ...newHook, claimedFrom } : newHook));
+        return { event: resolveEventData(parsed, resolveData), hook };
       }
-
-      if (result[0] === 0) {
-        // Same (runId, hookId, token) already fully created: entity and
-        // event are written atomically, so the event is guaranteed to be
-        // in the log. The runtime's concurrent-replay path swallows this.
-        throw new EntityConflictError(`Hook "${data.correlationId}" already created`);
-      }
-
-      const storedEvent = { ...event, eventId: result[2] };
-      hook = HookSchema.parse(compact(newHook));
-      const parsed = EventSchema.parse(storedEvent);
-      return { event: resolveEventData(parsed, resolveData), hook };
+      throw new WorkflowWorldError(
+        `Hook token for "${data.correlationId}" changed owner ${HOOK_CLAIM_ATTEMPTS} times while it was being claimed`,
+      );
     }
-
     // Handle wait_created event: create wait entity + event atomically
     if (data.eventType === 'wait_created') {
       const eventData = data.eventData;
@@ -2832,6 +2998,14 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       committedEvent ??
       (await appendEventAtNextSlot(eventBody, {
         rejectIfRunTerminal: data.eventType === 'hook_received',
+        ...(data.eventType === 'hook_received' && data.correlationId
+          ? {
+              requireKey: {
+                key: hookKey(data.correlationId),
+                onMissing: () => missingHook(effectiveRunId, data.correlationId),
+              },
+            }
+          : {}),
       }));
     const [parsed] = await parseRunEvents(effectiveRunId, [{ ...storedEvent }]);
 
