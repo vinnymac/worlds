@@ -347,6 +347,31 @@ describe('Storage (Redis integration)', () => {
         expect(result.event?.createdAt).toBeInstanceOf(Date);
       });
 
+      it('mirrors each committed event into the run stream', async () => {
+        await createStep(testRunId, { stepId: 'corr_mirror', stepName: 'test-step' });
+        await events.create(testRunId, { eventType: 'step_started', correlationId: 'corr_mirror' });
+
+        const logged = await events.list({ runId: testRunId, pagination: {} });
+        const mirrored = await redis.xrange(`${keyPrefix}events:stream:${testRunId}`, '-', '+');
+        const fields = mirrored.map(([, f]) => ({
+          eventId: f[f.indexOf('eventId') + 1],
+          eventType: f[f.indexOf('eventType') + 1],
+          payloadId: JSON.parse(f[f.indexOf('payload') + 1]).eventId,
+        }));
+        expect(fields).toEqual(
+          logged.data.map((e) => ({
+            eventId: e.eventId,
+            eventType: e.eventType,
+            payloadId: e.eventId,
+          })),
+        );
+        expect(fields.map((f) => f.eventType)).toEqual([
+          'run_created',
+          'step_created',
+          'step_started',
+        ]);
+      });
+
       it('should create a new event with null byte in payload', async () => {
         // Create a step first
         await createStep(testRunId, {
