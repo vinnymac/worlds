@@ -398,7 +398,7 @@ Apache-2.0
 
 ## Stable Workflow v5
 
-The default minted spec is 8. JetStream KV elects a writer for each event slot and creation claim. Separate KV buckets store the log and its entity projections. A broker or process failure between those writes can require recovery. Hooks cannot atomically take a token across two run logs, so the world leaves `hookForceClaim` undeclared.
+New runs default to spec 10. Set `WORKFLOW_SPEC_VERSION=8` to mint spec 8 runs during rollout. The committed event slot records the in-band counter. A writer replays outstanding slots before admitting its next event, and a token lookup can complete an interrupted ordinary hook reservation. Rate reservations share a revision-checked clock per key across runs.
 
 The HTTP flow route uses `queueAuthMode: 'loopback'`. Each consumer dispatches to its configured application URL with the SDK queue key. For a separate consumer process, set the same secret `WORKFLOW_NATS_QUEUE_AUTH_KEY` in the consumer and receiving app. Generate it with `generateQueueAuthKey()` from `@workflow/utils`. Co-located consumers use the process-local key. Keep the existing JetStream consumer acknowledgement deadline during rolling deployments.
 
