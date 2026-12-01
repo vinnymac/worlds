@@ -14,13 +14,14 @@ import {
 } from '@workflow/world';
 import postgres from 'postgres';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
-import { createClient } from '../src/drizzle/index.js';
+import { createClient, Schema } from '../src/drizzle/index.js';
 import { createRunUpdateSubscriber } from '../src/notify.js';
 import {
   createEventsStorage,
   createHooksStorage,
   createRunsStorage,
   createStepsStorage,
+  startPurgeBackstop,
 } from '../src/storage.js';
 
 // Helper types for events storage
@@ -134,6 +135,94 @@ describe('Storage (Postgres integration)', () => {
   let steps: ReturnType<typeof createStepsStorage>;
   let hooks: ReturnType<typeof createHooksStorage>;
   let events: ReturnType<typeof createEventsStorage>;
+
+  it('matches status arrays and strips only step inputs from create and list', async () => {
+    const pending = await createRun(events, {
+      deploymentId: 'stable',
+      workflowName: 'stable',
+      input: [],
+    });
+    const running = await createRun(events, {
+      deploymentId: 'stable',
+      workflowName: 'stable',
+      input: [],
+    });
+    await events.create(running.runId, { eventType: 'run_started' });
+    const ids = (await runs.list({ status: ['pending', 'running'] })).data.map((run) => run.runId);
+    expect(ids).toEqual(expect.arrayContaining([pending.runId, running.runId]));
+    expect((await runs.list({ status: [] })).data).toEqual([]);
+
+    const result = await events.create(
+      running.runId,
+      {
+        eventType: 'step_created',
+        correlationId: 'stable-replay',
+        eventData: { stepName: 'replay', input: ['step-input'] },
+      },
+      { resolveData: 'skip-step-inputs' },
+    );
+    expect(result.step?.input).toEqual(['step-input']);
+    expect(result.event).toMatchObject({
+      eventType: 'step_created',
+      eventData: { stepName: 'replay' },
+    });
+    expect(result.event).not.toHaveProperty('eventData.input');
+    await events.create(running.runId, {
+      eventType: 'step_completed',
+      correlationId: 'stable-replay',
+      eventData: { result: [42] },
+    });
+    const log = await events.list({ runId: running.runId, resolveData: 'skip-step-inputs' });
+    expect(log.data[0]).toHaveProperty('eventData.input');
+    expect(log.data[2]).not.toHaveProperty('eventData.input');
+    expect(log.data[3]).toHaveProperty('eventData.result', [42]);
+  });
+
+  it('recovers a pending retention purge from the database', async () => {
+    const { run } = await events.create(null, {
+      eventType: 'run_created',
+      eventData: { deploymentId: 'stable', workflowName: 'purge-backstop', input: ['secret'] },
+    });
+    if (!run) throw new Error('Expected a run');
+    await events.create(run.runId, { eventType: 'run_cancelled' });
+    await drizzle.insert(Schema.pendingPurges).values({ runId: run.runId });
+
+    await startPurgeBackstop(drizzle)();
+
+    expect((await runs.get(run.runId)).expiredAt).toBeInstanceOf(Date);
+    expect(await drizzle.select().from(Schema.pendingPurges)).toEqual([]);
+  });
+
+  it('refuses a force claim against a live owner on spec seven', async () => {
+    const { run: victim } = await events.create(null, {
+      eventType: 'run_created',
+      specVersion: 7,
+      eventData: { deploymentId: 'stable', workflowName: 'old-owner', input: [] },
+    });
+    if (!victim) throw new Error('Expected a run');
+    const contender = await createRun(events, {
+      deploymentId: 'stable',
+      workflowName: 'stable',
+      input: [],
+    });
+    const token = 'older-hook-token';
+    await events.create(victim.runId, {
+      eventType: 'hook_created',
+      correlationId: 'older-hook',
+      specVersion: 7,
+      eventData: { token },
+    });
+    const result = await events.create(contender.runId, {
+      eventType: 'hook_created',
+      correlationId: 'newer-hook',
+      eventData: { token, force: true },
+    });
+    expect(result.event).toMatchObject({
+      eventType: 'hook_conflict',
+      eventData: { forceRefusedReason: 'victim-spec-version' },
+    });
+    expect(await hooks.getByToken(token)).toHaveProperty('runId', victim.runId);
+  });
 
   it('bootstraps run_started at slot one and retains the creation payload', async () => {
     const runId = `wrun_${ulid()}`;
@@ -256,7 +345,7 @@ describe('Storage (Postgres integration)', () => {
   });
 
   async function truncateTables() {
-    await sql`TRUNCATE TABLE workflow.workflow_events, workflow.workflow_event_slots, workflow.workflow_steps, workflow.workflow_hooks, workflow.workflow_waits, workflow.workflow_runs, workflow.workflow_stream_chunks RESTART IDENTITY CASCADE`;
+    await sql`TRUNCATE TABLE workflow.workflow_events, workflow.workflow_event_slots, workflow.workflow_steps, workflow.workflow_hooks, workflow.workflow_waits, workflow.workflow_runs, workflow.workflow_stream_chunks, workflow.workflow_pending_purges RESTART IDENTITY CASCADE`;
   }
 
   beforeAll(async () => {
