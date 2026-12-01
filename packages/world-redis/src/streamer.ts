@@ -1,10 +1,12 @@
 import { EventEmitter } from 'node:events';
 import type {
+  CreateStreamWriteSessionOptions,
   GetChunksOptions,
   StreamChunk,
   StreamChunksResponse,
   StreamInfoResponse,
   Streamer,
+  StreamWriteSession,
 } from '@workflow/world';
 import type { Redis } from 'ioredis';
 import { debug, Mutex, Rc } from './util.js';
@@ -61,29 +63,36 @@ function compareStreamIds(a: string, b: string): number {
 }
 
 /**
- * Append a chunk and index the stream under its run in one round trip. A
- * data chunk on a run whose data was deleted is dropped (returns nil), so a
- * late writer cannot restore what the purge removed; eof still lands so
- * readers see the stream end.
+ * Append a group of chunks, index the stream under its run and notify
+ * subscribers in one round trip. Data on a run whose data was deleted is
+ * dropped (returns nil), so a late writer cannot restore what the purge
+ * removed; eof still lands so readers see the stream end.
  *
  * KEYS[1] = stream key
  * KEYS[2] = streams by run set key
  * KEYS[3] = run expiry marker key
- * ARGV[1] = base64 data
- * ARGV[2] = eof flag ("true" or "false")
- * ARGV[3] = stream name
+ * ARGV[1] = notify channel
+ * ARGV[2] = stream name
+ * ARGV[3] = eof flag ("true" or "false"), appended after the data
+ * ARGV[4..] = base64 data chunks
  */
 const LUA_STREAM_APPEND = `
-  if ARGV[2] == 'false' and redis.call('EXISTS', KEYS[3]) == 1 then
-    return false
+  local function add(data, eof)
+    local id = redis.call('XADD', KEYS[1], '*', 'data', data, 'eof', eof)
+    redis.call('PUBLISH', ARGV[1], cjson.encode({ streamId = ARGV[2], entryId = id }))
   end
-  local id = redis.call('XADD', KEYS[1], '*', 'data', ARGV[1], 'eof', ARGV[2])
-  redis.call('SADD', KEYS[2], ARGV[3])
-  return id
+  local dropped = #ARGV > 3 and redis.call('EXISTS', KEYS[3]) == 1
+  if not dropped then
+    for i = 4, #ARGV do add(ARGV[i], 'false') end
+  end
+  if ARGV[3] == 'true' then add('', 'true') end
+  if dropped and ARGV[3] ~= 'true' then return false end
+  redis.call('SADD', KEYS[2], ARGV[2])
+  return #ARGV - 3
 `;
 
 type RedisWithStreamScripts = Redis & {
-  wfStreamAppend(...args: string[]): Promise<string | null>;
+  wfStreamAppend(...args: string[]): Promise<number | null>;
 };
 
 const streamScriptClients = new WeakSet<Redis>();
@@ -149,15 +158,60 @@ export function createStreamer(config: StreamerConfig): Streamer & {
   const STREAM_CHANNEL = `${keyPrefix}stream_notify`;
   // Shared with storage, which sets it when a run's data is deleted.
   const runExpiredKey = (runId: string) => `${keyPrefix}run_expired:${runId}`;
-  const append = (runId: string, name: string, data: string, eof: boolean) =>
-    scripts.wfStreamAppend(
+  const encode = (chunk: string | Uint8Array) => Buffer.from(chunk).toString('base64');
+  // Subscribers read every entry the script announces, so the subscription
+  // must be live before the first append.
+  const append = async (
+    runId: string,
+    name: string,
+    chunks: (string | Uint8Array)[],
+    eof: boolean,
+  ) => {
+    await subscriptionReady;
+    return scripts.wfStreamAppend(
       streamKey(name),
       streamsByRunKey(runId),
       runExpiredKey(runId),
-      data,
-      eof ? 'true' : 'false',
+      STREAM_CHANNEL,
       name,
+      eof ? 'true' : 'false',
+      ...chunks.map(encode),
     );
+  };
+  // A dropped write (the run's data was deleted) resolves, as upstream.
+  const writeChunks = async (runId: string, name: string, chunks: (string | Uint8Array)[]) => {
+    if (chunks.length > 0) await append(runId, name, chunks, false);
+  };
+  const closeStream = async (runId: string, name: string) => {
+    const written = await append(runId, name, [], true);
+    if (written !== 0) throw new Error(`Stream "${name}" close was not recorded`);
+  };
+
+  /** One writer lifetime: chunks commit in writer order, close after them. */
+  function createWriteSession(
+    runId: string,
+    name: string,
+    _options: CreateStreamWriteSessionOptions,
+  ): StreamWriteSession {
+    let nextSequence = 0;
+    let pending = Promise.resolve();
+    let closing: Promise<void> | undefined;
+    return {
+      async write(chunkSeq, chunks) {
+        if (closing) throw new Error('Stream writer is closed');
+        if (chunkSeq !== nextSequence) {
+          throw new Error(`Expected stream chunk sequence ${nextSequence}, got ${chunkSeq}`);
+        }
+        nextSequence += chunks.length;
+        pending = pending.then(() => writeChunks(runId, name, chunks));
+        await pending;
+      },
+      close() {
+        closing ??= pending.then(() => closeStream(runId, name));
+        return closing;
+      },
+    };
+  }
 
   // Set up pub/sub subscriber for stream notifications
   const subscriber = redis.duplicate();
@@ -165,6 +219,45 @@ export function createStreamer(config: StreamerConfig): Streamer & {
   // CRITICAL: Must await subscribe() to avoid race condition where PUBLISH happens before SUBSCRIBE is ready
   // This was causing workflows to hang because completion events were published but never received
   const subscriptionReady: Promise<void> = subscriber.subscribe(STREAM_CHANNEL).then(() => {});
+
+  const emitEntries = (key: `strm:${string}`, entries: [string, string[]][]) => {
+    for (const [id, fields] of entries) {
+      events.emit(key, {
+        id,
+        data: Buffer.from(fields[1] ?? '', 'base64'),
+        eof: fields[3] === 'true',
+      });
+    }
+  };
+
+  // Notifications published while the subscriber reconnects are lost, so
+  // once it is subscribed again replay every stream a reader still follows.
+  // Readers skip entries they have already seen.
+  let reconnecting = false;
+  subscriber.on('close', () => {
+    reconnecting = true;
+  });
+  subscriber.on('ready', () => {
+    if (!reconnecting) return;
+    reconnecting = false;
+    replayFollowedStreams().catch((error: unknown) => {
+      console.error('Error replaying stream notifications:', error);
+    });
+  });
+  async function replayFollowedStreams(): Promise<void> {
+    await subscriber.subscribe(STREAM_CHANNEL);
+    for (const key of events.eventNames()) {
+      const name = key.slice('strm:'.length);
+      const resource = getMutex(key);
+      try {
+        await resource.mutex.andThen(async () => {
+          emitEntries(key, await redis.xrange(streamKey(name), '-', '+'));
+        });
+      } finally {
+        resource[Symbol.dispose]();
+      }
+    }
+  }
 
   subscriber.on('message', async (channel, message) => {
     if (channel !== STREAM_CHANNEL) return;
@@ -188,17 +281,7 @@ export function createStreamer(config: StreamerConfig): Streamer & {
             parsed.entryId,
           );
 
-          if (results.length === 0) return;
-
-          const [id, fields] = results[0];
-          const data = Buffer.from(fields[1] as string, 'base64');
-          const eof = fields[3] === 'true';
-
-          events.emit(key, {
-            id,
-            data,
-            eof,
-          });
+          emitEntries(key, results);
         });
       } finally {
         resource[Symbol.dispose]();
@@ -266,46 +349,11 @@ export function createStreamer(config: StreamerConfig): Streamer & {
     getStreamStats,
     closeStreamer,
     streams: {
-      async write(runId: string, name: string, chunk: string | Uint8Array): Promise<void> {
-        const data = !Buffer.isBuffer(chunk) ? Buffer.from(chunk) : chunk;
-
-        // Add the chunk with an auto-generated ID and register the stream
-        // under its run so streams.list can find it.
-        const entryId = await append(runId, name, data.toString('base64'), false);
-        if (entryId === null) {
-          // The run's data was deleted: the chunk is dropped, as upstream.
-          return;
-        }
-
-        // CRITICAL: Wait for subscription to be ready before publishing
-        // Otherwise the message might be published before anyone is subscribed
-        await subscriptionReady;
-
-        // Notify subscribers with the auto-generated entry ID
-        await redis.publish(
-          STREAM_CHANNEL,
-          JSON.stringify({ streamId: name, entryId } satisfies StreamPublishMessage),
-        );
-      },
-
-      async close(runId: string, name: string): Promise<void> {
-        // Add the final chunk with eof=true and index the stream, even if it
-        // closes without any data write.
-        const entryId = await append(runId, name, '', true);
-        if (entryId === null) {
-          throw new Error(`Stream "${name}" close was not recorded`);
-        }
-
-        // CRITICAL: Wait for subscription to be ready before publishing
-        // Otherwise the message might be published before anyone is subscribed
-        await subscriptionReady;
-
-        // Notify subscribers with the auto-generated entry ID
-        await redis.publish(
-          STREAM_CHANNEL,
-          JSON.stringify({ streamId: name, entryId } satisfies StreamPublishMessage),
-        );
-      },
+      createWriteSession,
+      write: (runId: string, name: string, chunk: string | Uint8Array) =>
+        writeChunks(runId, name, [chunk]),
+      writeMulti: writeChunks,
+      close: closeStream,
 
       async get(
         runId: string,
@@ -365,7 +413,11 @@ export function createStreamer(config: StreamerConfig): Streamer & {
                 enqueueChunkData(msg);
                 return;
               }
-              if (shouldApplyOffset()) return;
+              if (shouldApplyOffset()) {
+                // A replayed copy of a skipped entry must not skip again.
+                lastEntryId = msg.id;
+                return;
+              }
               enqueueChunkData(msg);
             }
 
