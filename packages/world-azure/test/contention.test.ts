@@ -282,17 +282,17 @@ describe.skipIf(IS_WINDOWS)('Contention (real Cosmos DB emulator)', () => {
     }
   }, 240_000);
 
-  it('streams are name-keyed across runs, matching upstream world-local', async () => {
-    // Streams are name-keyed to match @workflow/world-local; core derives
-    // run-unique names (strm_{runId}_...), so direct World-API consumers
-    // must not share stream names across runs.
+  it('keeps a stream name shared by two runs apart per run', async () => {
     const name = 'strm_audit_shared';
     await streamer.streams.write('wrun_audit_A', name, 'from-A');
     await streamer.streams.write('wrun_audit_B', name, 'from-B');
     await streamer.streams.close('wrun_audit_B', name);
 
-    const res = await streamer.streams.getChunks('wrun_audit_A', name);
-    const payloads = res.data.map((c) => Buffer.from(c.data).toString());
-    expect(payloads).toEqual(['from-A', 'from-B']);
+    const payloadsOf = async (runId: string) =>
+      (await streamer.streams.getChunks(runId, name)).data.map((c) =>
+        Buffer.from(c.data).toString(),
+      );
+    expect(await payloadsOf('wrun_audit_A')).toEqual(['from-A']);
+    expect(await payloadsOf('wrun_audit_B')).toEqual(['from-B']);
   }, 120_000);
 });

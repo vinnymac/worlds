@@ -47,12 +47,14 @@ import type {
 } from '@workflow/world';
 import {
   applyAttributeChanges,
+  decideRateWake,
   entityResolveData,
   EventSchema,
   eventIdToSlot,
   DeleteRunsDataRequestSchema,
   FIRST_EVENT_SLOT,
   getEventDataRefFields,
+  RATE_MAX_LATE_WAKES,
   HookSchema,
   IN_BAND_SEQ_AT_RUN_CREATION,
   isChildEntityCreationEvent,
@@ -65,6 +67,7 @@ import {
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  MAX_EVENT_SLOT,
   purgesUserDataOnFinish,
   requiresNewerWorld,
   START_HOOK_ADMISSION_REJECTED_CODE,
@@ -72,6 +75,7 @@ import {
   StartHookSchema,
   startHookId,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   slotToEventId,
@@ -85,9 +89,17 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { monotonicFactory } from 'ulid';
 import { encodeCbor, decodeCbor } from './cbor.js';
 import {
+  createRateLedger,
+  rateCallDocId,
+  rateMarkerDocId,
+  type CommittedRateEvent,
+  type RateReceipt,
+} from './rate-limits.js';
+import {
   assertBatchCommitted,
   BatchOperationError,
   compact,
+  debug,
   isConflictError,
   isNotFoundError,
   isPreconditionFailedError,
@@ -110,6 +122,8 @@ type DocType =
   | 'resume'
   | 'startdecision'
   | 'fence'
+  | 'ratecall'
+  | 'ratemark'
   | 'snapshot'
   | 'snapchunk';
 
@@ -119,6 +133,7 @@ type CosmosDoc = Record<string, unknown>;
  * Maximum optimistic-concurrency retries for etag-guarded entity transitions.
  */
 const MAX_TRANSITION_ATTEMPTS = 5;
+const DEFAULT_RATE_LEASE_MS = 60_000;
 
 /** Maximum retries for a contended event slot. A lost attempt means another
  * writer committed, so N concurrent writers need at most N-1 retries; the
@@ -148,6 +163,10 @@ interface CosmosStorageConfig {
   purgeStreams?: (runId: string) => Promise<void>;
   /** How often `events.subscribe` reads the run's change feed. Defaults to 250 ms. */
   eventFeedPollIntervalMs?: number;
+  /** Namespace for rate limit keys, so worlds sharing a database keep separate limits. Defaults to `workflow`. */
+  rateLimitScope?: string;
+  /** How long a rate reservation may wait for its event before another writer reclaims it. Defaults to 60 s. */
+  rateLeaseMs?: number;
 }
 
 /** Event document fields minus identity; the slot allocator assigns the id. */
@@ -461,6 +480,15 @@ export function createStorage(
   const ulid = monotonicFactory();
   const maxEventsPerRun = resolveMaxEventsPerRun(config.maxEventsPerRun);
   const hookRetentionLimitMs = readHookRetentionLimitMs();
+  const rateLedger = createRateLedger({
+    container,
+    scope: config.rateLimitScope ?? 'workflow',
+    leaseMs: config.rateLeaseMs ?? DEFAULT_RATE_LEASE_MS,
+    async runCanCommit(runId) {
+      const doc = await getRunDoc(runId);
+      return doc !== undefined && !isTerminalWorkflowRunStatus(doc.status as string);
+    },
+  });
 
   /** Parse a requested token retention; it must be a date within the world limit. */
   function parseTokenRetention(raw: unknown): Date | undefined {
@@ -2344,7 +2372,7 @@ export function createStorage(
   async function cleanupRunScopedEntities(runId: string, keepRetained = false): Promise<void> {
     const querySpec: SqlQuerySpec = {
       query:
-        'SELECT * FROM c WHERE (c.type = "hook" OR c.type = "wait" OR c.type = "snapshot" OR c.type = "snapchunk") AND c.runId = @runId',
+        'SELECT * FROM c WHERE (c.type = "hook" OR c.type = "wait" OR c.type = "snapshot" OR c.type = "snapchunk" OR c.type = "ratecall") AND c.runId = @runId',
       parameters: [{ name: '@runId', value: runId }],
     };
 
@@ -2740,6 +2768,10 @@ export function createStorage(
       throw new WorkflowWorldError(`runId is required for ${data.eventType} events`, {
         status: 400,
       });
+    }
+
+    if (String(data.eventType) === 'rate_failed') {
+      throw new WorkflowWorldError('Only the World can write rate_failed', { status: 400 });
     }
 
     const effectiveSpecVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
@@ -3329,6 +3361,16 @@ export function createStorage(
           })
         );
       }
+      case 'rate_created':
+      case 'rate_acquired': {
+        if (!correlationId) {
+          throw new WorkflowWorldError(`correlationId is required for ${data.eventType}`, {
+            status: 400,
+          });
+        }
+        const eventDoc = await writeRateEvent(effectiveRunId, data, body, params);
+        return { event: toEvent(eventDoc, resolveData) };
+      }
       default: {
         // Any future event-only types: store the event; no entity mutation
         // needed at the storage level.
@@ -3336,6 +3378,231 @@ export function createStorage(
         return { event: toEvent(eventDoc, resolveData) };
       }
     }
+  }
+
+  /**
+   * Commit a rate_created or rate_acquired request. The key's time is
+   * reserved first, in the key's own partition, and the event, the call's
+   * record and a committed marker land together in the run's partition. A
+   * failure after the reservation releases it, and a crash leaves a receipt
+   * for the ledger to reclaim.
+   */
+  async function writeRateEvent(
+    runId: string,
+    data: Extract<CreateEventRequest, { eventType: 'rate_created' | 'rate_acquired' }>,
+    body: EventBody,
+    params: CreateEventParams | undefined,
+  ): Promise<CosmosDoc> {
+    const correlationId = data.correlationId;
+    const callId = rateCallDocId(runId, correlationId);
+    const createdAt = new Date(body.createdAt);
+    let lastError: unknown;
+    for (let attempt = 0; attempt < MAX_TRANSITION_ATTEMPTS; attempt++) {
+      const runDoc = await getRunDoc(runId);
+      if (!runDoc) throw new WorkflowRunNotFoundError(runId);
+      if (requiresNewerWorld(runDoc.specVersion as number | undefined)) {
+        throw new RunNotSupportedError(runDoc.specVersion as number, SPEC_VERSION_CURRENT);
+      }
+      const runStatus = runDoc.status as string;
+      if (isTerminalWorkflowRunStatus(runStatus)) {
+        throw new EntityConflictError(
+          data.eventType === 'rate_created'
+            ? `Cannot create new entities on run in terminal state "${runStatus}"`
+            : `Cannot acquire a rate limit slot on run in terminal state "${runStatus}"`,
+        );
+      }
+      if (
+        params?.inBand !== true ||
+        inBandWrite.getStore()?.runId !== runId ||
+        Number(runDoc.specVersion ?? 0) < SPEC_VERSION_RATE_LIMITS
+      ) {
+        throw new WorkflowWorldError('Rate events require an in-band write on a spec 10 run', {
+          status: 400,
+        });
+      }
+      // A stale writer is refused before it reserves anything.
+      await readFenceForWrite(runId);
+
+      const callDoc = await readRunPartitionDoc(runId, callId);
+      const decision = await decideRateEvent(runId, data, callDoc, createdAt);
+      const { committed, receipt } = decision;
+      const committedBody: EventBody = {
+        ...body,
+        eventType: committed.eventType,
+        eventData: encodeCbor(committed.eventData),
+      };
+      const callIndex = 1;
+      const markerIndex = receipt ? 2 : -1;
+      const runIndex = receipt ? 3 : 2;
+      try {
+        const eventDoc = await commitEventAtNextSlot(committedBody, (slot) => [
+          data.eventType === 'rate_created'
+            ? {
+                operationType: BulkOperationType.Create,
+                resourceBody: toResourceBody({
+                  id: callId,
+                  type: 'ratecall' as DocType,
+                  runId,
+                  lastSlot: eventIdToSlot(slot.eventId as string),
+                  settled: committed.eventType !== 'rate_created',
+                }),
+              }
+            : {
+                operationType: BulkOperationType.Replace,
+                id: callId,
+                ifMatch: callDoc?._etag as string,
+                resourceBody: toResourceBody({
+                  id: callId,
+                  type: 'ratecall' as DocType,
+                  runId,
+                  lastSlot: eventIdToSlot(slot.eventId as string),
+                  settled: committed.eventType !== 'rate_created',
+                }),
+              },
+          ...(receipt
+            ? [
+                {
+                  operationType: BulkOperationType.Create,
+                  resourceBody: toResourceBody({
+                    id: rateMarkerDocId(receipt),
+                    type: 'ratemark' as DocType,
+                    runId,
+                    state: 'committed',
+                  }),
+                },
+              ]
+            : []),
+          {
+            operationType: BulkOperationType.Replace,
+            id: runDoc.id as string,
+            ifMatch: runDoc._etag as string,
+            resourceBody: toResourceBody(runDoc),
+          },
+        ]);
+        if (receipt) await rateLedger.settle(receipt);
+        return eventDoc;
+      } catch (error: unknown) {
+        if (receipt) {
+          await rateLedger.release(receipt).catch((releaseError) => {
+            debug('rate reservation left for reclaim', { releaseError });
+          });
+        }
+        if (error instanceof BatchOperationError) {
+          if (error.index === callIndex && error.code === 409) {
+            throw new EntityConflictError(`Rate limit call "${correlationId}" already exists`);
+          }
+          if (
+            error.index === callIndex ||
+            error.index === markerIndex ||
+            error.index === runIndex
+          ) {
+            lastError = error;
+            continue;
+          }
+        }
+        if (isWrappedBatchError(error) || isPreconditionFailedError(error)) {
+          lastError = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw (
+      lastError ??
+      new WorkflowWorldError(`Concurrent update contention on run "${runId}"`, { status: 500 })
+    );
+  }
+
+  /** Decide what a rate request commits, reserving the key's time when it needs one. */
+  async function decideRateEvent(
+    runId: string,
+    data: Extract<CreateEventRequest, { eventType: 'rate_created' | 'rate_acquired' }>,
+    callDoc: CosmosDoc | undefined,
+    createdAt: Date,
+  ): Promise<{ committed: CommittedRateEvent; receipt?: RateReceipt }> {
+    const correlationId = data.correlationId;
+    if (data.eventType === 'rate_created') {
+      if (callDoc) {
+        throw new EntityConflictError(`Rate limit call "${correlationId}" already exists`);
+      }
+      return rateLedger.reserve({
+        runId,
+        correlationId,
+        request: data.eventData,
+        afterSlot: 0,
+        lateWakes: 0,
+        createdAt,
+      });
+    }
+
+    const { createdSlot } = data.eventData;
+    if (
+      createdSlot === undefined ||
+      !Number.isSafeInteger(createdSlot) ||
+      createdSlot < 1 ||
+      createdSlot > MAX_EVENT_SLOT
+    ) {
+      throw new WorkflowWorldError(
+        'rate_acquired requires eventData.createdSlot as a positive integer',
+        { status: 400 },
+      );
+    }
+    const createdDoc = await readRunPartitionDoc(
+      runId,
+      `event:${runId}:${slotToEventId(createdSlot)}`,
+    );
+    const created = createdDoc ? toEvent(createdDoc, 'all') : undefined;
+    if (
+      created?.eventType !== 'rate_created' ||
+      created.correlationId !== correlationId ||
+      !callDoc ||
+      created.eventData.acquireAt === undefined
+    ) {
+      throw new EntityConflictError(
+        `Slot ${createdSlot} does not hold the rate_created of ${correlationId}`,
+      );
+    }
+    if (callDoc.lastSlot !== createdSlot || callDoc.settled === true) {
+      throw new EntityConflictError(`${correlationId} was already acquired`);
+    }
+
+    const reservation = created.eventData;
+    const acquireAt = new Date(created.eventData.acquireAt);
+    const nowMs = Date.now();
+    if (nowMs < acquireAt.getTime()) {
+      throw new TooEarlyError(`Cannot acquire ${correlationId} before ${acquireAt.toISOString()}`, {
+        retryAfter: Math.ceil((acquireAt.getTime() - nowMs) / 1000),
+      });
+    }
+    const { lateWakes = 0, key, limit, periodMs, burst, expiresAt } = reservation;
+    const wake = decideRateWake({ acquireAt, nowMs, periodMs, lateWakes, expiresAt });
+    if (wake === 'reserve_again') {
+      return rateLedger.reserve({
+        runId,
+        correlationId,
+        request: reservation,
+        afterSlot: createdSlot,
+        lateWakes: Math.min(lateWakes + 1, RATE_MAX_LATE_WAKES),
+        createdAt,
+      });
+    }
+    const call = {
+      key,
+      limit,
+      periodMs,
+      ...(burst !== undefined ? { burst } : {}),
+      expiresAt,
+      acquireAt,
+    };
+    return {
+      committed:
+        wake === 'fail'
+          ? {
+              eventType: 'rate_failed',
+              eventData: { ...call, reason: 'max_wait', ...(lateWakes > 0 ? { lateWakes } : {}) },
+            }
+          : { eventType: 'rate_acquired', eventData: { ...call, createdSlot } },
+    };
   }
 
   const create = (async (

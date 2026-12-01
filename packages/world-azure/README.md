@@ -159,7 +159,24 @@ Declared capabilities:
   then top slot) before the page. An in-band write without `expectedSeqInBand`
   is a 400, `occurredAt` becomes `createdAt`, an out-of-band `wait_completed`
   on a spec 9 run is a 409, and a lazy `step_started` on one records creation on
-  itself. The world mints spec 9; forcing spec 10 is refused at construction.
+  itself. The world mints spec 10 (spec 9 and 8 can be forced with `WORKFLOW_SPEC_VERSION`).
+
+- `rateLimits` (spec 10): the time of each limit key lives in one document in
+  its own partition (`ratelimit:<hash of scope and key>`), moved by an
+  ETag-conditional replace, so concurrent callers never take the same slot. The
+  event that records the reservation commits later in the run's partition, in one
+  batch with the call's record (`ratecall:<runId>:<correlationId>`), a
+  `committed` marker and the run document's etag. Between the two the key holds
+  a lease-bound receipt (`rateLeaseMs`, default 60 s). A writer that dies there
+  is reclaimed after the lease: the reclaimer creates a `void` marker in the run's
+  partition, which makes the slow writer's batch fail, and only then gives the
+  time back (when no later reservation sits on it, otherwise the slot stays a
+  one-interval gap). A `committed` marker means the event landed, so its time
+  is kept. A redelivered call reuses its own receipt instead of reserving twice.
+  `rate_failed` is only ever written by the world. Rate events need an in-band
+  write on a spec 10 run. `rateLimitScope` namespaces keys that share a
+  database. Receipts and markers of finished runs are not deleted (a marker is
+  what tells a late reclaimer the event landed).
 
 - `events.subscribe`: reads the run partition's change feed, pinned to now
   before the tail after the given slot is replayed from a query, so no event
@@ -193,12 +210,6 @@ Declared capabilities:
   that replaces the run document behind its etag and swaps the manifest. A run
   that ends in between changes the etag, so the publish fails and the chunks
   are dropped; a run ending (or being purged) deletes its snapshot.
-
-Not declared:
-
-| Capability   | Why                         |
-| ------------ | --------------------------- |
-| `rateLimits` | Spec 10 is not implemented. |
 
 ### Queue authentication
 
