@@ -112,6 +112,10 @@ connection wakes the listeners, which read the new slots from the index. A
 dropped subscriber connection ends every subscription through `onError`, and
 the runtime falls back to polling.
 
+`streams.createWriteSession` and `streams.writeMulti` commit a group of chunks,
+index the stream and notify readers in one script call. A session refuses a
+chunk sequence gap and closes only after its earlier writes are durable.
+
 ## Data Retention
 
 A run started with `retention: 0` (the `$retention` attribute set to `"0"`)

@@ -275,6 +275,101 @@ describe('stable v5 contract (Redis integration)', () => {
     });
   });
 
+  describe('streams.createWriteSession', () => {
+    it('orders session chunks across two writers and closes after them', async () => {
+      const run = await startedRun();
+      const second = createStreamer({ redis, keyPrefix });
+      try {
+        const writer = streamer.streams.createWriteSession?.(run.runId, 'ordered', {
+          writerId: 'wrtr_a',
+        });
+        const other = second.streams.createWriteSession?.(run.runId, 'ordered', {
+          writerId: 'wrtr_b',
+        });
+        if (!writer || !other) throw new Error('Stream write sessions are unavailable');
+
+        const reader = (await streamer.streams.get(run.runId, 'ordered')).getReader();
+        try {
+          const first = writer.write(0, [bytes(1), bytes(2)]);
+          const parallel = other.write(0, [bytes(4), bytes(5)]);
+          await Promise.all([first, parallel]);
+          const last = writer.write(2, [bytes(3)]);
+          await Promise.all([last, writer.close()]);
+          const seen: number[] = [];
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            seen.push(...value);
+          }
+          expect(seen).toHaveLength(5);
+          expect(seen.filter((value) => value <= 3)).toEqual([1, 2, 3]);
+          expect(seen.filter((value) => value > 3)).toEqual([4, 5]);
+          await expect(writer.write(3, ['closed'])).rejects.toThrow('closed');
+        } finally {
+          await reader.cancel();
+        }
+      } finally {
+        await second.closeStreamer();
+      }
+    });
+
+    it('refuses a chunk sequence gap and writes nothing for it', async () => {
+      const run = await startedRun();
+      const writer = streamer.streams.createWriteSession?.(run.runId, 'gap', {
+        writerId: 'wrtr_gap',
+      });
+      if (!writer) throw new Error('Stream write sessions are unavailable');
+      await writer.write(0, [bytes(1)]);
+      await expect(writer.write(2, [bytes(3)])).rejects.toThrow('Expected stream chunk sequence 1');
+      await writer.write(1, [bytes(2)]);
+      await writer.close();
+      const chunks = await streamer.streams.getChunks(run.runId, 'gap');
+      expect(chunks.done).toBe(true);
+      expect(chunks.data.map((c) => [...c.data])).toEqual([[1], [2]]);
+    });
+
+    it('commits a group in one script call', async () => {
+      const run = await startedRun();
+      await streamer.streams.write(run.runId, 'warm', bytes(0));
+      const before = await redis.info('commandstats');
+      await streamer.streams.writeMulti?.(run.runId, 'group', [bytes(1), bytes(2), bytes(3)]);
+      const after = await redis.info('commandstats');
+      const calls = (info: string, command: string) =>
+        Number(new RegExp(`cmdstat_${command}:calls=(\\d+)`).exec(info)?.[1] ?? 0);
+      expect(calls(after, 'evalsha') + calls(after, 'eval')).toBe(
+        calls(before, 'evalsha') + calls(before, 'eval') + 1,
+      );
+      expect(calls(after, 'xadd') - calls(before, 'xadd')).toBe(3);
+      expect(calls(after, 'publish') - calls(before, 'publish')).toBe(3);
+      expect(await streamer.streams.list(run.runId)).toEqual(
+        expect.arrayContaining(['warm', 'group']),
+      );
+    });
+  });
+
+  describe('streams.get', () => {
+    it('replays chunks a reader missed while its subscriber reconnected', async () => {
+      const run = await startedRun();
+      const reader = (await streamer.streams.get(run.runId, 'resumed')).getReader();
+      try {
+        await streamer.streams.write(run.runId, 'resumed', bytes(1));
+        expect((await reader.read()).value).toEqual(bytes(1));
+        await redis.call('CLIENT', 'KILL', 'TYPE', 'pubsub');
+        await streamer.streams.writeMulti?.(run.runId, 'resumed', [bytes(2), bytes(3)]);
+        await streamer.streams.close(run.runId, 'resumed');
+        const seen: number[] = [];
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          seen.push(...value);
+        }
+        expect(seen).toEqual([2, 3]);
+      } finally {
+        await reader.cancel();
+      }
+    });
+  });
+
   describe('dynamic workflow code', () => {
     it('persists inline code on the run and keeps it out of the event log', async () => {
       const created = await events.create(null, {
