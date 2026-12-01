@@ -1,5 +1,12 @@
 import type { BatchEventRequest, CreateEventBatchParams, EventBatchResult } from '@workflow/world';
-import { applyEvent, finishRate, type ApplyEventFailure, type EventStore } from './apply-event.js';
+import { eventIdToSlot } from '@workflow/world';
+import {
+  applyEvent,
+  finishRate,
+  lastCommittedSlot,
+  type ApplyEventFailure,
+  type EventStore,
+} from './apply-event.js';
 import type { RatePending, RateResult } from './rate.js';
 
 export interface Batch {
@@ -72,7 +79,7 @@ export async function runBatch(
   transaction: Transaction,
   reserve: (pending: RatePending) => Promise<RateResult | null>,
 ) {
-  const decisions = new Map<number, RateResult | null>();
+  const decisions = new Map<number, { slot: number; result: RateResult | null }>();
   const attemptId = crypto.randomUUID();
   const now = new Date();
   for (;;) {
@@ -80,6 +87,7 @@ export async function runBatch(
     const attempt = await transaction(async (store) => {
       const result: EventBatchResult = { results: [], allocated: 0 };
       let allocated = 0;
+      const base = await lastCommittedSlot(store);
       const refused = new Set<string>();
       for (const [index, item] of batch.items.entries()) {
         const { event: data } = item;
@@ -111,8 +119,10 @@ export async function runBatch(
           outcome.pending &&
           outcome.pending.request.rateRequestId === request.rateRequestId
         ) {
-          if (!decisions.has(index)) return { pending: outcome.pending, index };
-          const decision = decisions.get(index);
+          const receipt = decisions.get(index);
+          if (!receipt || receipt.slot !== outcome.pending.slot)
+            return { pending: outcome.pending, index };
+          const decision = receipt.result;
           if (!decision) {
             await store.delete('ratePending');
             refused.add(target);
@@ -136,6 +146,14 @@ export async function runBatch(
           });
         } else {
           if (!outcome.event) throw new Error('Batch item did not append an event');
+          if (base === null || eventIdToSlot(outcome.event.eventId) !== base + allocated + 1)
+            return {
+              failure: {
+                ok: false,
+                code: 'FENCE_INVALID',
+                message: 'A batch item must occupy exactly one slot',
+              },
+            };
           if (!allocated && outcome.eventPage) {
             result.events = outcome.eventPage.events;
             result.hasMore = outcome.eventPage.hasMore;
@@ -154,9 +172,10 @@ export async function runBatch(
     });
     if (!('pending' in attempt)) return attempt;
     try {
-      decisions.set(attempt.index, await reserve({ ...attempt.pending, batchAttempt: attemptId }));
+      const result = await reserve({ ...attempt.pending, batchAttempt: attemptId });
+      decisions.set(attempt.index, { slot: attempt.pending.slot, result });
     } catch {
-      decisions.set(attempt.index, null);
+      decisions.set(attempt.index, { slot: attempt.pending.slot, result: null });
     }
   }
 }

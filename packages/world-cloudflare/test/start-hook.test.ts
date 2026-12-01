@@ -6,6 +6,7 @@ import { createMockEnv } from '../src/test-mocks.js';
 
 const env = createMockEnv();
 const world = createWorld({ env });
+// The accepted-without-a-run fixture is skipped because admission commits the run row.
 atomicStartHookConformance({
   name: 'Cloudflare',
   storage: () => world,
@@ -20,7 +21,6 @@ atomicStartHookConformance({
     }
   },
   retentionReadsAdvanceClock: true,
-  // Accepted candidates and their run rows commit in the same transaction.
   async stageUnacknowledgedClaim(runId, token) {
     const stub = env.WORKFLOW_DB.get(env.WORKFLOW_DB.idFromName(runId));
     const apply = vi

@@ -158,21 +158,33 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
    */
   async applyBatch(batch: Batch) {
     await this.ensureSchema();
-    const attempt = await this.ctx.blockConcurrencyWhile(() =>
-      runBatch(
-        batch,
-        (operation) =>
-          this.ctx.storage.transaction(async (txn) => {
-            const attempt = await operation(storeFrom(txn));
-            if (!('result' in attempt)) txn.rollback();
-            return attempt;
-          }),
-        (pending) =>
-          this.env.WORKFLOW_DB.get(
-            this.env.WORKFLOW_DB.idFromName('rate:' + pending.call.key),
-          ).reserveRate(pending),
-      ),
-    );
+    const attempt = await this.ctx.blockConcurrencyWhile(async () => {
+      try {
+        return await runBatch(
+          batch,
+          (operation) =>
+            this.ctx.storage.transaction(async (txn) => {
+              const attempt = await operation(storeFrom(txn));
+              if (!('result' in attempt)) txn.rollback();
+              return attempt;
+            }),
+          (pending) =>
+            this.env.WORKFLOW_DB.get(
+              this.env.WORKFLOW_DB.idFromName('rate:' + pending.call.key),
+            ).reserveRate(pending),
+        );
+      } catch (error) {
+        if (error instanceof ValueSizeError)
+          return {
+            failure: {
+              ok: false as const,
+              code: 'VALUE_TOO_LARGE' as const,
+              message: error.message,
+            },
+          };
+        throw error;
+      }
+    });
     if ('result' in attempt) this.changes.notify();
     return attempt;
   }
