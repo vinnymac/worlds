@@ -2163,7 +2163,16 @@ export function createEventsStorage(
     if (data.eventType === 'wait_created') {
       const waitId = `${effectiveRunId}-${data.correlationId}`;
       value = await transact(async (tx) => {
-        await lockRun(tx, { required: false, lock: 'share' });
+        const owner = await lockRun(tx, {
+          allowTerminal: runSpecVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR,
+          required: false,
+          lock: 'share',
+        });
+        if (owner && isTerminalWorkflowRunStatus(owner.status)) {
+          throw new EntityConflictError(
+            `Cannot create new entities on run in terminal state "${owner.status}"`,
+          );
+        }
         const [inserted] = await tx
           .insert(Schema.waits)
           .values({
@@ -2181,27 +2190,35 @@ export function createEventsStorage(
       });
     }
 
-    // Handle wait_completed: append only if the run is not terminal. The run
-    // row lock linearizes the append against a concurrent terminal
-    // transition; the conditional UPDATE rejects duplicate completions.
-    // Both refusals are EntityConflictError, the only one core's wakeUpRun
-    // treats as benign rather than folding into an AggregateError.
     if (data.eventType === 'wait_completed') {
       const waitId = `${effectiveRunId}-${data.correlationId}`;
       value = await transact(async (tx) => {
-        const [runRow] = await tx
-          .select({ status: Schema.runs.status })
-          .from(Schema.runs)
-          .where(eq(Schema.runs.runId, effectiveRunId))
-          .limit(1)
-          .for('update');
-        if (!runRow) {
-          throw new WorkflowRunNotFoundError(effectiveRunId);
-        }
+        const runRow = await lockRun(tx, { allowTerminal: true });
+        if (!runRow) throw new WorkflowRunNotFoundError(effectiveRunId);
         if (isTerminalWorkflowRunStatus(runRow.status)) {
-          throw new EntityConflictError(
-            `Cannot complete wait "${data.correlationId}" on run in terminal state "${runRow.status}"`,
-          );
+          if (runSpecVersion < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+            throw new EntityConflictError(
+              `Cannot complete wait "${data.correlationId}" on run in terminal state "${runRow.status}"`,
+            );
+          }
+          // Terminal transitions delete wait rows, so validate against the log.
+          const history = await tx
+            .select({ eventType: events.eventType })
+            .from(events)
+            .where(
+              and(
+                eq(events.runId, effectiveRunId),
+                eq(events.correlationId, data.correlationId),
+                inArray(events.eventType, ['wait_created', 'wait_completed']),
+              ),
+            );
+          if (history.some(({ eventType }) => eventType === 'wait_completed')) {
+            throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
+          }
+          if (history.length === 0) {
+            throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, { status: 404 });
+          }
+          return appendInTransaction(tx);
         }
         const [updated] = await tx
           .update(Schema.waits)
@@ -2223,22 +2240,7 @@ export function createEventsStorage(
         } else {
           wait = await fetchWait(waitId, tx);
         }
-        const inserted = await append(tx, {
-          runId: effectiveRunId,
-          eventId: await getEventId(tx),
-          correlationId: data.correlationId,
-          eventType: data.eventType,
-          eventData: storedEventData,
-          occurredAt: params?.occurredAt,
-          specVersion: effectiveSpecVersion,
-        });
-        if (!inserted) {
-          throw new EntityConflictError(
-            `Event for wait "${data.correlationId}" could not be created`,
-          );
-        }
-        eventId = inserted.eventId;
-        return compact(inserted);
+        return appendInTransaction(tx);
       });
     }
 
