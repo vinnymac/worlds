@@ -149,6 +149,11 @@ Declared capabilities:
   runtime's bulk path skips the wake-up that a single cancel sends to a spec 9
   run, so the per-run loop is the correct one here.
 
+- `experimental_snapshots`: a VM snapshot is stored as chunk documents of up to
+  900 KB under the run, written first, then published by one transaction that
+  also checks the run has not ended. A save for an ended run is dropped, and a
+  run ending (or being purged) deletes its snapshot.
+
 Not declared:
 
 | Capability   | Why                         |
