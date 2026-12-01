@@ -116,6 +116,39 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
     await redisContainer?.stop();
   });
 
+  it('allocates dense slots in repeated 64-way appends', async () => {
+    const width = 64;
+    const run = await createRun();
+    for (let round = 0; round < 3; round++) {
+      const eventCount = 1 + round * width;
+      const results = await Promise.all(
+        Array.from({ length: width }, (_, i) =>
+          events.create(
+            run.runId,
+            {
+              eventType: 'step_created',
+              correlationId: `contention-${round}-${i}`,
+              eventData: { stepName: 'contention-step', input: new Uint8Array([1]) },
+            },
+            { eventCount },
+          ),
+        ),
+      );
+      const slots = results.map((result) => {
+        if (!result.event) throw new Error('Append did not return its event');
+        return eventIdToSlot(result.event.eventId);
+      });
+      expect(new Set(slots)).toEqual(
+        new Set(Array.from({ length: width }, (_, i) => eventCount + i + 1)),
+      );
+    }
+    const page = await events.list({ runId: run.runId, pagination: { limit: 200 } });
+    expect(page.hasMore).toBe(false);
+    expect(page.data.map((event) => eventIdToSlot(event.eventId))).toEqual(
+      Array.from({ length: 1 + 3 * width }, (_, i) => i + 1),
+    );
+  }, 60_000);
+
   it('A. the production pool gives concurrent transactions distinct connections; fan-out stays dense', async () => {
     // Two transactions held open at once must sit on different connections.
     // A shared connection would interleave BEGINs (implicit commits).
