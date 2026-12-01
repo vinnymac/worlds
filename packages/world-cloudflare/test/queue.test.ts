@@ -2,7 +2,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { parse, stringify } from '@fantasticfour/shared';
 import { EntityConflictError, RunExpiredError } from '@workflow/errors';
-import type { ValidQueueName } from '@workflow/world';
+import { ValidQueueName } from '@workflow/world';
 import type { Mock } from 'vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CloudflareQueueConfig, InflightClaimStub } from '../src/queue.js';
@@ -118,6 +118,23 @@ describe('Queue (Cloudflare Queues integration)', () => {
       });
     });
 
+    it('reports every batch entry in input order after a partial failure', async () => {
+      const message = asMessage({ runId: 'batch' });
+      const results = await queue.queueBatch!(ValidQueueName.parse('__wkf_workflow_batch'), [
+        { message },
+        { message, opts: { delaySeconds: -1 } },
+        { message },
+      ]);
+      expect(results).toEqual([
+        { messageId: expect.any(String) },
+        {
+          messageId: null,
+          error: expect.stringContaining('Invalid queue delay'),
+          retryable: false,
+        },
+        { messageId: expect.any(String) },
+      ]);
+    });
     it('should send a tagged-JSON text envelope', async () => {
       const queueName = 'test-queue' as ValidQueueName;
       const message = asMessage({ data: 'test-message' });

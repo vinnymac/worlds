@@ -343,50 +343,66 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
     return env.WORKFLOW_DB.get(id);
   };
 
-  return {
-    async queue(queueName, message, opts) {
-      if (isTestMode()) {
-        // Dedup on idempotencyKey while a message with the same key is in
-        // flight; core re-enqueues every still-pending step on every replay
-        // with idempotencyKey = stepId and relies on queue-level dedup.
-        const existing = testPump.inflight(opts?.idempotencyKey);
-        if (existing) {
-          return { messageId: existing };
-        }
-        const messageId = MessageId.parse(`msg_${generateMessageId()}`);
-        testPump.push(
-          'flow',
-          {
-            messageId,
-            queueName,
-            attempt: 1,
-            deliveryCount: 1,
-            createdAt: Date.now(),
-            message,
-            idempotencyKey: opts?.idempotencyKey,
-          },
-          opts?.delaySeconds,
-        );
-        return { messageId };
+  const queue: Queue['queue'] = async (queueName, message, opts) => {
+    if (isTestMode()) {
+      // Dedup on idempotencyKey while a message with the same key is in
+      // flight; core re-enqueues every still-pending step on every replay
+      // with idempotencyKey = stepId and relies on queue-level dedup.
+      const existing = testPump.inflight(opts?.idempotencyKey);
+      if (existing) {
+        return { messageId: existing };
       }
-
-      // Production: Cloudflare Queue. Cloudflare Queues does no content
-      // dedup, so the idempotencyKey travels in the envelope and is claimed
-      // consumer-side before the handler runs (see createQueueHandler).
       const messageId = MessageId.parse(`msg_${generateMessageId()}`);
-      const envelope: QueueEnvelope = {
-        messageId,
-        queueName,
-        message,
-        idempotencyKey: opts?.idempotencyKey,
-        timestamp: Date.now(),
-      };
-
-      await sendEnvelope(envelope, opts?.delaySeconds);
-
+      testPump.push(
+        'flow',
+        {
+          messageId,
+          queueName,
+          attempt: 1,
+          deliveryCount: 1,
+          createdAt: Date.now(),
+          message,
+          idempotencyKey: opts?.idempotencyKey,
+        },
+        opts?.delaySeconds,
+      );
       return { messageId };
-    },
+    }
 
+    // Production: Cloudflare Queue. Cloudflare Queues does no content
+    // dedup, so the idempotencyKey travels in the envelope and is claimed
+    // consumer-side before the handler runs (see createQueueHandler).
+    const messageId = MessageId.parse(`msg_${generateMessageId()}`);
+    const envelope: QueueEnvelope = {
+      messageId,
+      queueName,
+      message,
+      idempotencyKey: opts?.idempotencyKey,
+      timestamp: Date.now(),
+    };
+
+    await sendEnvelope(envelope, opts?.delaySeconds);
+
+    return { messageId };
+  };
+
+  return {
+    queue,
+    async queueBatch(name, messages) {
+      return Promise.all(
+        messages.map(async ({ message, opts }) => {
+          try {
+            return await queue(name, message, opts);
+          } catch (error) {
+            return {
+              messageId: null,
+              error: String(error),
+              retryable: !(error instanceof RangeError),
+            };
+          }
+        }),
+      );
+    },
     createQueueHandler(queueNamePrefix, handler) {
       if (isTestMode()) {
         // Test mode: x-vqs-* dialect, matches the in-process pump and
