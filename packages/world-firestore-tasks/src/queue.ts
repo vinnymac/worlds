@@ -6,6 +6,7 @@ import { createWorkflowUrl, getQueueAuthKey, QUEUE_AUTH_HEADER } from '@workflow
 import type { Queue } from '@workflow/world';
 import { MessageId, type QueuePayload, type ValidQueueName } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
+import { refuseUnauthenticated, registerQueueAuthKey, resolveQueueAuthKey } from './queue-auth.js';
 import { debug } from './util.js';
 
 interface CloudTasksConfig {
@@ -29,6 +30,11 @@ interface CloudTasksConfig {
   maxAttempts?: number;
   /** Base backoff delay (ms) for test pump retries. Default: 1000 */
   backoffDelayMs?: number;
+  /**
+   * Shared delivery key attached to every Cloud Tasks task and checked on
+   * receipt. Required in production; defaults to `WORKFLOW_QUEUE_AUTH_KEY`.
+   */
+  queueAuthKey?: string;
 }
 
 interface PumpEnvelope {
@@ -237,6 +243,7 @@ function createTestPump(config: CloudTasksConfig) {
 
 export function createQueue(config: CloudTasksConfig): Queue & {
   start(): Promise<void>;
+  close(): Promise<void>;
   processAllQueuedTasks?: () => Promise<void>;
 } {
   const { client, firestore, project, location, queueName, targetUrl, deploymentId } = config;
@@ -250,6 +257,20 @@ export function createQueue(config: CloudTasksConfig): Queue & {
 
   const isTestAtConstruct = isTestMode();
   const parent = client?.queuePath(project, location, queueName);
+
+  // Cloud Tasks delivers from outside the process, so production shares one
+  // key through the environment instead of the per-process random key.
+  const productionAuthKey = isTestAtConstruct
+    ? undefined
+    : resolveQueueAuthKey(config.queueAuthKey);
+  const unregisterAuthKey = productionAuthKey ? registerQueueAuthKey(productionAuthKey) : undefined;
+
+  function taskHeaders(): Record<string, string> {
+    return {
+      'Content-Type': 'application/json',
+      ...(productionAuthKey && { [QUEUE_AUTH_HEADER]: productionAuthKey }),
+    };
+  }
 
   const createQueueHandler: Queue['createQueueHandler'] = (queueNamePrefix, handler) => {
     if (isTestAtConstruct) {
@@ -292,6 +313,10 @@ export function createQueue(config: CloudTasksConfig): Queue & {
     // Production: Cloud Tasks delivery wire format with Firestore-backed
     // idempotent-consumer guard (Cloud Tasks is at-least-once).
     return async (req: Request) => {
+      if (productionAuthKey) {
+        const refusal = refuseUnauthenticated(req, productionAuthKey);
+        if (refusal) return refusal;
+      }
       try {
         const url = new URL(req.url);
         const receivedQueueName = url.pathname.split('/').pop() as ValidQueueName;
@@ -347,7 +372,7 @@ export function createQueue(config: CloudTasksConfig): Queue & {
               httpRequest: {
                 url: req.url,
                 httpMethod: 'POST' as const,
-                headers: { 'Content-Type': 'application/json' },
+                headers: taskHeaders(),
                 body: Buffer.from(stringify(message)).toString('base64'),
               },
               scheduleTime: {
@@ -377,11 +402,10 @@ export function createQueue(config: CloudTasksConfig): Queue & {
   };
 
   return {
-    // The test pump delivers over loopback with the app's queue key. In
-    // production Cloud Tasks pushes to the target URL from outside the process,
-    // which cannot share the in-memory key, so route protection belongs to the
-    // platform (an OIDC-authenticated target or a private ingress).
-    queueAuthMode: isTestAtConstruct ? 'loopback' : 'skip',
+    // Test: the pump delivers over loopback with the process key. Production:
+    // every task carries the shared WORKFLOW_QUEUE_AUTH_KEY, which the runtime
+    // checks through the key source registered above.
+    queueAuthMode: 'loopback',
 
     async queue(name, message, opts) {
       if (isTestMode()) {
@@ -415,7 +439,7 @@ export function createQueue(config: CloudTasksConfig): Queue & {
         httpRequest: {
           url: `${targetUrl}/queue/${name}`,
           httpMethod: 'POST' as const,
-          headers: { 'Content-Type': 'application/json' },
+          headers: taskHeaders(),
           // Tagged-JSON transport: preserves Uint8Array payloads (runInput)
           // across the queue boundary, required for SPEC_VERSION_CURRENT.
           body: Buffer.from(stringify(message)).toString('base64'),
@@ -457,6 +481,11 @@ export function createQueue(config: CloudTasksConfig): Queue & {
         await testPump.start();
       }
       // Production: Cloud Tasks is push-based, nothing to start.
+    },
+
+    async close() {
+      testPump.stop();
+      unregisterAuthKey?.();
     },
   };
 }
