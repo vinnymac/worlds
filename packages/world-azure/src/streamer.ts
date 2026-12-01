@@ -72,8 +72,14 @@ function decodeChunkData(doc: ChunkDoc): Uint8Array {
   return new Uint8Array(Buffer.from(doc.chunkData, 'base64'));
 }
 
-/** Sorts before every real chunk id, so readers stop at it and see no data. */
+/**
+ * Sorts before every real chunk id, so readers stop at it and see no data.
+ * The marker's chunkId is shared; its document id carries the run, because
+ * runs may share a stream name and so share a partition. Markers written
+ * before runs were scoped use the bare id and still stop their own run.
+ */
 const PURGE_MARKER_ID = 'chnk_00000000000000000000000000';
+const purgeMarkerDocId = (runId: string) => `${PURGE_MARKER_ID}:${runId}`;
 
 export function createStreamer(config: StreamerConfig): Streamer & {
   /** Drop every chunk of a run's streams, leaving an end marker that serves nothing. */
@@ -88,10 +94,11 @@ export function createStreamer(config: StreamerConfig): Streamer & {
     chunkId: string,
     data: Buffer,
     eof: boolean,
+    docId: string = chunkId,
   ): Promise<void> {
     await withCosmosRetry(() =>
       streamsContainer.items.create({
-        id: chunkId,
+        id: docId,
         streamId: name,
         runId,
         chunkId,
@@ -209,9 +216,16 @@ export function createStreamer(config: StreamerConfig): Streamer & {
    * Fetch chunks for a stream in chunkId (ULID) order, strictly after the
    * given cursor. Passing `null` fetches from the start of the stream.
    */
-  async function fetchChunksAfter(name: string, afterChunkId: string | null): Promise<ChunkDoc[]> {
-    const conditions = ['c.streamId = @streamId'];
-    const parameters: { name: string; value: string }[] = [{ name: '@streamId', value: name }];
+  async function fetchChunksAfter(
+    runId: string,
+    name: string,
+    afterChunkId: string | null,
+  ): Promise<ChunkDoc[]> {
+    const conditions = ['c.streamId = @streamId', 'c.runId = @runId'];
+    const parameters: { name: string; value: string }[] = [
+      { name: '@streamId', value: name },
+      { name: '@runId', value: runId },
+    ];
     if (afterChunkId !== null) {
       conditions.push('c.chunkId > @cursor');
       parameters.push({ name: '@cursor', value: afterChunkId });
@@ -240,9 +254,11 @@ export function createStreamer(config: StreamerConfig): Streamer & {
         streamsContainer.items
           .query<string>(
             {
-              query: 'SELECT VALUE c.id FROM c WHERE c.streamId = @streamId AND c.id != @marker',
+              query:
+                'SELECT VALUE c.id FROM c WHERE c.streamId = @streamId AND c.runId = @runId AND c.chunkId != @marker',
               parameters: [
                 { name: '@streamId', value: streamId },
+                { name: '@runId', value: runId },
                 { name: '@marker', value: PURGE_MARKER_ID },
               ],
             },
@@ -258,7 +274,14 @@ export function createStreamer(config: StreamerConfig): Streamer & {
         }
       }
       try {
-        await insertChunk(streamId, runId, PURGE_MARKER_ID, Buffer.from([]), true);
+        await insertChunk(
+          streamId,
+          runId,
+          PURGE_MARKER_ID,
+          Buffer.from([]),
+          true,
+          purgeMarkerDocId(runId),
+        );
       } catch (error: unknown) {
         if (!isConflictError(error)) throw error;
       }
@@ -280,7 +303,7 @@ export function createStreamer(config: StreamerConfig): Streamer & {
         await insertChunk(name, runId, chunkId, Buffer.from([]), true);
       },
 
-      async get(_runId: string, name: string, startIndex = 0) {
+      async get(runId: string, name: string, startIndex = 0) {
         let closed = false;
         let pollTimer: ReturnType<typeof setTimeout> | undefined;
         // Exclusive lower bound for the poll query: the last chunkId we have
@@ -320,7 +343,7 @@ export function createStreamer(config: StreamerConfig): Streamer & {
 
             // Deliver the existing backlog, resolving a negative startIndex
             // against the number of data chunks currently written.
-            const initial = await fetchChunksAfter(name, null);
+            const initial = await fetchChunksAfter(runId, name, null);
             const initialDataCount = initial.filter((doc) => !doc.eof).length;
             const resolvedStartIndex =
               startIndex < 0 ? Math.max(0, initialDataCount + startIndex) : startIndex;
@@ -333,7 +356,7 @@ export function createStreamer(config: StreamerConfig): Streamer & {
             function poll() {
               if (closed) return;
 
-              fetchChunksAfter(name, lastSeenChunkId)
+              fetchChunksAfter(runId, name, lastSeenChunkId)
                 .then((docs) => {
                   if (closed) return;
                   if (deliver(docs, 0) === 'eof') return;
@@ -372,7 +395,7 @@ export function createStreamer(config: StreamerConfig): Streamer & {
       },
 
       async getChunks(
-        _runId: string,
+        runId: string,
         name: string,
         options?: GetChunksOptions,
       ): Promise<StreamChunksResponse> {
@@ -384,9 +407,10 @@ export function createStreamer(config: StreamerConfig): Streamer & {
         // Fetch one extra doc beyond the page so eof/hasMore can be detected
         // without another round-trip (the extra doc is either the eof marker
         // or proof that more data chunks exist).
-        const conditions = ['c.streamId = @streamId'];
+        const conditions = ['c.streamId = @streamId', 'c.runId = @runId'];
         const parameters: { name: string; value: string | number }[] = [
           { name: '@streamId', value: name },
+          { name: '@runId', value: runId },
         ];
         if (startAfter !== null) {
           conditions.push('c.chunkId > @cursor');
@@ -428,11 +452,15 @@ export function createStreamer(config: StreamerConfig): Streamer & {
         };
       },
 
-      async getInfo(_runId: string, name: string): Promise<StreamInfoResponse> {
+      async getInfo(runId: string, name: string): Promise<StreamInfoResponse> {
         // Only the eof flags are needed; never fetch chunk payloads.
         const querySpec: SqlQuerySpec = {
-          query: 'SELECT c.eof FROM c WHERE c.streamId = @streamId ORDER BY c.chunkId ASC',
-          parameters: [{ name: '@streamId', value: name }],
+          query:
+            'SELECT c.eof FROM c WHERE c.streamId = @streamId AND c.runId = @runId ORDER BY c.chunkId ASC',
+          parameters: [
+            { name: '@streamId', value: name },
+            { name: '@runId', value: runId },
+          ],
         };
         const { resources } = await withCosmosRetry(() =>
           streamsContainer.items

@@ -244,6 +244,79 @@ describe.skipIf(IS_WINDOWS)('Retention and resume dedup (real Cosmos DB emulator
       expect(log.filter((e) => e.eventType === 'hook_received')).toHaveLength(1);
     });
   });
+  describe('runs that share a stream name', () => {
+    const text = (chunks: { data: Uint8Array }[]) =>
+      chunks.map((chunk) => Buffer.from(chunk.data).toString());
+
+    async function seed(runId: string, name: string, tag: string) {
+      const { streamer } = newStorage();
+      await streamer.streams.write(runId, name, `${tag}-1`);
+      await streamer.streams.write(runId, name, `${tag}-2`);
+      await streamer.streams.close(runId, name);
+      return streamer;
+    }
+
+    it('keeps reads, info and listing scoped to the run', async () => {
+      const streamer = await seed('wrun_share_a', 'shared', 'a');
+      await seed('wrun_share_b', 'shared', 'b');
+      expect(text((await streamer.streams.getChunks('wrun_share_a', 'shared')).data)).toEqual([
+        'a-1',
+        'a-2',
+      ]);
+      expect(text((await streamer.streams.getChunks('wrun_share_b', 'shared')).data)).toEqual([
+        'b-1',
+        'b-2',
+      ]);
+      expect(await streamer.streams.getInfo('wrun_share_a', 'shared')).toEqual({
+        tailIndex: 1,
+        done: true,
+      });
+      const live: string[] = [];
+      const reader = (await streamer.streams.get('wrun_share_b', 'shared')).getReader();
+      for (let r = await reader.read(); !r.done; r = await reader.read()) {
+        live.push(Buffer.from(r.value).toString());
+      }
+      expect(live).toEqual(['b-1', 'b-2']);
+    });
+
+    it('purging one run leaves the other run chunks readable, in either order', async () => {
+      const streamer = await seed('wrun_purge_a', 'shared', 'a');
+      await seed('wrun_purge_b', 'shared', 'b');
+
+      await streamer.purgeRun('wrun_purge_a');
+      expect((await streamer.streams.getChunks('wrun_purge_a', 'shared')).data).toHaveLength(0);
+      expect(text((await streamer.streams.getChunks('wrun_purge_b', 'shared')).data)).toEqual([
+        'b-1',
+        'b-2',
+      ]);
+
+      await streamer.purgeRun('wrun_purge_b');
+      expect((await streamer.streams.getChunks('wrun_purge_b', 'shared')).data).toHaveLength(0);
+      expect((await streamer.streams.getChunks('wrun_purge_a', 'shared')).data).toHaveLength(0);
+    });
+
+    it('still honors a purge marker stored under the bare legacy id', async () => {
+      const streamer = await seed('wrun_legacy_a', 'shared', 'a');
+      await seed('wrun_legacy_b', 'shared', 'b');
+      await streamsContainer.items.create({
+        id: 'chnk_00000000000000000000000000',
+        streamId: 'shared',
+        runId: 'wrun_legacy_a',
+        chunkId: 'chnk_00000000000000000000000000',
+        chunkData: '',
+        eof: true,
+        createdAt: new Date().toISOString(),
+      });
+      expect((await streamer.streams.getChunks('wrun_legacy_a', 'shared')).data).toHaveLength(0);
+      expect(text((await streamer.streams.getChunks('wrun_legacy_b', 'shared')).data)).toEqual([
+        'b-1',
+        'b-2',
+      ]);
+      await streamer.purgeRun('wrun_legacy_b');
+      expect((await streamer.streams.getChunks('wrun_legacy_b', 'shared')).data).toHaveLength(0);
+    });
+  });
+
   describe('streams.createWriteSession', () => {
     /** Applies the first stream batch, then reports it as failed: the reply was lost. */
     function loseFirstReply(container: Container): Container {
