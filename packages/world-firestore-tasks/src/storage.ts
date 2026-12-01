@@ -62,6 +62,7 @@ import {
   purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_RATE_LIMITS,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   slotToEventId,
@@ -78,6 +79,7 @@ import {
   WaitSchema,
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
+import { decideRateWrite, RATE_CALLS_SUBCOLLECTION } from './rate-limits.js';
 import { compact, debug } from './util.js';
 
 interface FirestoreStorageConfig {
@@ -88,6 +90,9 @@ interface FirestoreStorageConfig {
   maxEventsPerRun?: number;
   /** Clears a purged run's stream chunks. */
   purgeStreams?: (runId: string) => Promise<void>;
+  /** Rate limit namespace: worlds sharing one Firestore and one scope share
+   * their limits. Defaults to `workflow`. */
+  rateLimitScope?: string;
 }
 
 /** Default per-run event ceiling. Mirrors `@workflow/world-local`. */
@@ -542,6 +547,7 @@ export function createStorage(
   const { firestore } = config;
   const ulid = monotonicFactory();
   const maxEventsPerRun = resolveMaxEventsPerRun(config.maxEventsPerRun);
+  const rateLimitScope = config.rateLimitScope ?? 'workflow';
   const hookRetentionLimitMs = readHookRetentionLimitMs();
 
   /** Parse a requested token retention; it must be a date within the world limit. */
@@ -844,9 +850,10 @@ export function createStorage(
    */
   async function cleanupHooksAndWaits(runId: string, keepRetained = false): Promise<void> {
     const runRef = firestore.collection('workflow_runs').doc(runId);
-    const [hooksSnapshot, waitsSnapshot] = await Promise.all([
+    const [hooksSnapshot, waitsSnapshot, ratesSnapshot] = await Promise.all([
       runRef.collection('hooks').get(),
       runRef.collection('waits').get(),
+      runRef.collection(RATE_CALLS_SUBCOLLECTION).get(),
     ]);
 
     const refs: FirebaseFirestore.DocumentReference[] = [];
@@ -861,6 +868,9 @@ export function createStorage(
       }
     }
     for (const doc of waitsSnapshot.docs) {
+      refs.push(doc.ref);
+    }
+    for (const doc of ratesSnapshot.docs) {
       refs.push(doc.ref);
     }
 
@@ -1149,6 +1159,10 @@ export function createStorage(
 
     const runRef = firestore.collection('workflow_runs').doc(effectiveRunId);
     const eventsCol = runRef.collection('events');
+
+    if (String(data.eventType) === 'rate_failed') {
+      throw new WorkflowWorldError('Only the World can write rate_failed', { status: 400 });
+    }
 
     // run_created opens the count and is never fenced itself.
     const fence = parseFence(effectiveRunId, data.eventType, params);
@@ -2579,6 +2593,61 @@ export function createStorage(
               updatedAt: now,
             }),
           };
+        });
+        break;
+      }
+
+      // ============================================================
+      // rate_created / rate_acquired: the World decides the call in the same
+      // transaction as the event, so a reservation exists exactly when its
+      // event does. The committed event replaces the request.
+      // ============================================================
+      case 'rate_created':
+      case 'rate_acquired': {
+        if (!correlationId) {
+          throw new WorkflowWorldError(`correlationId is required for ${data.eventType}`, {
+            status: 400,
+          });
+        }
+        const request = data;
+        result = await runEventTransaction(async (tx, allocator) => {
+          const runSnap = await tx.get(runRef);
+          if (!runSnap.exists) throw new WorkflowRunNotFoundError(effectiveRunId);
+          const run = runSnap.data() as FirebaseFirestore.DocumentData;
+          assertSpecSupported(run.specVersion);
+          const runStatus = String(run.status);
+          if (isTerminalWorkflowRunStatus(runStatus)) {
+            throw new EntityConflictError(
+              request.eventType === 'rate_created'
+                ? `Cannot create new entities on run in terminal state "${runStatus}"`
+                : `Cannot acquire a rate limit slot on run in terminal state "${runStatus}"`,
+            );
+          }
+          if (
+            params?.inBand !== true ||
+            !fence ||
+            Number(run.specVersion ?? 0) < SPEC_VERSION_RATE_LIMITS
+          ) {
+            throw new WorkflowWorldError('Rate events require an in-band write on a spec 10 run', {
+              status: 400,
+            });
+          }
+          const decision = await decideRateWrite({
+            tx,
+            firestore,
+            scope: rateLimitScope,
+            runRef,
+            request,
+            createdAt: occurredAt ?? new Date(),
+            readEvent: eventFromDoc,
+          });
+          const { eventRef, eventId, record } = allocator.allocate({
+            eventType: decision.committed.eventType,
+            eventData: decision.committed.eventData,
+          });
+          tx.create(eventRef, record);
+          decision.apply(tx, eventIdToSlot(eventId) as number);
+          return { event: stripEventDataRefs(parseEventRecord(record), resolveData) };
         });
         break;
       }

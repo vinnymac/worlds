@@ -73,9 +73,7 @@ const run = await world.runs.create({
 ## Workflow SDK 5 contract
 
 The spec version is minted with `mintedSpecVersion()`, so runs are created at
-spec 8 unless `WORKFLOW_SPEC_VERSION` selects 6 to 8. A value of 9 or 10 is
-ignored with a warning, because this world has no in-band fence or rate-limit
-slots.
+spec 10 unless `WORKFLOW_SPEC_VERSION` selects 6 to 9.
 
 Declared capabilities:
 
@@ -120,8 +118,20 @@ Declared capabilities:
   then the top slot) before the page. An in-band write without
   `expectedSeqInBand` is a 400, `occurredAt` becomes `createdAt`, an
   out-of-band `wait_completed` on a spec 9 run is a 409, and a lazy
-  `step_started` on one records creation on itself. The world mints spec 9;
-  forcing spec 10 is refused at construction.
+  `step_started` on one records creation on itself.
+
+- `rateLimits` (spec 10): a `rate_created` or `rate_acquired` is decided inside
+  the run's event transaction, so the key's next free time, the call's record
+  and the committed event land together or not at all; a refused write
+  reserves nothing. A key lives in `workflow_rate_limits/{sha256(scope, key)}`
+  and each call in `workflow_runs/{runId}/rates/{correlationId}`. The decision
+  is the SDK's own GCRA (`decideRateLimit`, `decideRateWake`), on the world's
+  clock. Rate events need an in-band write on a spec 10 run; `rate_failed` is
+  written only by the world. `rateLimitScope` (default `workflow`) separates
+  limits for worlds that share one Firestore. Keys idle past their time are
+  inert; enable a Firestore TTL policy on `workflow_rate_limits.expireAt` to
+  delete them. Every call on one key serializes on that key's document, so
+  expect a few hundred reservations per second per key at most.
 
 - `events.subscribe`: a snapshot listener on the run's `events` collection,
   started after the given slot. Events reach the consumer once, in slot order;
@@ -153,12 +163,6 @@ Declared capabilities:
   900 KB under the run, written first, then published by one transaction that
   also checks the run has not ended. A save for an ended run is dropped, and a
   run ending (or being purged) deletes its snapshot.
-
-Not declared:
-
-| Capability   | Why                         |
-| ------------ | --------------------------- |
-| `rateLimits` | Spec 10 is not implemented. |
 
 ### Queue authentication
 
@@ -201,6 +205,8 @@ supported by Firestore `in`). `events.list` reports `maxEvents` and honors
 - `workflow_runs/{runId}/events` - Event subcollection
 - `workflow_runs/{runId}/steps` - Step subcollection
 - `workflow_runs/{runId}/hooks` - Hook subcollection
+- `workflow_runs/{runId}/rates` - Rate limit call records
+- `workflow_rate_limits` - One document per rate limit key (TTL field `expireAt`)
 - `workflow_streams/{streamId}/chunks` - Stream chunks with listeners
 
 Composite indexes required:
