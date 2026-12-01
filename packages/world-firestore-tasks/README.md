@@ -88,13 +88,20 @@ Declared capabilities:
   transaction as the event, so a redelivery returns the first event. A reused
   `resumeId` with a different hook or payload digest is an `EntityConflictError`.
 
+- `hookForceClaim`: `createHook({ experimental_force: true })` runs in one
+  transaction. It appends `hook_disposed{forceClaimedBy}` to the victim's log,
+  deletes the victim's hook, re-points the token with `claimedFrom` and journals
+  the claimer's `hook_created`. A later `hook_received` on the taken hook gets a
+  `HookForceClaimedError` naming the current owner. A victim below spec 8 is
+  never taken from: the claimer gets a `hook_conflict` with
+  `forceRefusedReason: 'victim-spec-version'`.
+
 Not declared:
 
-| Capability                         | Why                                                                                   |
-| ---------------------------------- | ------------------------------------------------------------------------------------- |
-| `hookForceClaim`                   | Feasible in one transaction (token and run log share the 500-write limit), not built. |
-| `hookRetention`, `atomicStartHook` | Not implemented.                                                                      |
-| `inBandFence`, `rateLimits`        | Spec 9 and 10 are not implemented.                                                    |
+| Capability                         | Why                                |
+| ---------------------------------- | ---------------------------------- |
+| `hookRetention`, `atomicStartHook` | Not implemented.                   |
+| `inBandFence`, `rateLimits`        | Spec 9 and 10 are not implemented. |
 
 ### Queue authentication
 

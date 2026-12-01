@@ -6,7 +6,7 @@ import { describeStorageContract } from '@fantasticfour/testing';
 import { Firestore } from '@google-cloud/firestore';
 import type { StartedFirestoreEmulatorContainer } from '@testcontainers/gcloud';
 import { FirestoreEmulatorContainer } from '@testcontainers/gcloud';
-import { EntityConflictError, RunExpiredError } from '@workflow/errors';
+import { EntityConflictError, HookForceClaimedError, RunExpiredError } from '@workflow/errors';
 import type { Event, WorkflowRun } from '@workflow/world';
 import {
   ATTRIBUTE_EVENT_DATA_MAX_BYTES,
@@ -484,6 +484,175 @@ describe('stable v5 contract (Firestore integration)', () => {
       expect((await fresh.steps.get(run.runId, 'partial-205')).input).toBeUndefined();
       expect((await streamer.streams.getChunks(run.runId, 'out')).data).toHaveLength(0);
     }, 120_000);
+  });
+
+  describe('hookForceClaim', () => {
+    async function startRun(workflowName = `fc-${seq}`): Promise<WorkflowRun> {
+      const run = await createRun(undefined, workflowName);
+      await storage.events.create(run.runId, { eventType: 'run_started' });
+      return run;
+    }
+    const createHook = (runId: string, hookId: string, token: string, force?: true) =>
+      storage.events.create(runId, {
+        eventType: 'hook_created',
+        correlationId: hookId,
+        eventData: { token, ...(force && { force }) },
+      });
+    const receive = (runId: string, hookId: string, token: string) =>
+      storage.events.create(runId, {
+        eventType: 'hook_received',
+        correlationId: hookId,
+        eventData: { token, payload: new Uint8Array([1]) },
+      });
+    const logOf = async (runId: string) =>
+      (await storage.events.list({ runId, pagination: { limit: 500 } })).data;
+
+    it('takes the token over, journals both runs and records claimedFrom', async () => {
+      const victim = await startRun();
+      const claimer = await startRun();
+      const token = `fc-token-${seq}`;
+      await createHook(victim.runId, `hook_v_${seq}`, token);
+
+      const taken = await createHook(claimer.runId, `hook_c_${seq}`, token, true);
+      expect(taken.hook?.claimedFrom).toMatchObject({
+        runId: victim.runId,
+        hookId: `hook_v_${seq}`,
+        workflowName: victim.workflowName,
+        deploymentId: 'v5-deployment',
+      });
+      expect(eventData(taken.event).forceClaimedFrom).toMatchObject({ runId: victim.runId });
+
+      const disposal = (await logOf(victim.runId)).find((e) => e.eventType === 'hook_disposed');
+      expect(eventData(disposal)).toMatchObject({
+        token,
+        forceClaimedBy: { runId: claimer.runId, hookId: `hook_c_${seq}` },
+      });
+      const owner = await storage.hooks.getByToken(token);
+      expect(owner.runId).toBe(claimer.runId);
+      expect(owner.claimedFrom?.runId).toBe(victim.runId);
+      await expect(storage.hooks.get(`hook_v_${seq}`)).rejects.toThrow();
+    });
+
+    it('declines a non-forced create on a live owner', async () => {
+      const victim = await startRun();
+      const other = await startRun();
+      const token = `fc-plain-${seq}`;
+      await createHook(victim.runId, `hook_v_${seq}`, token);
+      const refused = await createHook(other.runId, `hook_o_${seq}`, token);
+      expect(refused.event?.eventType).toBe('hook_conflict');
+      expect((await storage.hooks.getByToken(token)).runId).toBe(victim.runId);
+    });
+
+    it('redirects a delivery to the taken hook and still serves the new owner', async () => {
+      const victim = await startRun();
+      const claimer = await startRun();
+      const token = `fc-redirect-${seq}`;
+      await createHook(victim.runId, `hook_v_${seq}`, token);
+      await createHook(claimer.runId, `hook_c_${seq}`, token, true);
+
+      const refusal: unknown = await receive(victim.runId, `hook_v_${seq}`, token).catch(
+        (err: unknown) => err,
+      );
+      expect(HookForceClaimedError.is(refusal)).toBe(true);
+      expect(refusal).toMatchObject({
+        token,
+        claimedByRunId: claimer.runId,
+        claimedByHookId: `hook_c_${seq}`,
+      });
+      expect((await receive(claimer.runId, `hook_c_${seq}`, token)).event?.eventType).toBe(
+        'hook_received',
+      );
+    });
+
+    it('follows a chain of takeovers to the current owner', async () => {
+      const [a, b, c] = [await startRun(), await startRun(), await startRun()];
+      const token = `fc-chain-${seq}`;
+      await createHook(a.runId, `hook_a_${seq}`, token);
+      await createHook(b.runId, `hook_b_${seq}`, token, true);
+      await createHook(c.runId, `hook_c_${seq}`, token, true);
+      const refusal: unknown = await receive(a.runId, `hook_a_${seq}`, token).catch(
+        (err: unknown) => err,
+      );
+      expect(refusal).toMatchObject({ claimedByRunId: c.runId, claimedByHookId: `hook_c_${seq}` });
+      expect((await storage.hooks.getByToken(token)).claimedFrom?.runId).toBe(b.runId);
+    });
+
+    it('does not steal the token back when a taken-over claimer replays its create', async () => {
+      const [a, b, c] = [await startRun(), await startRun(), await startRun()];
+      const token = `fc-replay-${seq}`;
+      await createHook(a.runId, `hook_a_${seq}`, token);
+      await createHook(b.runId, `hook_b_${seq}`, token, true);
+      await createHook(c.runId, `hook_c_${seq}`, token, true);
+
+      await expect(createHook(b.runId, `hook_b_${seq}`, token, true)).rejects.toSatisfy((err) =>
+        EntityConflictError.is(err),
+      );
+      expect((await storage.hooks.getByToken(token)).runId).toBe(c.runId);
+    });
+
+    it('leaves a finished victim without a disposal row and without wake fields', async () => {
+      const victim = await startRun();
+      const claimer = await startRun();
+      const token = `fc-done-${seq}`;
+      await createHook(victim.runId, `hook_v_${seq}`, token);
+      await storage.events.create(victim.runId, { eventType: 'run_completed', eventData: {} });
+      // The terminal commit released the token already; plant a leftover claim.
+      await firestore
+        .collection('hooks_by_token')
+        .doc(token)
+        .set({ runId: victim.runId, hookId: `hook_v_${seq}`, token });
+      const taken = await createHook(claimer.runId, `hook_c_${seq}`, token, true);
+      expect(taken.hook?.runId).toBe(claimer.runId);
+      expect((await logOf(victim.runId)).some((e) => e.eventType === 'hook_disposed')).toBe(false);
+    });
+
+    it('orders every delivery before the disposal or redirects it, under a race', async () => {
+      const victim = await startRun();
+      const claimer = await startRun();
+      const token = `fc-race-${seq}`;
+      await createHook(victim.runId, `hook_v_${seq}`, token);
+
+      const deliveries = Array.from({ length: 8 }, () =>
+        receive(victim.runId, `hook_v_${seq}`, token).then(
+          () => 'received' as const,
+          (err: unknown) => (HookForceClaimedError.is(err) ? ('redirected' as const) : err),
+        ),
+      );
+      const takeover = createHook(claimer.runId, `hook_c_${seq}`, token, true);
+      const outcomes = await Promise.all([...deliveries, takeover.then(() => 'taken' as const)]);
+      expect(
+        outcomes.filter((o) => o !== 'received' && o !== 'redirected' && o !== 'taken'),
+      ).toEqual([]);
+
+      const log = await logOf(victim.runId);
+      const disposedAt = log.findIndex((e) => e.eventType === 'hook_disposed');
+      expect(disposedAt).toBeGreaterThan(-1);
+      expect(log.slice(disposedAt + 1).some((e) => e.eventType === 'hook_received')).toBe(false);
+      expect(log.filter((e) => e.eventType === 'hook_received')).toHaveLength(
+        outcomes.filter((o) => o === 'received').length,
+      );
+    });
+
+    it('lets racing claimers chain, each taking from the previous owner', async () => {
+      const victim = await startRun();
+      const claimers = await Promise.all([startRun(), startRun(), startRun()]);
+      const token = `fc-claimers-${seq}`;
+      await createHook(victim.runId, `hook_v_${seq}`, token);
+      const results = await Promise.allSettled(
+        claimers.map((run, i) => createHook(run.runId, `hook_c${i}_${seq}`, token, true)),
+      );
+      expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled']);
+      const owner = await storage.hooks.getByToken(token);
+      const disposals = await Promise.all(
+        [victim, ...claimers].map(
+          async (run) =>
+            (await logOf(run.runId)).filter((e) => e.eventType === 'hook_disposed').length,
+        ),
+      );
+      // Everyone but the final owner was disposed exactly once.
+      expect(disposals.reduce((a, b) => a + b, 0)).toBe(3);
+      expect(disposals[[victim, ...claimers].findIndex((r) => r.runId === owner.runId)]).toBe(0);
+    });
   });
 
   describe('runs.deleteDataMany', () => {

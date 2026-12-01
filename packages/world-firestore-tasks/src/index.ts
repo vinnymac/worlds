@@ -114,10 +114,9 @@ export function createWorld(
     // construction (no pre-assigned positions, no noop sealing needed).
     specVersion,
 
-    // Not declared: hookForceClaim (feasible in one transaction, not built),
-    // hookRetention, atomicStartHook, inBandFence and rateLimits.
+    // Not declared: hookRetention, atomicStartHook, inBandFence and rateLimits.
     // dynamicWorkflowCode is inline only, and every delivery is authenticated.
-    capabilities: { hookResumeDedup: true, dynamicWorkflowCode: true },
+    capabilities: { hookResumeDedup: true, hookForceClaim: true, dynamicWorkflowCode: true },
 
     async start() {
       // Finish any retention purge a crashed process left half-done.
