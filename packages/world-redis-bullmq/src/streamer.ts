@@ -62,13 +62,17 @@ interface StreamerConfig {
  * generates; Lua makes that dependency server-side. The chunk rides along in
  * the message so subscribers no longer `XRANGE` per notification.
  *
+ * A data chunk on a run whose data was deleted is dropped (returns nil), so
+ * a late writer cannot restore what the purge removed; eof still lands.
+ *
  * KEYS[1] = stream key
  * KEYS[2] = streams-by-run key
+ * KEYS[3] = run expiry marker key
  * ARGV[1] = notification channel
  * ARGV[2] = stream name
  * ARGV[3] = base64 chunk data
  * ARGV[4] = 'true' | 'false' (eof marker)
- * Returns: the generated stream entry ID
+ * Returns: the generated stream entry ID, or nil when dropped
  */
 const LUA_APPEND_AND_PUBLISH = `
   local streamKey = KEYS[1]
@@ -78,6 +82,9 @@ const LUA_APPEND_AND_PUBLISH = `
   local data = ARGV[3]
   local eof = ARGV[4]
 
+  if eof == 'false' and redis.call('EXISTS', KEYS[3]) == 1 then
+    return false
+  end
   local entryId = redis.call('XADD', streamKey, '*', 'data', data, 'eof', eof)
   redis.call('SADD', runIndexKey, streamId)
   redis.call('PUBLISH', channel, cjson.encode({
@@ -90,7 +97,7 @@ const LUA_APPEND_AND_PUBLISH = `
 `;
 
 type RedisWithStreamScript = Redis & {
-  wfStreamAppend(...args: string[]): Promise<string>;
+  wfStreamAppend(...args: string[]): Promise<string | null>;
 };
 
 /**
@@ -131,7 +138,7 @@ export function createStreamer(config: StreamerConfig): Streamer & {
     }
   };
 
-  redis.defineCommand('wfStreamAppend', { numberOfKeys: 2, lua: LUA_APPEND_AND_PUBLISH });
+  redis.defineCommand('wfStreamAppend', { numberOfKeys: 3, lua: LUA_APPEND_AND_PUBLISH });
   const scripted = redis as RedisWithStreamScript;
 
   const streamKey = (name: string) => `${keyPrefix}stream:${name}`;
@@ -139,6 +146,8 @@ export function createStreamer(config: StreamerConfig): Streamer & {
   // convention used by storage. Populated on every write/close so
   // `streams.list` can enumerate a run's streams.
   const streamsByRunKey = (runId: string) => `${keyPrefix}streams:by_run:${runId}`;
+  // Shared with storage, which sets it when a run's data is deleted.
+  const runExpiredKey = (runId: string) => `${keyPrefix}run_expired:${runId}`;
   const STREAM_CHANNEL = `${keyPrefix}stream_notify`;
 
   // Set up pub/sub subscriber for stream notifications
@@ -209,9 +218,12 @@ export function createStreamer(config: StreamerConfig): Streamer & {
         // Otherwise the message might be published before anyone is subscribed
         await subscriptionReady;
 
+        // A null entry id means the run's data was deleted and the chunk
+        // was dropped, as upstream.
         await scripted.wfStreamAppend(
           streamKey(name),
           streamsByRunKey(runId),
+          runExpiredKey(runId),
           STREAM_CHANNEL,
           name,
           encoded,
@@ -227,14 +239,18 @@ export function createStreamer(config: StreamerConfig): Streamer & {
         // Final chunk carries eof=true. Same single-round-trip append as
         // write, which also keeps the stream indexed when it closes without
         // any data.
-        await scripted.wfStreamAppend(
+        const entryId = await scripted.wfStreamAppend(
           streamKey(name),
           streamsByRunKey(runId),
+          runExpiredKey(runId),
           STREAM_CHANNEL,
           name,
           '',
           'true',
         );
+        if (entryId === null) {
+          throw new Error(`Stream "${name}" close was not recorded`);
+        }
       },
 
       async get(

@@ -78,17 +78,61 @@ This package provides advanced queue capabilities through BullMQ:
 | `jobPrefix`        | `string`                 | `workflow_`              | Prefix for BullMQ queue names           |
 | `queueConcurrency` | `number`                 | `10`                     | Number of concurrent queue workers      |
 
+## Workflow Spec Version
+
+The World mints spec version 8, the stable Workflow SDK v5 contract. It
+honours `WORKFLOW_SPEC_VERSION` from 6 to 8 and refuses to start at 9 or
+above, which need the in-band writer fence this World does not implement.
+
+Declared capabilities: `dynamicWorkflowCode` (inline code only; a deferred
+`dynamicWorkflowCodeRef` is refused with a 400). Not declared:
+`hookRetention`, `atomicStartHook`, `hookForceClaim`, `hookResumeDedup`,
+`inBandFence`, `rateLimits`, `maxConcurrency`.
+
+Every entity change commits in one Lua script together with its event, so a
+run or step never changes state without the matching event in the log.
+
+## Data Retention
+
+A run started with `retention: 0` (the `$retention` attribute set to `"0"`)
+has its user data deleted when it finishes, in the same script as the
+terminal event: run input, output, error and dynamic code; step input,
+output and error; every event's `eventData`; and stream chunk data. Run,
+step and event metadata stay, and the run gains `expiredAt`. A step write
+that lands after the purge is stored without its data. Any other
+`$retention` value keeps the data and logs a warning.
+
+`runs.deleteDataMany({ runIds })` deletes the same data from finished runs
+on demand and reports one outcome per run.
+
+## Queue Authentication
+
+Queue deliveries to the workflow route carry an `x-workflow-auth` key
+(`queueAuthMode: 'loopback'`). The key is created once per job prefix and
+shared through Redis at `{jobPrefix}queue-auth-key`, so every process that
+uses the same Redis accepts deliveries from the others. A delivery the app
+refuses is retried with backoff without spending a job attempt, and is
+dropped after five refusals.
+
+## Redis Cluster
+
+This World is not Redis Cluster safe. Its storage keys carry no `{runId}`
+hash tag and its Lua scripts touch keys of one run across several slots.
+Use a single Redis primary (with replicas or Sentinel) instead.
+
 ## Redis Data Structures
 
 **Storage (same as world-redis):**
 
-- Hashes: `workflow:run:{runId}`, `workflow:step:{runId}:{stepId}`
-- Sorted Sets: `workflow:runs:index`, `workflow:runs:by_status:{status}`
+- Strings: `workflow:run:{runId}`, `workflow:step:{runId}:{stepId}`,
+  `workflow:event:{runId}:{eventId}`, `workflow:run_expired:{runId}`
+- Sorted Sets: `workflow:runs:index`, `workflow:runs:by_status:{status}`,
+  `workflow:events:by_run:{runId}` (scored by event slot, the order replay
+  reads it in)
 
-**BullMQ Queues:**
+**BullMQ Queue:**
 
-- `{jobPrefix}flows` - Workflow invocations
-- `{jobPrefix}steps` - Step executions
+- `{jobPrefix}flows` - Workflow invocations and step executions
 - Plus BullMQ internal structures for job management
 
 ## Monitoring

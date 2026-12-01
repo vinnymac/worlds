@@ -1,5 +1,9 @@
-import type { Storage, World } from '@workflow/world';
-import { SPEC_VERSION_CURRENT } from '@workflow/world';
+import type { Storage, World, WorldCapabilities } from '@workflow/world';
+import {
+  mintedSpecVersion,
+  SPEC_VERSION_ENV_VAR,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+} from '@workflow/world';
 import { Redis } from 'ioredis';
 import type { RedisWorldConfig } from './config.js';
 import { createQueue, type QueueStats } from './queue.js';
@@ -11,8 +15,13 @@ import {
 } from './storage.js';
 import { createStreamer } from './streamer.js';
 
-function createStorage(redis: Redis, keyPrefix: string, maxEventsPerRun?: number): Storage {
-  const config = { redis, keyPrefix, maxEventsPerRun };
+function createStorage(
+  redis: Redis,
+  keyPrefix: string,
+  specVersion: number,
+  maxEventsPerRun?: number,
+): Storage {
+  const config = { redis, keyPrefix, maxEventsPerRun, specVersion };
   return {
     runs: createRunsStorage(config),
     events: createEventsStorage(config),
@@ -20,6 +29,31 @@ function createStorage(redis: Redis, keyPrefix: string, maxEventsPerRun?: number
     steps: createStepsStorage(config),
   };
 }
+
+/**
+ * The spec version new runs are stamped with. Spec 9 and later need the
+ * in-band writer fence, which this World does not implement, so asking for
+ * one fails at startup rather than quietly minting spec 8 runs.
+ */
+function specVersionFor(env: Record<string, string | undefined>) {
+  const requested = env[SPEC_VERSION_ENV_VAR]?.trim();
+  if (
+    requested &&
+    /^\d+$/.test(requested) &&
+    Number(requested) >= SPEC_VERSION_SINGLE_ORCHESTRATOR
+  ) {
+    throw new Error(
+      `${SPEC_VERSION_ENV_VAR}=${requested} is not supported by @fantasticfour/world-redis-bullmq: spec ${SPEC_VERSION_SINGLE_ORCHESTRATOR} and later need the in-band writer fence, which this World does not implement.`,
+    );
+  }
+  return mintedSpecVersion(env);
+}
+
+/** Only what this World enforces; every absent capability fails closed. */
+const capabilities: WorldCapabilities = {
+  // run_created and the resilient run_started store the code on the run.
+  dynamicWorkflowCode: true,
+};
 
 export interface RedisBullmqWorld extends World {
   /** Start the background BullMQ worker */
@@ -49,10 +83,11 @@ export function createWorld(
       ? new Redis(config.redis, { enableAutoPipelining: autoPipelining })
       : new Redis({ enableAutoPipelining: autoPipelining, ...config.redis });
 
+  const specVersion = specVersionFor(process.env);
   const keyPrefix = config.keyPrefix || 'workflow:';
 
   const queue = createQueue(redis, config);
-  const storage = createStorage(redis, keyPrefix, config.maxEventsPerRun);
+  const storage = createStorage(redis, keyPrefix, specVersion, config.maxEventsPerRun);
   const streamer = createStreamer({ redis, keyPrefix });
 
   return {
@@ -60,9 +95,9 @@ export function createWorld(
     ...streamer,
     ...queue,
     // Event ids are slot-numbered and allocated at the commit inside the Lua
-    // scripts, so this World is current-spec compliant by construction (no
-    // pre-assigned positions, no noop sealing needed).
-    specVersion: SPEC_VERSION_CURRENT,
+    // scripts, so no position is ever abandoned and no noop sealing is needed.
+    specVersion,
+    capabilities,
     async start() {
       await queue.start();
     },
