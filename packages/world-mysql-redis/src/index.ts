@@ -1,6 +1,6 @@
 import type { HealthCheckable } from '@fantasticfour/shared';
 import type { World } from '@workflow/world';
-import { mintedSpecVersion, reenqueueActiveRuns } from '@workflow/world';
+import { mintedSpecVersion, reenqueueActiveRuns, SPEC_VERSION_CURRENT } from '@workflow/world';
 import { drizzle } from 'drizzle-orm/mysql2';
 import { Redis } from 'ioredis';
 import mysql from 'mysql2/promise';
@@ -30,6 +30,11 @@ export function createWorld(
       Number.parseInt(process.env.WORKFLOW_MYSQL_WORKER_CONCURRENCY || '10', 10) || 10,
   },
 ): MysqlRedisWorld {
+  const requestedSpec = Number(process.env.WORKFLOW_SPEC_VERSION);
+  if (Number.isInteger(requestedSpec) && requestedSpec > SPEC_VERSION_CURRENT) {
+    throw new Error(`MySQL + Redis World cannot mint Workflow spec ${requestedSpec}`);
+  }
+
   // Create Redis client for queue
   // Batches commands issued in the same event-loop tick into one write;
   // a win under concurrency, neutral for a single serial caller. Blocking
@@ -59,6 +64,8 @@ export function createWorld(
       // tokenRetentionUntil is enforced end to end (hook create guard,
       // terminal-run cleanup, read availability), so retained hooks work.
       hookRetention: { active: true },
+      hookForceClaim: true,
+      dynamicWorkflowCode: true,
     },
     ...storage,
     ...streamer,

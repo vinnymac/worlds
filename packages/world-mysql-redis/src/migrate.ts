@@ -20,6 +20,7 @@ export const MIGRATION_FILES = [
   '0006_runs_state_updated_at.sql',
   '0007_events_entity_creation_unique.sql',
   '0008_workflow_v5_slot_identity.sql',
+  '0009_stable_v5.sql',
 ];
 
 /**
