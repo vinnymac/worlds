@@ -142,10 +142,18 @@ The World mints spec version 8, the stable Workflow SDK v5 contract. It
 honours `WORKFLOW_SPEC_VERSION` from 6 to 8 and refuses to start at 9 or
 above, which need the in-band writer fence this World does not implement.
 
-Declared capabilities: `dynamicWorkflowCode` (inline code only; a deferred
-`dynamicWorkflowCodeRef` is refused with a 400). Not declared:
-`hookRetention`, `atomicStartHook`, `hookForceClaim`, `hookResumeDedup`,
-`inBandFence`, `rateLimits`, `maxConcurrency`.
+Declared capabilities:
+
+- `dynamicWorkflowCode`: inline code only; a deferred `dynamicWorkflowCodeRef`
+  is refused with a 400.
+- `hookForceClaim`: the token transfer, the owner's `hook_disposed` and the
+  claimer's `hook_created` commit in one script.
+- `hookRetention`: a run's end keeps a Hook whose retention runs on; it reads
+  as a Hook, refuses deliveries and holds its token until the retention
+  passes. Retentions beyond 30 days are refused.
+
+Not declared: `atomicStartHook`, `hookResumeDedup`, `inBandFence`,
+`rateLimits`, `maxConcurrency`.
 
 Every entity change commits in one Lua `EVAL` together with its event, so a
 run or step never changes state without the matching event in the log.
