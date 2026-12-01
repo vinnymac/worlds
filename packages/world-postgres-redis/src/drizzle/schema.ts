@@ -70,7 +70,7 @@ export const runs = schema.table(
     executionContext: Cbor<Record<string, any>>()('execution_context_cbor'),
     /** @deprecated */
     inputJson: jsonb('input').$type<SerializedContent>(),
-    input: Cbor<SerializedContent>()('input_cbor'),
+    input: Cbor<unknown>()('input_cbor'),
     /** @deprecated legacy JSON-stringified StructuredError; use `error` */
     errorJson: text('error'),
     /** run_failed error, stored verbatim as the serialized payload the
@@ -183,6 +183,18 @@ export const steps = schema.table(
     specVersion: integer('spec_version'),
   } satisfies DrizzlishOfType<Cborized<Step, 'input' | 'output' | 'error'>>,
   (tb) => [index().on(tb.runId), index().on(tb.status)],
+);
+
+export const startHookAdmissions = schema.table(
+  'workflow_start_hook_admissions',
+  {
+    runId: text('run_id').primaryKey(),
+    token: text('token').notNull(),
+    decision: text('decision').$type<'pending' | 'accepted' | 'rejected'>().notNull(),
+    conflictingRunId: text('conflicting_run_id'),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('idx_workflow_start_hook_admissions_created_at').on(table.createdAt)],
 );
 
 export const hooks = schema.table(

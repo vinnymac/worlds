@@ -1,3 +1,4 @@
+import { capabilities } from './capabilities.js';
 import type { Storage, World } from '@workflow/world';
 import { mintedSpecVersion, reenqueueActiveRuns, SPEC_VERSION_CURRENT } from '@workflow/world';
 import { Redis } from 'ioredis';
@@ -89,11 +90,7 @@ export function createWorld(
     // INSERT, so this World is current-spec compliant by construction (no
     // pre-assigned positions, no noop sealing needed).
     specVersion: mintedSpecVersion(),
-    capabilities: {
-      hookRetention: { active: true },
-      hookForceClaim: true,
-      dynamicWorkflowCode: true,
-    },
+    capabilities,
     ...storage,
     ...streamer,
     ...queue,

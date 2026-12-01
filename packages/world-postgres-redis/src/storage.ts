@@ -1,5 +1,6 @@
 import {
   EntityConflictError,
+  HookConflictError,
   HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
@@ -24,6 +25,7 @@ import type {
   RunCreatedEventRequest,
   Step,
   StepWithoutData,
+  StartHook,
   Storage,
   Wait,
   WaitForTerminalRunStatusParams,
@@ -50,10 +52,16 @@ import {
   isChildEntityCreationEventType,
   isHookEventRequiringExistence,
   isLegacySpecVersion,
+  isStartHookId,
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
   SPEC_VERSION_CURRENT,
+  START_HOOK_ADMISSION_REJECTED_CODE,
+  START_HOOK_CANDIDATE_MAX_AGE_MS,
+  StartHookSchema,
+  startHookId,
+  ulidToDate,
   slotToEventId,
   StepSchema,
   stripEventDataRefs,
@@ -68,6 +76,7 @@ import {
   and,
   desc,
   eq,
+  exists,
   gt,
   gte,
   inArray,
@@ -769,10 +778,132 @@ async function handleLegacyEvent(
   }
 }
 
+async function lockHookToken(tx: DrizzleOrTx, token: string): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${token}, 0))`);
+}
+
+type StartHookAdmission =
+  | { decision: 'accepted' }
+  | { decision: 'replayed' }
+  | { decision: 'rejected'; conflictingRunId: string };
+
+async function admitStartHook(
+  tx: DrizzleOrTx,
+  runId: string,
+  request: StartHook,
+  specVersion: number,
+): Promise<StartHookAdmission> {
+  const { startHookAdmissions: admissions, hooks, runs } = Schema;
+  await tx
+    .insert(admissions)
+    .values({ runId, token: request.token, decision: 'pending' })
+    .onConflictDoNothing({ target: admissions.runId });
+  const [record] = await tx
+    .select()
+    .from(admissions)
+    .where(eq(admissions.runId, runId))
+    .for('update');
+  if (!record) throw new Error(`Missing start Hook admission for run "${runId}"`);
+  if (record.token !== request.token) {
+    throw new WorkflowWorldError('Candidate was already decided for a different token', {
+      status: 400,
+      code: START_HOOK_ADMISSION_REJECTED_CODE,
+      reason: 'token_mismatch',
+    });
+  }
+  if (record.decision === 'rejected') {
+    if (!record.conflictingRunId) throw new Error(`Missing conflicting owner for run "${runId}"`);
+    return { decision: 'rejected', conflictingRunId: record.conflictingRunId };
+  }
+  if (record.decision === 'accepted') return { decision: 'replayed' };
+
+  const oldDecisions = await tx
+    .select({ runId: admissions.runId })
+    .from(admissions)
+    .where(
+      lt(admissions.createdAt, new Date(Date.now() - START_HOOK_CANDIDATE_MAX_AGE_MS - 3_600_000)),
+    )
+    .limit(100)
+    .for('update', { skipLocked: true });
+  if (oldDecisions.length) {
+    await tx.delete(admissions).where(
+      inArray(
+        admissions.runId,
+        oldDecisions.map((row) => row.runId),
+      ),
+    );
+  }
+
+  await lockHookToken(tx, request.token);
+  const [run] = await tx.select({ runId: runs.runId }).from(runs).where(eq(runs.runId, runId));
+  if (run) {
+    throw new WorkflowWorldError('Candidate already exists without a start Hook admission', {
+      status: 400,
+      code: START_HOOK_ADMISSION_REJECTED_CODE,
+      reason: 'ordinary_run',
+    });
+  }
+
+  const ownerIsTerminal = tx
+    .select({ id: runs.runId })
+    .from(runs)
+    .where(and(eq(runs.runId, hooks.runId), inArray(runs.status, TERMINAL_WORKFLOW_RUN_STATUSES)));
+  const [owner] = await tx
+    .select({ runId: hooks.runId })
+    .from(hooks)
+    .where(
+      and(
+        eq(hooks.token, request.token),
+        or(gt(hooks.tokenRetentionUntil, sql`clock_timestamp()`), notExists(ownerIsTerminal)),
+      ),
+    )
+    .orderBy(hooks.createdAt, hooks.hookId)
+    .limit(1);
+  if (owner) {
+    await tx
+      .update(admissions)
+      .set({
+        decision: 'rejected',
+        conflictingRunId: owner.runId,
+      })
+      .where(eq(admissions.runId, runId));
+    return { decision: 'rejected', conflictingRunId: owner.runId };
+  }
+  await tx
+    .delete(hooks)
+    .where(
+      and(
+        eq(hooks.token, request.token),
+        exists(ownerIsTerminal),
+        or(
+          isNull(hooks.tokenRetentionUntil),
+          lte(hooks.tokenRetentionUntil, sql`clock_timestamp()`),
+        ),
+      ),
+    );
+  await tx.insert(hooks).values({
+    hookId: startHookId(runId),
+    runId,
+    token: request.token,
+    metadata: request.metadata,
+    tokenRetentionUntil: request.tokenRetentionUntil,
+    specVersion,
+    ownerId: '',
+    projectId: '',
+    environment: '',
+    isWebhook: false,
+    isSystem: false,
+  });
+  await tx.update(admissions).set({ decision: 'accepted' }).where(eq(admissions.runId, runId));
+  return { decision: 'accepted' };
+}
+
 export function createEventsStorage(
   drizzle: Drizzle,
   options: EventsStorageOptions = {},
 ): Storage['events'] {
+  const hookRetentionLimitMs =
+    envNumber('WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS', 30) * 86_400_000;
   const ulid = monotonicFactory();
   const events = Schema.events;
   const maxEvents = resolveMaxEventsPerRun(options.maxEventsPerRun);
@@ -841,13 +972,6 @@ export function createEventsStorage(
     const getEventId = async (db: DrizzleOrTx = drizzle): Promise<string | SQL<string>> =>
       eventId ?? (await allocateEventId(db, effectiveRunId));
 
-    if (data.eventType === 'run_created' && runId && runId !== '') {
-      const validationError = validateUlidTimestamp(effectiveRunId, 'wrun_');
-      if (validationError) {
-        throw new WorkflowWorldError(validationError);
-      }
-    }
-
     // specVersion is always sent by the runtime; the fallback is the same
     // minted value the world declares, so an env-pinned world (see
     // WORKFLOW_SEALED_LOG) never stamps a run above what it advertises.
@@ -865,6 +989,83 @@ export function createEventsStorage(
     }
     const resolveData = params?.resolveData ?? 'all';
     const now = new Date();
+
+    if (
+      data.eventType === 'hook_created' &&
+      data.correlationId &&
+      isStartHookId(effectiveRunId, data.correlationId)
+    ) {
+      throw new WorkflowWorldError('The start Hook id is reserved', { status: 400 });
+    }
+    let admittedHook: StartHook | undefined;
+    if (data.eventType === 'run_created' || data.eventType === 'run_started') {
+      const request = data.eventData?.startHook;
+      if (request !== undefined) {
+        const parsed = StartHookSchema.safeParse(request);
+        if (
+          !parsed.success ||
+          !parsed.data.token ||
+          (parsed.data.tokenRetentionUntil?.getTime() ?? 0) > Date.now() + hookRetentionLimitMs
+        ) {
+          throw new WorkflowWorldError('Invalid start Hook or retention beyond the limit', {
+            status: 400,
+            code: START_HOOK_ADMISSION_REJECTED_CODE,
+            reason: 'invalid',
+          });
+        }
+        const candidateTime = ulidToDate(effectiveRunId.replace(/^wrun_/, ''));
+        const candidateExpired =
+          candidateTime && Date.now() - candidateTime.getTime() > START_HOOK_CANDIDATE_MAX_AGE_MS;
+        if (
+          candidateExpired &&
+          (data.eventType === 'run_created' || !(await fetchRun(drizzle, effectiveRunId, 'none')))
+        ) {
+          throw new WorkflowWorldError('Start Hook candidate is too old', {
+            status: 400,
+            code: START_HOOK_ADMISSION_REJECTED_CODE,
+            reason: 'expired',
+          });
+        }
+        admittedHook = parsed.data;
+        if (data.eventType === 'run_started' && candidateExpired) {
+          const admitted = await fetchRun(drizzle, effectiveRunId);
+          if (admitted?.startHook?.token !== parsed.data.token) {
+            throw new WorkflowWorldError('Start Hook candidate is too old', {
+              status: 400,
+              code: START_HOOK_ADMISSION_REJECTED_CODE,
+              reason: 'expired',
+            });
+          }
+        }
+        if (data.eventType === 'run_started' && !candidateExpired) {
+          const input = data.eventData;
+          if (!input?.deploymentId || !input.workflowName || input.input === undefined) {
+            throw new WorkflowWorldError('Start Hook admission requires complete run input', {
+              status: 400,
+              code: START_HOOK_ADMISSION_REJECTED_CODE,
+              reason: 'invalid',
+            });
+          }
+          await create(effectiveRunId, {
+            eventType: 'run_created',
+            specVersion: effectiveSpecVersion,
+            eventData: {
+              ...input,
+              deploymentId: input.deploymentId,
+              workflowName: input.workflowName,
+              input: input.input,
+            },
+          });
+        }
+      }
+    }
+
+    if (data.eventType === 'run_created' && runId && runId !== '') {
+      const validationError = validateUlidTimestamp(effectiveRunId, 'wrun_');
+      if (validationError) {
+        throw new WorkflowWorldError(validationError);
+      }
+    }
 
     let run: WorkflowRun | undefined;
     let step: Step | undefined;
@@ -1102,19 +1303,37 @@ export function createEventsStorage(
     // append the first event in ONE transaction, so a crash cannot leave a
     // run without its run_created event or slot marker.
     if (data.eventType === 'run_created') {
-      const eventData = data.eventData;
+      const request = admittedHook;
+      const { metadata: _metadata, ...hookWithoutMetadata } = request ?? {};
+      const startHook = request
+        ? { ...hookWithoutMetadata, token: request.token, hookId: startHookId(effectiveRunId) }
+        : undefined;
+      const eventData = { ...data.eventData, startHook };
+      let conflictingRunId: string | undefined;
       validateAttributeChanges(
         Object.entries(eventData.attributes ?? {}).map(([key, value]) => ({ key, value })),
         { allowReservedAttributes: eventData.allowReservedAttributes === true },
       );
       value = await drizzle.transaction(async (tx) => {
+        if (request) {
+          const admission = await admitStartHook(tx, effectiveRunId, request, effectiveSpecVersion);
+          if (admission.decision === 'rejected') {
+            conflictingRunId = admission.conflictingRunId;
+            return undefined;
+          }
+          if (admission.decision === 'replayed') {
+            run = await fetchRun(tx, effectiveRunId, entityResolveData(resolveData));
+            if (!run) throw new Error(`Accepted start Hook run "${effectiveRunId}" is missing`);
+            return undefined;
+          }
+        }
         const [created] = await tx
           .insert(Schema.runs)
           .values({
             runId: effectiveRunId,
             deploymentId: eventData.deploymentId,
             workflowName: eventData.workflowName,
-            input: eventData.input as SerializedContent,
+            input: eventData.input,
             executionContext: eventData.executionContext as SerializedContent | undefined,
             attributes: eventData.attributes ?? {},
             dynamicWorkflowCode: eventData.dynamicWorkflowCode,
@@ -1136,7 +1355,7 @@ export function createEventsStorage(
           eventId,
           correlationId: data.correlationId,
           eventType: data.eventType,
-          eventData: data.eventData,
+          eventData,
           occurredAt: params?.occurredAt,
           specVersion: effectiveSpecVersion,
         });
@@ -1148,6 +1367,11 @@ export function createEventsStorage(
         run = await fetchRun(tx, effectiveRunId, entityResolveData(resolveData));
         return compact(inserted);
       }, SLOT_INSERT_TRANSACTION);
+      if (request && conflictingRunId !== undefined) {
+        throw new HookConflictError(request.token, conflictingRunId);
+      }
+      if (!value) return { run };
+      if (startHook) data = { ...data, eventData };
     }
 
     let eventType: Event['eventType'] = data.eventType;
@@ -1220,12 +1444,11 @@ export function createEventsStorage(
             status: 'running',
             startedAt: now,
             dynamicWorkflowCode: start?.dynamicWorkflowCode,
-            startHook: start?.startHook,
           })
           .where(eq(Schema.runs.runId, effectiveRunId));
         storedEventData =
-          start?.dynamicWorkflowCode !== undefined || start?.startHook !== undefined
-            ? { dynamicWorkflowCode: start.dynamicWorkflowCode, startHook: start.startHook }
+          start?.dynamicWorkflowCode !== undefined
+            ? { dynamicWorkflowCode: start.dynamicWorkflowCode }
             : undefined;
         const inserted = await appendInTransaction(tx);
         run = await fetchRun(tx, effectiveRunId, entityResolveData(resolveData));
@@ -1529,7 +1752,7 @@ export function createEventsStorage(
     if (data.eventType === 'hook_created') {
       const { correlationId: hookId, eventData: request } = data;
       value = await drizzle.transaction(async (tx) => {
-        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${request.token}, 0))`);
+        await lockHookToken(tx, request.token);
         const [candidate] = await tx
           .select({ runId: Schema.hooks.runId })
           .from(Schema.hooks)

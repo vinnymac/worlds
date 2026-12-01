@@ -1,4 +1,7 @@
+import { capabilities } from '../src/capabilities.js';
 import { ulid } from 'ulid';
+import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
+import { lte } from 'drizzle-orm';
 import { createStreamer } from '../src/streamer.js';
 import { execSync } from 'node:child_process';
 import { setTimeout } from 'node:timers/promises';
@@ -18,7 +21,7 @@ import {
   slotToEventId,
 } from '@workflow/world';
 import postgres from 'postgres';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, test, vi } from 'vitest';
 import { createClient, Schema } from '../src/drizzle/index.js';
 import { createRunUpdateSubscriber } from '../src/notify.js';
 import {
@@ -387,7 +390,7 @@ describe('Storage (Postgres integration)', () => {
   });
 
   async function truncateTables() {
-    await sql`TRUNCATE TABLE workflow.workflow_events, workflow.workflow_event_slots, workflow.workflow_steps, workflow.workflow_hooks, workflow.workflow_waits, workflow.workflow_runs, workflow.workflow_stream_chunks, workflow.workflow_pending_purges RESTART IDENTITY CASCADE`;
+    await sql`TRUNCATE TABLE workflow.workflow_start_hook_admissions, workflow.workflow_events, workflow.workflow_event_slots, workflow.workflow_steps, workflow.workflow_hooks, workflow.workflow_waits, workflow.workflow_runs, workflow.workflow_stream_chunks, workflow.workflow_pending_purges RESTART IDENTITY CASCADE`;
   }
 
   beforeAll(async () => {
@@ -411,7 +414,7 @@ describe('Storage (Postgres integration)', () => {
     });
 
     // Initialize database clients and storage
-    sql = postgres(dbUrl, { max: 1 });
+    sql = postgres(dbUrl, { max: 10 });
     drizzle = createClient(sql);
     runStatusWaiter = createRunUpdateSubscriber(sql);
     runs = createRunsStorage(drizzle, runStatusWaiter);
@@ -440,11 +443,9 @@ describe('Storage (Postgres integration)', () => {
       input: [],
     });
     const { streams } = createStreamer(sql, drizzle);
-    await streams.writeMulti(
-      run.runId,
-      'offset',
-      [1, 2, 3].map((value) => new Uint8Array([value])),
-    );
+    for (const value of [1, 2, 3]) {
+      await streams.write(run.runId, 'offset', new Uint8Array([value]));
+    }
     await streams.close(run.runId, 'offset');
     const reader = (await streams.get(run.runId, 'offset', startIndex)).getReader();
     const bytes: number[] = [];
@@ -458,6 +459,28 @@ describe('Storage (Postgres integration)', () => {
     } finally {
       await reader.cancel();
     }
+  });
+
+  const actualNow = Date.now;
+  atomicStartHookConformance({
+    name: 'postgres-redis',
+    storage: () => ({ events, runs, hooks }),
+    capabilities: () => capabilities,
+    newRunId: () => `wrun_${ulid(Date.now())}`,
+    secondEvents: () => createEventsStorage(drizzle),
+    advanceClock(ms) {
+      if (ms === 0) vi.useRealTimers();
+      else {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(actualNow() + ms);
+      }
+    },
+    async passRetention(until) {
+      await drizzle
+        .update(Schema.hooks)
+        .set({ tokenRetentionUntil: new Date(actualNow() - 1000) })
+        .where(lte(Schema.hooks.tokenRetentionUntil, until));
+    },
   });
 
   describeStorageContract(() => ({ events, runs, steps }));
