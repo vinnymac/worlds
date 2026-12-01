@@ -23,6 +23,7 @@ import type {
   ListWorkflowRunStepsParams,
   ListWorkflowRunsParams,
   PaginatedResponse,
+  EventsResolveData,
   ResolveData,
   RunCreatedEventRequest,
   Step,
@@ -34,6 +35,7 @@ import type {
 } from '@workflow/world';
 import {
   applyAttributeChanges,
+  entityResolveData,
   EventSchema,
   eventIdToSlot,
   FIRST_EVENT_SLOT,
@@ -44,6 +46,7 @@ import {
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
+  mintedSpecVersion,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
   SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
@@ -64,6 +67,9 @@ interface RedisStorageConfig {
   keyPrefix: string;
   /** See `RedisWorldConfig.maxEventsPerRun`. */
   maxEventsPerRun?: number;
+  /** The version this World stamps on writes that carry none; defaults to
+   * `mintedSpecVersion()`. */
+  specVersion?: number;
 }
 
 /** Max retries for status-transition CAS loops. Statuses only move forward
@@ -646,17 +652,14 @@ export function createRunsStorage(config: RedisStorageConfig): Storage['runs'] {
   const runsByNameKey = (name: string) => `${keyPrefix}runs:by_name:${name}`;
   const runsByStatusKey = (status: string) => `${keyPrefix}runs:by_status:${status}`;
 
-  // Helper: Select appropriate index key based on filters
-  function selectIndexKey(params?: ListWorkflowRunsParams): string {
-    if (params?.workflowName && params?.status) {
-      // Use workflowName index and filter by status in memory
-      return runsByNameKey(params.workflowName);
-    }
+  // Helper: Select appropriate index key based on filters. With a name, the
+  // name index is read and statuses are filtered in memory.
+  function selectIndexKey(params: ListWorkflowRunsParams | undefined, statuses?: string[]): string {
     if (params?.workflowName) {
       return runsByNameKey(params.workflowName);
     }
-    if (params?.status) {
-      return runsByStatusKey(params.status);
+    if (statuses?.length === 1) {
+      return runsByStatusKey(statuses[0]);
     }
     return runsIndexKey();
   }
@@ -664,7 +667,8 @@ export function createRunsStorage(config: RedisStorageConfig): Storage['runs'] {
   // Helper: Fetch and parse runs from pipeline results
   function parseRunsFromPipeline(
     results: [error: Error | null, result: unknown][] | null,
-    params?: ListWorkflowRunsParams,
+    params: ListWorkflowRunsParams | undefined,
+    statuses: string[] | undefined,
   ): (WorkflowRun | WorkflowRunWithoutData)[] {
     const runs: (WorkflowRun | WorkflowRunWithoutData)[] = [];
 
@@ -676,7 +680,7 @@ export function createRunsStorage(config: RedisStorageConfig): Storage['runs'] {
       const run: WorkflowRun = parseWithUint8Array<WorkflowRun>(result[1] as string);
 
       // Apply filters
-      const statusMatches = !params?.status || run.status === params.status;
+      const statusMatches = !statuses || statuses.includes(run.status);
       const nameMatches = !params?.workflowName || run.workflowName === params.workflowName;
 
       if (statusMatches && nameMatches) {
@@ -687,6 +691,80 @@ export function createRunsStorage(config: RedisStorageConfig): Storage['runs'] {
     }
 
     return runs;
+  }
+
+  /**
+   * Lists runs in any of several statuses by merging the status indexes, so
+   * recovering active runs never scans the finished ones. Each status index
+   * scores a run by its last status change, so the merge orders by that
+   * time, newest first, the same order a single-status listing uses. The
+   * cursor is `<score>:<runId>` because the cursor run may since have moved
+   * to another index.
+   */
+  async function listByStatuses(
+    statuses: string[],
+    limit: number,
+    cursor: string | undefined,
+    params: ListWorkflowRunsParams | undefined,
+  ) {
+    let after: { score: number; runId: string } | undefined;
+    if (cursor) {
+      const match = /^(\d+):(.+)$/.exec(cursor);
+      if (!match) {
+        throw new WorkflowWorldError(`Invalid pagination cursor "${cursor}"`, { status: 400 });
+      }
+      after = { score: Number(match[1]), runId: match[2] };
+    }
+
+    const want = limit + 1;
+    const candidates: { score: number; runId: string }[] = [];
+    await Promise.all(
+      statuses.map(async (status) => {
+        let offset = 0;
+        let taken = 0;
+        while (taken < want) {
+          const raw = await redis.zrevrangebyscore(
+            runsByStatusKey(status),
+            after ? after.score : '+inf',
+            '-inf',
+            'WITHSCORES',
+            'LIMIT',
+            offset,
+            want,
+          );
+          for (let i = 0; i < raw.length; i += 2) {
+            const runId = raw[i];
+            const score = Number(raw[i + 1]);
+            // Ties at the cursor's score sort by runId descending; skip
+            // those at or before the cursor.
+            if (after && score === after.score && runId >= after.runId) continue;
+            candidates.push({ score, runId });
+            taken++;
+          }
+          if (raw.length < want * 2) break;
+          offset += want;
+        }
+      }),
+    );
+    candidates.sort((a, b) =>
+      a.score !== b.score ? b.score - a.score : a.runId < b.runId ? 1 : a.runId > b.runId ? -1 : 0,
+    );
+
+    const page = candidates.slice(0, limit);
+    const hasMore = candidates.length > limit;
+    const pipeline = redis.pipeline();
+    for (const { runId } of page) {
+      pipeline.get(runKey(runId));
+    }
+    // A run that changed status after the index read is filtered out here.
+    const data =
+      page.length > 0 ? parseRunsFromPipeline(await pipeline.exec(), params, statuses) : [];
+    const last = page.at(-1);
+    return {
+      data,
+      hasMore,
+      cursor: hasMore && last ? `${last.score}:${last.runId}` : null,
+    };
   }
 
   const experimentalSetAttributes: NonNullable<
@@ -747,8 +825,20 @@ export function createRunsStorage(config: RedisStorageConfig): Storage['runs'] {
     list: (async (params?: ListWorkflowRunsParams) => {
       const limit = params?.pagination?.limit ?? 20;
       const fromCursor = params?.pagination?.cursor;
+      const statuses =
+        params?.status === undefined
+          ? undefined
+          : [...new Set(Array.isArray(params.status) ? params.status : [params.status])];
 
-      const indexKey = selectIndexKey(params);
+      // `status: []` matches nothing, like SQL `IN ()`.
+      if (statuses?.length === 0) {
+        return { data: [], hasMore: false, cursor: null };
+      }
+      if (statuses && statuses.length > 1 && !params?.workflowName) {
+        return listByStatuses(statuses, limit, fromCursor, params);
+      }
+
+      const indexKey = selectIndexKey(params, statuses);
       let start = fromCursor ? await resolveCursorRank(redis, indexKey, fromCursor, 'desc') : 0;
 
       // Window through the index until we have limit+1 matches or the index
@@ -766,7 +856,7 @@ export function createRunsStorage(config: RedisStorageConfig): Storage['runs'] {
           pipeline.get(runKey(runId));
         }
         const results = await pipeline.exec();
-        runs.push(...parseRunsFromPipeline(results, params));
+        runs.push(...parseRunsFromPipeline(results, params, statuses));
 
         start += runIds.length;
         if (runIds.length < batchSize) break;
@@ -794,6 +884,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
   const scripts = withScripts(redis);
   const ulid = monotonicFactory();
   const maxEventsPerRun = resolveMaxEventsPerRun(config.maxEventsPerRun);
+  const declaredSpecVersion = config.specVersion ?? mintedSpecVersion();
 
   // Slot ids are only unique within a run, so every event key and correlation
   // index is scoped by runId.
@@ -1119,7 +1210,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
     runId: string,
     data: CreateEventRequest | RunCreatedEventRequest,
     currentRun: { status: string; specVersion?: number },
-    params?: { resolveData?: ResolveData },
+    params?: { resolveData?: EventsResolveData },
   ): Promise<EventResult> {
     const resolveData = params?.resolveData ?? 'all';
 
@@ -1133,7 +1224,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           const existing = parseWithUint8Array<WorkflowRun>(existingData);
           if (existing.status === 'cancelled') {
             const parsed = WorkflowRunSchema.parse(compact(existing));
-            return { run: filterRunData(parsed, resolveData) as WorkflowRun };
+            return { run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun };
           }
           const updatedRun = {
             ...existing,
@@ -1153,7 +1244,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           ) {
             await cleanupHooks(runId);
             const parsed = WorkflowRunSchema.parse(compact(updatedRun));
-            return { run: filterRunData(parsed, resolveData) as WorkflowRun };
+            return { run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun };
           }
         }
         throw new WorkflowWorldError(`Concurrent update contention on run "${runId}"`, {
@@ -1170,7 +1261,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           runId,
           eventId: `wevt_${ulid()}`,
           createdAt: new Date(),
-          specVersion: SPEC_VERSION_CURRENT,
+          specVersion: declaredSpecVersion,
         };
         await appendLegacyEvent(event);
 
@@ -1223,7 +1314,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
   /** Load a run's full event log for the run_started preload. */
   async function preloadAllEvents(
     runId: string,
-    resolveData: ResolveData,
+    resolveData: EventsResolveData,
   ): Promise<{ events: Event[]; cursor: string | null; hasMore: false }> {
     const allEventIds = await redis.zrange(eventsIndexKey(runId), 0, '-1');
     if (allEventIds.length === 0) {
@@ -1250,7 +1341,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
   async function reportSkippedSlots(
     result: EventResult,
     askedFor: number,
-    resolveData: ResolveData,
+    resolveData: EventsResolveData,
   ): Promise<EventResult> {
     if (!result.event) {
       return result;
@@ -1306,7 +1397,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       effectiveRunId = runId;
     }
 
-    const effectiveSpecVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
+    const effectiveSpecVersion = data.specVersion ?? declaredSpecVersion;
 
     // Track entity created/updated for EventResult
     let run: WorkflowRun | undefined;
@@ -1490,7 +1581,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           run: fullRunData
             ? (filterRunData(
                 WorkflowRunSchema.parse(compact(parseWithUint8Array<WorkflowRun>(fullRunData))),
-                resolveData,
+                entityResolveData(resolveData),
               ) as WorkflowRun)
             : undefined,
           maxEvents: maxEventsPerRun,
@@ -1933,13 +2024,13 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
         );
         if (params?.skipPreload) {
           return {
-            run: filterRunData(parsed, resolveData) as WorkflowRun,
+            run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun,
             maxEvents: maxEventsPerRun,
           };
         }
         const preloaded = await preloadAllEvents(effectiveRunId, resolveData);
         return {
-          run: filterRunData(parsed, resolveData) as WorkflowRun,
+          run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun,
           events: preloaded.events,
           cursor: preloaded.cursor,
           hasMore: preloaded.hasMore,
@@ -1960,13 +2051,13 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
           const parsed = WorkflowRunSchema.parse(compact(existing));
           if (params?.skipPreload) {
             return {
-              run: filterRunData(parsed, resolveData) as WorkflowRun,
+              run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun,
               maxEvents: maxEventsPerRun,
             };
           }
           const preloaded = await preloadAllEvents(effectiveRunId, resolveData);
           return {
-            run: filterRunData(parsed, resolveData) as WorkflowRun,
+            run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun,
             events: preloaded.events,
             cursor: preloaded.cursor,
             hasMore: preloaded.hasMore,
