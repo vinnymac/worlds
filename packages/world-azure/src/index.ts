@@ -191,6 +191,14 @@ export function createAzureWorld(
 
     // hookForceClaim converges through a transfer record on the token document.
     // dynamicWorkflowCode is inline only, and every delivery is authenticated.
+    // Undeclared on purpose:
+    // maxConcurrency: Service Bus serializes a run only on a session-enabled queue,
+    //   which start() does not provision and the consumer setup is outside this package.
+    // invoke: the queue is asynchronous only, with no exclusive active runner.
+    // experimental_queueHold: a sender cannot claim a queued message for inline work.
+    // resolvedHookResume: no refusal path guarantees nothing was written for cached delivery.
+    // deploymentAffinity: deployment ids do not route deliveries to immutable builds.
+    // rateEventsInBatch: needs events.createBatch, which this world does not implement.
     capabilities: {
       hookResumeDedup: true,
       hookForceClaim: true,
