@@ -1,10 +1,17 @@
 import { hostname } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MessageId, type Queue, type QueuePayload, type ValidQueueName } from '@workflow/world';
-import { createWorkflowUrl } from '@workflow/utils';
+import {
+  createLogLimiter,
+  createWorkflowUrl,
+  isQueueAuthRefusal,
+  QUEUE_AUTH_HEADER,
+  setQueueAuthKeySource,
+} from '@workflow/utils';
 import type { Redis } from 'ioredis';
 import { monotonicFactory } from 'ulid';
 import type { RedisWorldConfig } from './config.js';
+import { createQueueAuthKeyStore } from './queue-auth.js';
 import { debug, parseWithUint8Array, stringifyWithUint8Array } from './util.js';
 
 /**
@@ -25,8 +32,17 @@ interface MessageEnvelope {
   idempotencyKey?: string;
   /** full queue name (e.g. `__wkf_workflow_wrun_...`) */
   queueName: ValidQueueName;
-  /** 1-indexed attempt counter */
+  /** 1-indexed attempt counter; soft retries do not advance it */
   attempt: number;
+  /** deliveries sent so far, soft retries included. A delivery cut short by a
+   * crash is not counted, since the reclaimer returns the stored envelope. */
+  deliveries?: number;
+  /** consecutive queue auth refusals with no new key to retry with */
+  authRefusals?: number;
+  /** ISO time the message was first enqueued */
+  createdAt?: string;
+  /** caller headers forwarded on every delivery */
+  headers?: Record<string, string>;
   /** the workflow payload, forwarded as the HTTP fetch body */
   message: QueuePayload;
 }
@@ -49,6 +65,20 @@ const HEARTBEAT_TTL_SECONDS = 90;
 const HEARTBEAT_REFRESH_MS = 30_000;
 /** BLMOVE block timeout so worker loops can observe shutdown. */
 const BLOCK_TIMEOUT_SECONDS = 5;
+/** Auth refusals of one message, with no new key to retry with, after which
+ * it is dropped (matches world-local). */
+const MAX_QUEUE_AUTH_REFUSALS = 5;
+/** Immediate retries after a refusal that a freshly reloaded key fixes. */
+const MAX_UNCOUNTED_KEY_ROTATIONS = 16;
+/** Headers only the worker sets; a caller cannot supply them. */
+const RESERVED_HEADERS = new Set([
+  QUEUE_AUTH_HEADER,
+  'x-vqs-queue-name',
+  'x-vqs-message-id',
+  'x-vqs-message-attempt',
+  'x-vqs-message-delivery-count',
+  'x-vqs-message-created-at',
+]);
 /** Delivery is at-least-once: a reclaim can race a live-but-stalled worker,
  * so duplicate deliveries are possible and are deduplicated by the storage
  * layer's EntityConflictError guards. */
@@ -174,6 +204,15 @@ const LUA_RECLAIM = `
   return moved
 `;
 
+/** Caller headers minus the ones the worker owns. */
+function callerHeaders(headers: Record<string, string> | undefined) {
+  if (!headers) return undefined;
+  const kept = Object.entries(headers).filter(
+    ([name]) => !RESERVED_HEADERS.has(name.toLowerCase()),
+  );
+  return kept.length > 0 ? Object.fromEntries(kept) : undefined;
+}
+
 function resolveBaseUrl(config: RedisWorldConfig): string {
   if (config.baseUrl) return config.baseUrl;
   if (process.env.WORKFLOW_BASE_URL) return process.env.WORKFLOW_BASE_URL;
@@ -239,6 +278,13 @@ export function createQueue(
 
   const getDeploymentId: Queue['getDeploymentId'] = async () => 'redis';
 
+  // Loopback auth: the flow route is an ordinary app route, so deliveries
+  // carry a key shared through Redis and the runtime refuses any without it.
+  const authKey = createQueueAuthKeyStore(redis, `${prefix}queue-auth-key`);
+  const authSourceId = `@fantasticfour/world-redis//${listKey}//${generateMessageId()}`;
+  setQueueAuthKeySource(authSourceId, { current: authKey.current, reload: () => authKey.reload() });
+  const logAuthRefusal = createLogLimiter();
+
   const queue: Queue['queue'] = async (queueName, message, opts) => {
     const messageId = MessageId.parse(`msg_${generateMessageId()}`);
 
@@ -247,6 +293,9 @@ export function createQueue(
       idempotencyKey: opts?.idempotencyKey,
       queueName,
       attempt: 1,
+      deliveries: 0,
+      createdAt: new Date().toISOString(),
+      headers: callerHeaders(opts?.headers),
       message,
     };
 
@@ -276,9 +325,12 @@ export function createQueue(
 
   const createQueueHandler: Queue['createQueueHandler'] = (queueNamePrefix, handler) => {
     return async (req) => {
+      const invocationStartedAt = Date.now();
       const queueName = req.headers.get('x-vqs-queue-name') as ValidQueueName | null;
       const messageId = req.headers.get('x-vqs-message-id') as MessageId | null;
       const attemptStr = req.headers.get('x-vqs-message-attempt');
+      const deliveryCountStr = req.headers.get('x-vqs-message-delivery-count');
+      const createdAtStr = req.headers.get('x-vqs-message-created-at');
 
       if (!queueName || !messageId || !attemptStr || !req.body) {
         return Response.json({ error: 'Missing required headers or body' }, { status: 400 });
@@ -288,14 +340,35 @@ export function createQueue(
       }
 
       const attempt = Number.parseInt(attemptStr, 10);
+      const deliveryCount = deliveryCountStr ? Number.parseInt(deliveryCountStr, 10) : attempt;
+      const createdAt = createdAtStr ? new Date(createdAtStr) : undefined;
+      if (
+        !Number.isInteger(attempt) ||
+        !Number.isInteger(deliveryCount) ||
+        (createdAt && Number.isNaN(createdAt.getTime()))
+      ) {
+        return Response.json({ error: 'Malformed delivery headers' }, { status: 400 });
+      }
 
       try {
         // Binary-safe transport: revive Uint8Array markers (e.g. the CBOR
         // runInput payload used by resilient start) that the worker
         // serialized with the matching replacer.
         const body = parseWithUint8Array<QueuePayload>(await req.text());
-        const result = await handler(body, { attempt, queueName, messageId });
-        if (result && typeof result.timeoutSeconds === 'number') {
+        const result = await handler(body, {
+          attempt,
+          deliveryCount,
+          ...(createdAt && { createdAt }),
+          invocationStartedAt,
+          queueName,
+          messageId,
+        });
+        if (
+          typeof result === 'object' &&
+          result !== null &&
+          'timeoutSeconds' in result &&
+          typeof result.timeoutSeconds === 'number'
+        ) {
           return Response.json({ timeoutSeconds: result.timeoutSeconds }, { status: 503 });
         }
         return Response.json({ ok: true });
@@ -390,20 +463,44 @@ export function createQueue(
           continue;
         }
 
+        let deliveries = envelope.deliveries ?? 0;
         try {
           const baseUrl = resolveBaseUrl(config);
           const url = createWorkflowUrl(baseUrl, { type: 'flow' });
-          const response = await fetch(url, {
-            method: 'POST',
-            headers: {
-              'content-type': 'application/json',
-              'x-vqs-queue-name': envelope.queueName,
-              'x-vqs-message-id': envelope.messageId,
-              'x-vqs-message-attempt': String(envelope.attempt),
-            },
-            body: stringifyWithUint8Array(envelope.message),
-            signal: AbortSignal.timeout(httpTimeoutMs),
-          });
+          let sentKey = await authKey.get();
+          const send = () => {
+            deliveries++;
+            return fetch(url, {
+              method: 'POST',
+              headers: {
+                ...envelope.headers,
+                'content-type': 'application/json',
+                [QUEUE_AUTH_HEADER]: sentKey,
+                'x-vqs-queue-name': envelope.queueName,
+                'x-vqs-message-id': envelope.messageId,
+                'x-vqs-message-attempt': String(envelope.attempt),
+                'x-vqs-message-delivery-count': String(deliveries),
+                ...(envelope.createdAt && { 'x-vqs-message-created-at': envelope.createdAt }),
+              },
+              body: stringifyWithUint8Array(envelope.message),
+              signal: AbortSignal.timeout(httpTimeoutMs),
+            });
+          };
+
+          let response = await send();
+          // Another process may have written a new key (e.g. after a Redis
+          // flush): retry at once with it, without counting a refusal.
+          for (
+            let rotations = 0;
+            isQueueAuthRefusal(response) && rotations < MAX_UNCOUNTED_KEY_ROTATIONS;
+            rotations++
+          ) {
+            const reloaded = await authKey.reload(true);
+            if (reloaded === undefined || reloaded === sentKey) break;
+            await response.body?.cancel();
+            sentKey = reloaded;
+            response = await send();
+          }
 
           if (response.ok) {
             // Success: ack and release the idempotency reservation so the
@@ -413,6 +510,31 @@ export function createQueue(
           }
 
           const text = await response.text();
+
+          // A refused delivery touched no run, so it is safe to retry; give
+          // it up after a few refusals rather than retrying for hours.
+          if (isQueueAuthRefusal(response)) {
+            const authRefusals = (envelope.authRefusals ?? 0) + 1;
+            if (authRefusals < MAX_QUEUE_AUTH_REFUSALS) {
+              const next: MessageEnvelope = { ...envelope, deliveries, authRefusals };
+              await defer(
+                workerRedis,
+                processingKey,
+                item,
+                stringifyWithUint8Array(next),
+                Date.now() + computeBackoffMs(authRefusals, config),
+              );
+            } else {
+              logAuthRefusal((refusedSinceLastLog) =>
+                console.error(
+                  `[world-redis worker] dropping ${envelope.messageId}: the app refused it as unauthenticated ${authRefusals} times. Every sender and the app must share the Redis key ${prefix}queue-auth-key.`,
+                  { refusedSinceLastLog },
+                ),
+              );
+              await ack(workerRedis, processingKey, item, envelope);
+            }
+            continue;
+          }
 
           // 503 + { timeoutSeconds }: soft retry. Park in the delayed zset
           // (durable across restarts) without incrementing attempt.
@@ -424,12 +546,19 @@ export function createQueue(
               parsed = null;
             }
             if (
-              parsed &&
               typeof parsed === 'object' &&
-              typeof (parsed as { timeoutSeconds?: unknown }).timeoutSeconds === 'number'
+              parsed !== null &&
+              'timeoutSeconds' in parsed &&
+              typeof parsed.timeoutSeconds === 'number'
             ) {
-              const timeoutMs = (parsed as { timeoutSeconds: number }).timeoutSeconds * 1000;
-              await defer(workerRedis, processingKey, item, item, Date.now() + timeoutMs);
+              const next: MessageEnvelope = { ...envelope, deliveries };
+              await defer(
+                workerRedis,
+                processingKey,
+                item,
+                stringifyWithUint8Array(next),
+                Date.now() + parsed.timeoutSeconds * 1000,
+              );
               continue;
             }
           }
@@ -439,7 +568,7 @@ export function createQueue(
           if (envelope.attempt < maxAttempts) {
             const nextAttempt = envelope.attempt + 1;
             const backoffMs = computeBackoffMs(nextAttempt, config);
-            const next: MessageEnvelope = { ...envelope, attempt: nextAttempt };
+            const next: MessageEnvelope = { ...envelope, attempt: nextAttempt, deliveries };
             await defer(
               workerRedis,
               processingKey,
@@ -462,7 +591,7 @@ export function createQueue(
             if (envelope.attempt < maxAttempts) {
               const nextAttempt = envelope.attempt + 1;
               const backoffMs = computeBackoffMs(nextAttempt, config);
-              const next: MessageEnvelope = { ...envelope, attempt: nextAttempt };
+              const next: MessageEnvelope = { ...envelope, attempt: nextAttempt, deliveries };
               await defer(
                 workerRedis,
                 processingKey,
@@ -584,6 +713,7 @@ export function createQueue(
   }
 
   return {
+    queueAuthMode: 'loopback' as const,
     createQueueHandler,
     getDeploymentId,
     queue,
@@ -601,6 +731,7 @@ export function createQueue(
     async stop() {
       if (stopped) return;
       stopped = true;
+      setQueueAuthKeySource(authSourceId, undefined);
       abort.abort();
       // Interrupt blocked BLMOVE calls so worker loops can observe `stopped`.
       for (const client of workerClients) {
