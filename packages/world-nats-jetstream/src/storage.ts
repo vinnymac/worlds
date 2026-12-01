@@ -76,6 +76,8 @@ import { parse, stringify } from '@fantasticfour/shared';
 import { compact, debug } from './util.js';
 
 interface NatsStorageConfig {
+  recoverRun?(runId: string): Promise<unknown>;
+  recoverToken?(token: string): Promise<void>;
   getJetStream: () => Promise<JetStreamClient>;
   keyPrefix: string;
   purgeStreams?(runId: string): Promise<void>;
@@ -309,11 +311,12 @@ class LostProjectionSlot extends Error {}
 
 type Projection =
   | { target: 'run'; previousStatus: string }
-  | { target: 'step' | 'wait' | 'delivery' | 'attributes' }
+  | { target: 'step' | 'wait' | 'delivery' | 'attributes' | 'creation' }
   | { target: 'hook'; token: string; hookRevision: number; tokenRevision?: number };
 
 export interface StoredEventShape {
   projection?: Projection;
+  hookClaim?: string;
   eventType: string;
   runId: string;
   eventId: string;
@@ -367,6 +370,7 @@ async function readRetainedRun(config: NatsStorageConfig, runs: KV, entry: KvEnt
 }
 
 async function purgeData(config: NatsStorageConfig, runId: string): Promise<DeleteRunDataResult> {
+  await config.recoverRun?.(runId);
   const js = await config.getJetStream();
   const kv = new Kvm(js);
   const runs = await kv.open(config.keyPrefix + 'runs');
@@ -425,7 +429,7 @@ async function purgeData(config: NatsStorageConfig, runId: string): Promise<Dele
           if (hook && hook.operation !== 'PUT')
             await hooks.purge(row.correlationId, { previousSeq: hook.revision });
         }
-        for (const field of ['input', 'output', 'error', 'eventData', 'projection'])
+        for (const field of ['input', 'output', 'error', 'eventData', 'projection', 'hookClaim'])
           delete row[field];
         try {
           await replace(entry, { ...row, payloadsPurged: true });
@@ -541,6 +545,7 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
 
   const get = (async (id: string, params?: GetWorkflowRunParams) => {
     await initBuckets();
+    await config.recoverRun?.(id);
     const entry = await getLiveEntry(runsBucket, id);
     if (!entry) {
       // Core matches this by name (WorkflowRunNotFoundError.is) to drive
@@ -1045,7 +1050,10 @@ export async function ensureCreationEvent(
 /**
  * Create storage for workflow events using JetStream KV Store
  */
-export function createEventsStorage(config: NatsStorageConfig): Storage['events'] {
+export function createEventsStorage(config: NatsStorageConfig): Storage['events'] & {
+  recoverRun(runId: string): Promise<number>;
+  recoverToken(token: string): Promise<void>;
+} {
   const { getJetStream, keyPrefix } = config;
   const ulid = monotonicFactory();
   const maxEventsPerRun = resolveMaxEventsPerRun(config.maxEventsPerRun);
@@ -1392,11 +1400,127 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     }
   }
 
+  async function persistCreation(event: Event, ticket?: string) {
+    const { runId, createdAt, specVersion } = event;
+    // An old helper may resume after a delete. A tombstone still owns the
+    // initial revision, so replay never resurrects the entity.
+    async function insert(bucket: KV, key: string, value: object) {
+      if (await bucket.get(key)) return;
+      try {
+        await bucket.put(key, stringify(value), { previousSeq: 0 });
+      } catch (error) {
+        if (!isWrongLastSequence(error)) throw error;
+      }
+    }
+    const common = { runId, createdAt, updatedAt: createdAt, specVersion };
+    switch (event.eventType) {
+      case 'run_created': {
+        const {
+          deploymentId,
+          workflowName,
+          input,
+          executionContext,
+          attributes,
+          dynamicWorkflowCode,
+          startHook,
+          encryptionPublicKey,
+        } = event.eventData;
+        await insert(runsBucket, runId, {
+          ...common,
+          deploymentId,
+          workflowName,
+          input,
+          executionContext,
+          attributes: attributes ?? {},
+          dynamicWorkflowCode,
+          startHook,
+          encryptionPublicKey,
+          status: 'pending',
+        });
+        const current = await getLiveEntry(runsBucket, runId);
+        if (current) await indexRunStatus(runId, parse<WorkflowRun>(current.string()).status);
+        break;
+      }
+      case 'step_created': {
+        const { stepName, input } = event.eventData;
+        await insert(stepsBucket, runId + '.' + event.correlationId, {
+          ...common,
+          stepName,
+          input,
+          stepId: event.correlationId,
+          attempt: 0,
+          status: 'pending',
+        });
+        await indexStep(runId, event.correlationId);
+        break;
+      }
+      case 'hook_created': {
+        const row = await getLiveEntry(runsBucket, runId);
+        if (!row) throw new WorkflowRunNotFoundError(runId);
+        const owner = parse<WorkflowRun>(row.string());
+        const { token, metadata, isSystem, isWebhook, tokenRetentionUntil } = event.eventData;
+        await insert(hooksBucket, event.correlationId, {
+          runId,
+          createdAt,
+          specVersion,
+          token,
+          metadata,
+          isSystem,
+          isWebhook,
+          tokenRetentionUntil,
+          hookId: event.correlationId,
+          ownerId: '',
+          projectId: '',
+          environment: '',
+          resumeContext: {
+            deploymentId: owner.deploymentId,
+            workflowName: owner.workflowName,
+            runSpecVersion: owner.specVersion,
+            encryptionPublicKey: owner.encryptionPublicKey,
+            nodeVersion: owner.executionContext?.nodeVersion,
+            workflowCoreVersion: owner.executionContext?.workflowCoreVersion,
+            traceCarrier: owner.executionContext?.traceCarrier,
+          },
+        });
+        await indexHook(runId, event.correlationId);
+        const tokenEntry = await getLiveEntry(hooksTokenBucket, token);
+        if (
+          tokenEntry?.string().startsWith('!') &&
+          parse<StoredEventShape>(tokenEntry.string().slice(1)).hookClaim === ticket
+        ) {
+          try {
+            await hooksTokenBucket.update(token, event.correlationId, tokenEntry.revision);
+          } catch (error) {
+            if (!isWrongLastSequence(error)) throw error;
+          }
+        }
+        break;
+      }
+      case 'wait_created':
+        await insert(waitsBucket, runId + '.' + event.correlationId, {
+          ...common,
+          waitId: runId + '-' + event.correlationId,
+          resumeAt: event.eventData.resumeAt,
+          status: 'waiting',
+        });
+        break;
+      default:
+        throw new Error('Unexpected creation event ' + event.eventType);
+    }
+    const suffix = event.eventType === 'run_created' ? '__run__' : event.correlationId;
+    await tryCreate(
+      creationClaimsBucket,
+      runId + '.' + suffix + '.' + event.eventType,
+      event.eventId,
+    );
+  }
+
   async function applyProjection(stored: StoredEventShape, slot: number) {
     const projection = stored.projection;
     if (!projection) return;
     const { runId, correlationId } = stored;
     const event = EventSchema.parse(stored);
+    if (projection.target === 'creation') return persistCreation(event, stored.hookClaim);
     if (projection.target === 'delivery') return;
     if (projection.target === 'wait') {
       if (!correlationId) throw new Error('Missing wait id');
@@ -1497,6 +1621,72 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     }
   }
 
+  async function createCreation(body: Omit<StoredEventShape, 'eventId'>, slot: number) {
+    const claim =
+      (body.eventType === 'run_created' ? '__run__' : body.correlationId) + '.' + body.eventType;
+    const recorded = await getLiveEntry(creationClaimsBucket, body.runId + '.' + claim);
+    if (recorded) {
+      if (recorded.string() !== CLAIM_PENDING && recorded.string() !== CLAIM_HEALING)
+        throw new EntityConflictError('Entity already created');
+      // Complete claims retained from versions that wrote the entity first.
+      const outcome = await ensureCreation(body.runId, claim, {
+        ...body,
+        projection: { target: 'creation' },
+      });
+      if (outcome.type === 'exists') throw new EntityConflictError('Entity already created');
+      await recover(body.runId);
+      return EventSchema.parse(outcome.event);
+    }
+    const eventId = slotToEventId(slot);
+    const stored = { ...body, eventId, projection: { target: 'creation' } };
+    const event = EventSchema.parse(stored);
+    await readEventCount(logBuckets(), body.runId);
+    if (!(await tryCreate(eventsBucket, eventKey(body.runId, eventId), stringify(stored))))
+      throw new LostProjectionSlot();
+    await advanceEventCount(logBuckets(), body.runId, slot);
+    await recover(body.runId);
+    return event;
+  }
+
+  // A reservation names a single immutable slot. An occupied slot either
+  // contains this ticket or permanently rules it out.
+  async function finishHookClaim(token: string, record: KvEntry) {
+    const stored = parse<StoredEventShape>(record.string().slice(1));
+    const slot = eventIdToSlot(stored.eventId);
+    const event = EventSchema.parse(stored);
+    if (
+      slot === null ||
+      !stored.hookClaim ||
+      event.eventType !== 'hook_created' ||
+      event.eventData.token !== token
+    )
+      throw new Error('Invalid pending hook claim');
+    const key = eventKey(stored.runId, stored.eventId);
+    try {
+      await eventsBucket.put(key, stringify(stored), { previousSeq: 0 });
+    } catch (error) {
+      if (!isWrongLastSequence(error)) throw error;
+      const winner = await getLiveEntry(eventsBucket, key);
+      if (!winner || parse<StoredEventShape>(winner.string()).hookClaim !== stored.hookClaim) {
+        try {
+          await hooksTokenBucket.delete(token, { previousSeq: record.revision });
+        } catch (releaseError) {
+          if (!isWrongLastSequence(releaseError)) throw releaseError;
+        }
+        return false;
+      }
+    }
+    await advanceEventCount(logBuckets(), stored.runId, slot);
+    await recover(stored.runId);
+    return true;
+  }
+
+  async function recoverToken(token: string) {
+    await initBuckets();
+    const record = await getLiveEntry(hooksTokenBucket, token);
+    if (record?.string().startsWith('!')) await finishHookClaim(token, record);
+  }
+
   async function createImpl(
     runId: string | null,
     data: CreateEventRequest | RunCreatedEventRequest,
@@ -1534,7 +1724,6 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
 
     let run: WorkflowRun | undefined;
     let step: Step | undefined;
-    let hook: Hook | undefined;
     let wait: Wait | undefined;
     // Set when a lazy step_started atomically created its step: the runtime's
     // exactly-once inline-execution ownership signal.
@@ -1584,25 +1773,6 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           Object.entries(runInputData.attributes ?? {}).map(([key, value]) => ({ key, value })),
           { allowReservedAttributes: runInputData.allowReservedAttributes === true },
         );
-        const newRun = {
-          runId: effectiveRunId,
-          deploymentId: runInputData.deploymentId,
-          workflowName: runInputData.workflowName,
-          specVersion: effectiveSpecVersion,
-          input: runInputData.input,
-          executionContext: runInputData.executionContext,
-          status: 'pending' as const,
-          output: undefined,
-          error: undefined,
-          completedAt: undefined,
-          startedAt: undefined,
-          attributes: runInputData.attributes ?? {},
-          dynamicWorkflowCode: runInputData.dynamicWorkflowCode,
-          startHook: runInputData.startHook,
-          encryptionPublicKey: runInputData.encryptionPublicKey,
-          createdAt: now,
-          updatedAt: now,
-        };
         const runCreatedBody: Omit<StoredEventShape, 'eventId'> = {
           eventType: 'run_created',
           eventData: {
@@ -1620,34 +1790,12 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
           createdAt: now,
           specVersion: effectiveSpecVersion,
         };
-        // Atomically create the run so only the first writer wins. This
-        // prevents a TOCTOU race where a concurrent run_created from
-        // start() (which runs in parallel with the queue publish) could
-        // overwrite a run that was already transitioned to 'running'.
-        const created = await tryCreate(runsBucket, effectiveRunId, stringify(newRun));
-        if (created) {
-          await indexRunStatus(effectiveRunId, 'pending');
-          // The synthetic run_created lands before the run_started appended
-          // below, so it takes the earlier slot and replays first. The claim
-          // makes it exactly-once against a concurrent run_created writer.
-          await ensureCreation(effectiveRunId, `__run__.run_created`, runCreatedBody);
-          nextSlot = await recover(effectiveRunId);
-          currentRun = { status: 'pending', specVersion: effectiveSpecVersion };
-        } else {
-          // Run already exists (concurrent run_created won the race):
-          // re-read so downstream logic sees the real state.
-          const existing = await getLiveEntry(runsBucket, effectiveRunId);
-          if (existing) {
-            const existingData = kvValueToString(existing.value);
-            const parsed = parse<WorkflowRun>(existingData);
-            currentRun = { status: parsed.status, specVersion: parsed.specVersion };
-          }
-          // Heal a run_created writer that crashed between its entity create
-          // and its event append: the claim protocol keeps this exactly-once.
-          if ((await readEventCount(logBuckets(), effectiveRunId)) === 0) {
-            await ensureCreation(effectiveRunId, `__run__.run_created`, runCreatedBody);
-          }
-        }
+        await createCreation(runCreatedBody, nextSlot);
+        nextSlot = await recover(effectiveRunId);
+        const existing = await getLiveEntry(runsBucket, effectiveRunId);
+        if (!existing) throw new WorkflowRunNotFoundError(effectiveRunId);
+        const parsed = parse<WorkflowRun>(existing.string());
+        currentRun = { status: parsed.status, specVersion: parsed.specVersion };
       }
     }
 
@@ -1826,305 +1974,125 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     }
 
     // ============================================================
-    // Entity creation events: the entity is created with an atomic KV
-    // create() and the creation event is gated by the claims bucket, so
-    // duplicates reject with EntityConflictError (which the runtime treats
-    // as benign) instead of appending a second creation event.
-    // ============================================================
-
-    if (data.eventType === 'run_created') {
-      const eventData = data.eventData;
-      validateAttributeChanges(
-        Object.entries(eventData.attributes ?? {}).map(([key, value]) => ({ key, value })),
-        { allowReservedAttributes: eventData.allowReservedAttributes === true },
+    if (
+      data.eventType === 'run_created' ||
+      data.eventType === 'step_created' ||
+      data.eventType === 'wait_created'
+    ) {
+      if (data.eventType === 'run_created') {
+        validateAttributeChanges(
+          Object.entries(data.eventData.attributes ?? {}).map(([key, value]) => ({ key, value })),
+          {
+            allowReservedAttributes: data.eventData.allowReservedAttributes === true,
+          },
+        );
+        if (await getLiveEntry(runsBucket, effectiveRunId))
+          throw new EntityConflictError('Workflow run already exists');
+      }
+      const event = await createCreation(
+        { ...data, runId: effectiveRunId, specVersion: effectiveSpecVersion, createdAt: now },
+        nextSlot,
       );
-
-      const newRun = {
-        runId: effectiveRunId,
-        deploymentId: eventData.deploymentId,
-        workflowName: eventData.workflowName,
-        specVersion: effectiveSpecVersion,
-        input: eventData.input,
-        executionContext: eventData.executionContext,
-        status: 'pending' as const,
-        output: undefined,
-        error: undefined,
-        completedAt: undefined,
-        startedAt: undefined,
-        attributes: eventData.attributes ?? {},
-        dynamicWorkflowCode: eventData.dynamicWorkflowCode,
-        startHook: eventData.startHook,
-        encryptionPublicKey: eventData.encryptionPublicKey,
-        createdAt: now,
-        updatedAt: now,
-      };
-
-      // Atomically create the run so only the first writer wins. A duplicate
-      // run_created always rejects: core treats this 409 as benign on its
-      // concurrent-create path ("the run already exists").
-      const created = await tryCreate(runsBucket, effectiveRunId, stringify(newRun));
-      if (!created) {
-        throw new EntityConflictError(`Workflow run "${effectiveRunId}" already exists`);
+      const result = { event: resolveEvent(event, resolveData) };
+      if (data.eventType === 'run_created') {
+        const row = await getLiveEntry(runsBucket, effectiveRunId);
+        if (!row) throw new WorkflowRunNotFoundError(effectiveRunId);
+        return {
+          ...result,
+          run: WorkflowRunSchema.parse(compact(parse<object>(row.string()))),
+          maxEvents: maxEventsPerRun,
+        };
       }
-      await indexRunStatus(effectiveRunId, 'pending');
-      run = WorkflowRunSchema.parse(compact(newRun));
-
-      const outcome = await ensureCreation(effectiveRunId, `__run__.run_created`, {
-        ...data,
-        runId: effectiveRunId,
-        createdAt: now,
-        specVersion: effectiveSpecVersion,
-      });
-      // 'exists' here means the resilient-start bootstrap healed the event
-      // between our entity create and our claim; read it back from slot 1.
-      const storedEvent =
-        outcome.type !== 'exists'
-          ? outcome.event
-          : await (async () => {
-              const entry = await getLiveEntry(
-                eventsBucket,
-                eventKey(effectiveRunId, slotToEventId(FIRST_EVENT_SLOT)),
-              );
-              if (!entry) {
-                throw new WorkflowWorldError(
-                  `run_created event for "${effectiveRunId}" could not be read back`,
-                  { status: 500 },
-                );
-              }
-              return parse<StoredEventShape>(kvValueToString(entry.value));
-            })();
-      const parsed = EventSchema.parse(storedEvent);
-      return {
-        event: resolveEvent(parsed, resolveData),
-        run,
-        maxEvents: maxEventsPerRun,
-      };
-    }
-
-    if (data.eventType === 'step_created') {
-      const eventData = data.eventData;
-
-      const newStep = {
-        runId: effectiveRunId,
-        stepId: data.correlationId,
-        stepName: eventData.stepName,
-        input: eventData.input,
-        status: 'pending' as const,
-        attempt: 0,
-        specVersion: effectiveSpecVersion,
-        createdAt: now,
-        updatedAt: now,
-      };
-
-      const stepKey = `${effectiveRunId}.${data.correlationId}`;
-      const created = await tryCreate(stepsBucket, stepKey, stringify(newStep));
-      const outcome = await ensureCreation(effectiveRunId, `${data.correlationId}.step_created`, {
-        ...data,
-        runId: effectiveRunId,
-        createdAt: now,
-        specVersion: effectiveSpecVersion,
-      });
-      if (outcome.type === 'exists') {
-        throw new EntityConflictError(`Step "${data.correlationId}" already exists`);
-      }
-      if (created) {
-        await indexStep(effectiveRunId, data.correlationId);
-        step = StepSchema.parse(compact(newStep));
-      } else {
-        // Crash orphan (entity written, event write lost): reuse the
-        // existing entity; the claim elected us to complete the event.
-        const existing = await getLiveEntry(stepsBucket, stepKey);
-        if (!existing) {
-          throw new WorkflowWorldError(
-            `Step "${data.correlationId}" could not be created or read back`,
-            { status: 500 },
-          );
-        }
-        step = StepSchema.parse(compact(parse<Step>(kvValueToString(existing.value))));
-      }
-      const parsed = EventSchema.parse(outcome.event);
-      return { event: resolveEvent(parsed, resolveData), step };
+      const bucket = data.eventType === 'step_created' ? stepsBucket : waitsBucket;
+      const row = await getLiveEntry(bucket, effectiveRunId + '.' + data.correlationId);
+      if (!row) throw new EntityConflictError('Created entity has been removed');
+      const entity = compact(parse<object>(row.string()));
+      return data.eventType === 'step_created'
+        ? { ...result, step: StepSchema.parse(entity) }
+        : { ...result, wait: WaitSchema.parse(entity) };
     }
 
     if (data.eventType === 'hook_created') {
       const eventData = data.eventData;
       const hookId = data.correlationId;
 
-      // Token-first arbitration. The by-token entry is claimed with an
-      // atomic create(); a plain put() would let the second of two
-      // concurrent deliveries silently overwrite the first holder. A
-      // delivery that finds the token taken classifies the holder:
-      //   - same (runId, hookId)  -> duplicate/orphan, arbitrated below
-      //   - different holder      -> hook_conflict event
-      //   - holder entity missing -> our own partial write resumes, a
-      //     foreign dangling token (crash during cleanup) heals + retries
-      let tokenOutcome: 'claimed' | 'same-hook' | { conflictingRunId: string } | null = null;
-      let existingHook: Hook | null = null;
-      for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS && tokenOutcome === null; attempt++) {
-        const tokenEntry = await getLiveEntry(hooksTokenBucket, eventData.token);
-        if (!tokenEntry) {
-          if (await tryCreate(hooksTokenBucket, eventData.token, hookId)) {
-            tokenOutcome = 'claimed';
-          }
-          // Lost the race: loop and re-read the new holder.
-          continue;
-        }
-        const holderHookId = kvValueToString(tokenEntry.value);
-        const holderEntry = await getLiveEntry(hooksBucket, holderHookId);
-        if (!holderEntry) {
-          if (holderHookId === hookId) {
-            // Our own hookId holds the token but its entity write was
-            // lost: resume the partial create.
-            tokenOutcome = 'claimed';
-          } else {
-            // The winning create may still be writing its hook entity.
-            await delay(CLAIM_POLL_INTERVAL_MS);
-          }
-          continue;
-        }
-        existingHook = parse<Hook>(kvValueToString(holderEntry.value));
-        tokenOutcome =
-          existingHook.runId === effectiveRunId && existingHook.hookId === hookId
-            ? 'same-hook'
-            : { conflictingRunId: existingHook.runId };
+      if (!currentRun) throw new WorkflowRunNotFoundError(effectiveRunId);
+      const token = eventData.token;
+      const claim = effectiveRunId + '.' + hookId + '.hook_created';
+      const claimed = await getLiveEntry(creationClaimsBucket, claim);
+      if (claimed && claimed.string() !== CLAIM_PENDING && claimed.string() !== CLAIM_HEALING)
+        throw new EntityConflictError('Hook already created');
+      const record = await getLiveEntry(hooksTokenBucket, token);
+      if (record?.string().startsWith('!')) {
+        await finishHookClaim(token, record);
+        throw new LostProjectionSlot();
       }
-      if (tokenOutcome === null) {
-        throw new WorkflowWorldError(
-          `Concurrent hook_created for token did not settle after ${MAX_CAS_ATTEMPTS} attempts`,
-          { status: 409 },
-        );
-      }
-
-      if (typeof tokenOutcome === 'object') {
-        // Cross-run / cross-hook conflict: a different (runId, hookId)
-        // holds this token. Record a hook_conflict event (with the
-        // conflicting holder) so the workflow fails gracefully when the
-        // hook is awaited, instead of throwing here. The rightful owner's
-        // token mapping is left untouched.
-        const conflictEvent = await appendEvent({
-          eventType: 'hook_conflict',
-          correlationId: data.correlationId,
-          eventData: {
-            token: eventData.token,
-            conflictingRunId: tokenOutcome.conflictingRunId,
-          },
-          runId: effectiveRunId,
-          createdAt: now,
-          specVersion: effectiveSpecVersion,
-        });
-
-        const parsedConflict = EventSchema.parse(conflictEvent);
-        return {
-          event: resolveEvent(parsedConflict, resolveData),
-          hook: undefined,
-        };
-      }
-
-      if (tokenOutcome === 'same-hook') {
-        // The *same* (runId, hookId) already holds this token: a replayed
-        // hook_created, or an orphan from a crash between the entity and
-        // event writes. The claims bucket arbitrates: a true duplicate
-        // throws EntityConflictError (so the runtime's replay catch path
-        // swallows it), an orphan is healed by the claim winner.
-        const outcome = await ensureCreation(effectiveRunId, `${hookId}.hook_created`, {
-          ...data,
-          runId: effectiveRunId,
-          createdAt: now,
-          specVersion: effectiveSpecVersion,
-        });
-        if (outcome.type === 'exists') {
-          throw new EntityConflictError(`Hook "${hookId}" already created`);
-        }
-        hook = HookSchema.parse(compact(existingHook!));
-        const parsed = EventSchema.parse(outcome.event);
-        return { event: resolveEvent(parsed, resolveData), hook };
-      }
-
-      const runEntry = await getLiveEntry(runsBucket, effectiveRunId);
-      if (!runEntry) throw new WorkflowRunNotFoundError(effectiveRunId);
-      const ownerRun = parse<WorkflowRun>(runEntry.string());
-      const newHook = HookSchema.parse(
-        compact({
-          runId: effectiveRunId,
-          hookId,
-          token: eventData.token,
-          ownerId: '',
-          projectId: '',
-          environment: '',
-          metadata: eventData.metadata,
-          resumeContext: {
-            deploymentId: ownerRun.deploymentId,
-            workflowName: ownerRun.workflowName,
-            runSpecVersion: ownerRun.specVersion,
-            encryptionPublicKey: ownerRun.encryptionPublicKey,
-            nodeVersion: ownerRun.executionContext?.nodeVersion,
-            workflowCoreVersion: ownerRun.executionContext?.workflowCoreVersion,
-            traceCarrier: ownerRun.executionContext?.traceCarrier,
-          },
-          specVersion: effectiveSpecVersion,
-          createdAt: now,
-          ...(eventData.isWebhook !== undefined ? { isWebhook: eventData.isWebhook } : {}),
-          ...(eventData.isSystem !== undefined ? { isSystem: eventData.isSystem } : {}),
-        }),
-      );
-
-      await hooksBucket.put(hookId, stringify(newHook));
-      await indexHook(effectiveRunId, hookId);
-      const outcome = await ensureCreation(effectiveRunId, `${hookId}.hook_created`, {
+      const body = {
         ...data,
         runId: effectiveRunId,
-        createdAt: now,
-        specVersion: effectiveSpecVersion,
-      });
-      if (outcome.type === 'exists') {
-        throw new EntityConflictError(`Hook "${hookId}" already created`);
-      }
-      hook = HookSchema.parse(compact(newHook));
-      const parsed = EventSchema.parse(outcome.event);
-      return { event: resolveEvent(parsed, resolveData), hook };
-    }
-
-    if (data.eventType === 'wait_created') {
-      const eventData = data.eventData;
-      const waitKey = `${effectiveRunId}.${data.correlationId}`;
-      const newWait = {
-        waitId: `${effectiveRunId}-${data.correlationId}`,
-        runId: effectiveRunId,
-        status: 'waiting' as const,
-        resumeAt: eventData.resumeAt,
         specVersion: effectiveSpecVersion,
         createdAt: now,
-        updatedAt: now,
       };
-      const created = await tryCreate(waitsBucket, waitKey, stringify(newWait));
-      const outcome = await ensureCreation(effectiveRunId, `${data.correlationId}.wait_created`, {
-        ...data,
-        runId: effectiveRunId,
-        createdAt: now,
-        specVersion: effectiveSpecVersion,
-      });
-      if (outcome.type === 'exists') {
-        throw new EntityConflictError(`Wait "${data.correlationId}" already exists`);
-      }
-      if (created) {
-        wait = WaitSchema.parse(compact(newWait));
-      } else {
-        // Crash orphan: reuse the existing entity; the claim elected us to
-        // complete the event write.
-        const existing = await getLiveEntry(waitsBucket, waitKey);
-        if (!existing) {
-          throw new WorkflowWorldError(
-            `Wait "${data.correlationId}" could not be created or read back`,
-            { status: 500 },
-          );
+      if (record) {
+        const holder = await getLiveEntry(hooksBucket, record.string());
+        if (holder) {
+          const existing = HookSchema.parse(compact(parse<object>(holder.string())));
+          if (existing.runId === effectiveRunId && existing.hookId === hookId) {
+            // Adopt an incomplete creation claim from an older writer.
+            const prior = await ensureCreation(effectiveRunId, hookId + '.hook_created', body);
+            if (prior.type === 'exists') throw new EntityConflictError('Hook already created');
+            return {
+              event: resolveEvent(EventSchema.parse(prior.event), resolveData),
+              hook: existing,
+            };
+          }
+          const stored = {
+            ...body,
+            eventId: slotToEventId(nextSlot),
+            eventType: 'hook_conflict',
+            eventData: { token, conflictingRunId: existing.runId },
+          };
+          if (
+            !(await tryCreate(
+              eventsBucket,
+              eventKey(effectiveRunId, stored.eventId),
+              stringify(stored),
+            ))
+          )
+            throw new LostProjectionSlot();
+          await advanceEventCount(logBuckets(), effectiveRunId, nextSlot);
+          return { event: resolveEvent(EventSchema.parse(stored), resolveData) };
         }
-        wait = WaitSchema.parse(compact(parse<Wait>(kvValueToString(existing.value))));
+        if (record.string() !== hookId)
+          throw new WorkflowWorldError('Legacy token owner has no hook', { status: 409 });
       }
-      const parsed = EventSchema.parse(outcome.event);
-      return { event: resolveEvent(parsed, resolveData), wait };
+      const stored: StoredEventShape = {
+        ...body,
+        eventId: slotToEventId(nextSlot),
+        hookClaim: ulid(),
+        projection: { target: 'creation' },
+      };
+      const encoded = '!' + stringify(stored);
+      try {
+        if (record) await hooksTokenBucket.update(token, encoded, record.revision);
+        else await hooksTokenBucket.create(token, encoded);
+      } catch (error) {
+        if (!isWrongLastSequence(error)) throw error;
+        throw new LostProjectionSlot();
+      }
+      const durable = await getLiveEntry(hooksTokenBucket, token);
+      if (durable?.string() === encoded) await finishHookClaim(token, durable);
+      const completed = await getLiveEntry(eventsBucket, eventKey(effectiveRunId, stored.eventId));
+      if (!completed || parse<StoredEventShape>(completed.string()).hookClaim !== stored.hookClaim)
+        throw new LostProjectionSlot();
+      const entity = await getLiveEntry(hooksBucket, hookId);
+      if (!entity) throw new HookNotFoundError(hookId);
+      const committedHook = HookSchema.parse(compact(parse<object>(entity.string())));
+      if (committedHook.runId !== effectiveRunId || committedHook.token !== token)
+        throw new EntityConflictError('Hook id belongs to another token');
+      return { event: resolveEvent(EventSchema.parse(stored), resolveData), hook: committedHook };
     }
 
-    // ============================================================
     if (data.eventType === 'run_started') {
       // Idempotency: if run is already past pending, this is a replay.
       // Return existing run state without creating a duplicate event.
@@ -2203,49 +2171,30 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     // ownership claim) plus a synthetic step_created event at the prior slot.
     if (data.eventType === 'step_started' && data.correlationId) {
       const stepId = data.correlationId;
-      const stepKey = `${effectiveRunId}.${stepId}`;
       if (!validatedStep && lazyStepStart) {
         const lazyData = data.eventData;
         if (!lazyData?.stepName || lazyData.input === undefined)
           throw new WorkflowWorldError('Lazy step start requires stepName and input', {
             status: 400,
           });
-        const newStep = {
-          runId: effectiveRunId,
-          stepId,
-          stepName: lazyData.stepName,
-          input: lazyData.input,
-          status: 'pending' as const,
-          attempt: 0,
-          specVersion: effectiveSpecVersion,
-          createdAt: now,
-          updatedAt: now,
-        };
-        const created = await tryCreate(stepsBucket, stepKey, stringify(newStep));
-        if (!created) {
-          // A concurrent handler won the create claim: the runtime maps this
-          // to `skipped`, so the loser never runs the step body.
-          throw new EntityConflictError(`Step "${stepId}" already created`);
-        }
-        await indexStep(effectiveRunId, stepId);
-        const outcome = await ensureCreation(effectiveRunId, `${stepId}.step_created`, {
-          eventType: 'step_created',
-          runId: effectiveRunId,
-          createdAt: now,
-          specVersion: effectiveSpecVersion,
-          correlationId: stepId,
-          eventData: {
-            stepName: lazyData.stepName,
-            input: lazyData.input,
-            workflowName: lazyData.workflowName,
-            inline: lazyData.inline,
+        const created = await createCreation(
+          {
+            eventType: 'step_created',
+            runId: effectiveRunId,
+            createdAt: now,
+            specVersion: effectiveSpecVersion,
+            correlationId: stepId,
+            eventData: {
+              stepName: lazyData.stepName,
+              input: lazyData.input,
+              workflowName: lazyData.workflowName,
+              inline: lazyData.inline,
+            },
           },
-        });
-        if (outcome.type === 'exists') {
-          throw new EntityConflictError(`Step "${stepId}" already created`);
-        }
+          nextSlot,
+        );
         stepCreatedLazily = true;
-        const slot = eventIdToSlot(outcome.event.eventId);
+        const slot = eventIdToSlot(created.eventId);
         if (slot === null) throw new Error('Invalid lazy step creation slot');
         nextSlot = slot + 1;
       }
@@ -2351,7 +2300,6 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
       event: resolveEvent(parsed, resolveData),
       run,
       step,
-      hook,
       wait,
       ...(stepCreatedLazily ? { stepCreated: true as const } : {}),
       // Server-owned per-run event ceiling; the runtime enforces it. Only
@@ -2489,6 +2437,11 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     return resolveEvent(parsed, params?.resolveData ?? 'all');
   }
   return {
+    recoverRun: async (runId) => {
+      await initBuckets();
+      return recover(runId);
+    },
+    recoverToken,
     create,
     get,
     subscribe(runId, afterSlot, onEvent, options) {
@@ -2616,6 +2569,7 @@ export function createStepsStorage(config: NatsStorageConfig): Storage['steps'] 
   return {
     get: (async (runId: string, stepId: string, params?: GetStepParams) => {
       await initBuckets();
+      await config.recoverRun?.(runId);
 
       const stepKey = `${runId}.${stepId}`;
       const entry = await getLiveEntry(stepsBucket, stepKey);
@@ -2728,6 +2682,7 @@ export function createHooksStorage(config: NatsStorageConfig): Storage['hooks'] 
 
     async getByToken(token: string, params?: GetHookParams): Promise<Hook> {
       await initBuckets();
+      await config.recoverToken?.(token);
       const entry = await getLiveEntry(hooksTokenBucket, token);
       if (!entry) {
         throw new HookNotFoundError(token);
@@ -2833,6 +2788,7 @@ export async function compactTerminalRuns(config: NatsStorageConfig): Promise<nu
   const eventCountsBucket = await new Kvm(jetstream).create(`${keyPrefix}event_counts`, {
     history: 1,
   });
+  const projections = await new Kvm(jetstream).create(keyPrefix + 'projections', { history: 1 });
   const creationClaimsBucket = await new Kvm(jetstream).create(`${keyPrefix}creation_claims`, {
     history: 1,
   });
@@ -2940,6 +2896,7 @@ export async function compactTerminalRuns(config: NatsStorageConfig): Promise<nu
           /* noop */
         }
 
+        await projections.purge(runId);
         await createSnapshotsStorage(config).delete(runId);
         // Delete the run itself and its index entry
         try {

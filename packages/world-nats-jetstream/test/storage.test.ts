@@ -546,6 +546,46 @@ describe('Storage (NATS JetStream integration)', () => {
       ).rejects.toMatchObject({ name: 'EntityConflictError' });
     });
 
+    it('completes an interrupted token reservation from a reader on a new connection', async () => {
+      const run = await createRun();
+      const token = 'ticket-' + run.runId;
+      const put = Bucket.prototype.put;
+      const fault = vi.spyOn(Bucket.prototype, 'put').mockImplementation(function (
+        this: Bucket,
+        ...args
+      ) {
+        if (this.bucket === 'test_events' && args[0].startsWith(run.runId))
+          throw new Error('writer interrupted');
+        return put.apply(this, args);
+      });
+      try {
+        await expect(
+          world.events.create(run.runId, {
+            eventType: 'hook_created',
+            correlationId: token,
+            eventData: { token, metadata: { owner: 'original' } },
+          }),
+        ).rejects.toThrow('writer interrupted');
+      } finally {
+        fault.mockRestore();
+      }
+      const reader = createWorld({ nats: natsUrl, keyPrefix: 'test_' });
+      try {
+        expect(await reader.hooks.getByToken(token)).toMatchObject({
+          runId: run.runId,
+          hookId: token,
+          metadata: { owner: 'original' },
+        });
+        expect(
+          (await reader.events.list({ runId: run.runId })).data.filter(
+            (e) => e.eventType === 'hook_created',
+          ),
+        ).toHaveLength(1);
+      } finally {
+        await reader.close();
+      }
+    });
+
     it.each(['run', 'step', 'hook'] as const)(
       'finishes a committed %s transition from a new connection',
       async (kind) => {
