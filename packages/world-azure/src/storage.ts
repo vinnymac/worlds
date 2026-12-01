@@ -2,6 +2,7 @@ import type { Container, JSONObject, OperationInput, SqlQuerySpec } from '@azure
 import { BulkOperationType } from '@azure/cosmos';
 import {
   EntityConflictError,
+  HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -58,6 +59,7 @@ import {
   purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   slotToEventId,
   stripEventDataRefs,
   validateAttributeChanges,
@@ -187,6 +189,18 @@ function filterData<T extends object>(
   return data;
 }
 
+/**
+ * A force claim in flight, owned by the token document. It holds everything
+ * needed to finish the takeover, so any process that meets it can apply the
+ * remaining steps: each step is idempotent and the token document is
+ * re-pointed last, behind its etag.
+ */
+interface TokenTransfer {
+  victim: { runId: string; hookId: string };
+  claimerHookDoc: CosmosDoc;
+  claimerEvent: EventBody;
+}
+
 type HookCreateResult = { hook?: Hook; conflictEventDoc?: CosmosDoc; eventDoc?: CosmosDoc };
 
 /** Dynamic workflow code lives on the run document, never in the event log. */
@@ -304,6 +318,7 @@ function deserializeHook(doc: Record<string, unknown>): Hook {
     metadata,
     isWebhook: data.isWebhook,
     isSystem: data.isSystem,
+    claimedFrom: data.claimedFrom,
   });
 }
 
@@ -1211,16 +1226,169 @@ export function createStorage(
     // Release the token claim, but only while it still points at this hook.
     const token = hookDoc.token;
     if (typeof token === 'string') {
-      const claim = await readHookTokenDoc(token);
-      if (claim && claim.runId === runId && claim.hookId === hookId) {
-        try {
-          await withCosmosRetry(() => hooksByTokenContainer.item(token, token).delete());
-        } catch (error: unknown) {
-          if (!isNotFoundError(error)) throw error;
-        }
-      }
+      await releaseTokenClaim(token, runId, hookId);
     }
     return { eventDoc };
+  }
+
+  /** Replace the token document behind its etag; false when another writer moved it. */
+  async function replaceTokenDoc(
+    doc: Record<string, unknown>,
+    etag: unknown,
+  ): Promise<{ replaced: boolean; etag?: string }> {
+    const token = doc.token as string;
+    try {
+      const { resource } = await withCosmosRetry(() =>
+        hooksByTokenContainer.item(token, token).replace(doc, {
+          accessCondition: { type: 'IfMatch', condition: String(etag) },
+        }),
+      );
+      return { replaced: true, etag: resource?._etag };
+    } catch (error: unknown) {
+      if (isPreconditionFailedError(error) || isNotFoundError(error)) return { replaced: false };
+      throw error;
+    }
+  }
+
+  /** Dispose the taken hook in its run's log, atomically with refusing later deliveries. */
+  async function disposeTransferVictim(transfer: TokenTransfer, token: string): Promise<void> {
+    const { runId, hookId } = transfer.victim;
+    const claimer = transfer.claimerHookDoc;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < MAX_TRANSITION_ATTEMPTS; attempt++) {
+      const hookDoc = await readRunPartitionDoc(runId, `hook:${runId}:${hookId}`);
+      if (!hookDoc) return;
+      const runDoc = await getRunDoc(runId);
+      try {
+        if (!runDoc || isTerminalWorkflowRunStatus(runDoc.status as string)) {
+          await withCosmosRetry(() => container.item(hookDoc.id as string, runId).delete());
+          return;
+        }
+        // The run document rides the batch behind its etag, so a delivery that
+        // read the run before this commit loses its own commit and re-reads.
+        await commitEventAtNextSlot(
+          {
+            runId,
+            eventType: 'hook_disposed',
+            correlationId: hookId,
+            eventData: encodeCbor({
+              token,
+              forceClaimedBy: { runId: claimer.runId, hookId: claimer.hookId },
+            }),
+            specVersion: (runDoc.specVersion as number | undefined) ?? SPEC_VERSION_CURRENT,
+            createdAt: new Date().toISOString(),
+          },
+          () => [
+            {
+              operationType: BulkOperationType.Replace,
+              id: runDoc.id as string,
+              ...(typeof runDoc._etag === 'string' && { ifMatch: runDoc._etag }),
+              resourceBody: toResourceBody(runDoc),
+            },
+            { operationType: BulkOperationType.Delete, id: hookDoc.id as string },
+          ],
+        );
+        return;
+      } catch (error: unknown) {
+        if (
+          isWrappedBatchError(error) ||
+          isPreconditionFailedError(error) ||
+          isNotFoundError(error)
+        ) {
+          lastError = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw lastError;
+  }
+
+  /** The claimer's hook document and hook_created event commit as one batch. */
+  async function createTransferClaimerHook(transfer: TokenTransfer): Promise<void> {
+    try {
+      await commitEventAtNextSlot(transfer.claimerEvent, () => [
+        {
+          operationType: BulkOperationType.Create,
+          resourceBody: toResourceBody(transfer.claimerHookDoc),
+        },
+      ]);
+    } catch (error: unknown) {
+      // A helper already committed the pair.
+      if (error instanceof BatchOperationError && error.index === 1 && error.code === 409) return;
+      throw error;
+    }
+  }
+
+  /**
+   * Finish a force claim recorded on a token document. Order: dispose the
+   * victim's hook, create the claimer's hook, re-point the token. Every step
+   * tolerates having been applied already, so a crash anywhere converges the
+   * next time any process touches the token.
+   */
+  async function completeTokenTransfer(claim: Record<string, unknown>): Promise<void> {
+    const transfer = claim.transfer as TokenTransfer | undefined;
+    if (!transfer) return;
+    const token = claim.token as string;
+    await disposeTransferVictim(transfer, token);
+    await createTransferClaimerHook(transfer);
+    const { id: _id, type: _type, ...fields } = transfer.claimerHookDoc;
+    await replaceTokenDoc({ id: token, ...fields }, claim._etag);
+  }
+
+  /** Release a hook's token claim, finishing a pending takeover instead of dropping it. */
+  async function releaseTokenClaim(token: string, runId: string, hookId: string): Promise<void> {
+    const claim = await readHookTokenDoc(token);
+    if (!claim) return;
+    if (claim.transfer) {
+      await completeTokenTransfer(claim);
+      return;
+    }
+    if (claim.runId !== runId || claim.hookId !== hookId) return;
+    try {
+      await withCosmosRetry(() => hooksByTokenContainer.item(token, token).delete());
+    } catch (error: unknown) {
+      if (!isNotFoundError(error)) throw error;
+    }
+  }
+
+  /** What a delivery to a hook missing from its run's log means. */
+  async function missingHookError(runId: string, hookId: string): Promise<Error> {
+    const { resources } = await withCosmosRetry(() =>
+      container.items
+        .query(
+          {
+            query:
+              'SELECT TOP 1 * FROM c WHERE c.type = "event" AND c.runId = @runId ' +
+              'AND c.correlationId = @hookId AND c.eventType = "hook_disposed"',
+            parameters: [
+              { name: '@runId', value: runId },
+              { name: '@hookId', value: hookId },
+            ],
+          },
+          { partitionKey: runId },
+        )
+        .fetchAll(),
+    );
+    const disposed = resources[0]
+      ? (decodeCbor(resources[0].eventData) as
+          | { token?: string; forceClaimedBy?: { runId?: string; hookId?: string } }
+          | undefined)
+      : undefined;
+    const by = disposed?.forceClaimedBy;
+    if (typeof disposed?.token !== 'string' || typeof by?.runId !== 'string') {
+      return new HookNotFoundError(hookId);
+    }
+    let owner = await readHookTokenDoc(disposed.token);
+    if (owner?.transfer) {
+      await completeTokenTransfer(owner);
+      owner = await readHookTokenDoc(disposed.token);
+    }
+    return new HookForceClaimedError(
+      disposed.token,
+      typeof owner?.runId === 'string' ? owner.runId : by.runId,
+      typeof owner?.hookId === 'string' ? owner.hookId : by.hookId,
+    );
   }
 
   /**
@@ -1238,6 +1406,29 @@ export function createStorage(
       }
       throw error;
     }
+  }
+
+  async function readHookCreatedEvent(
+    runId: string,
+    hookId: string,
+  ): Promise<CosmosDoc | undefined> {
+    const { resources } = await withCosmosRetry(() =>
+      container.items
+        .query<CosmosDoc>(
+          {
+            query:
+              'SELECT TOP 1 * FROM c WHERE c.type = "event" AND c.runId = @runId ' +
+              'AND c.correlationId = @hookId AND c.eventType = "hook_created"',
+            parameters: [
+              { name: '@runId', value: runId },
+              { name: '@hookId', value: hookId },
+            ],
+          },
+          { partitionKey: runId },
+        )
+        .fetchAll(),
+    );
+    return resources[0];
   }
 
   /**
@@ -1280,7 +1471,13 @@ export function createStorage(
   async function createHookFromEvent(
     runId: string,
     hookId: string,
-    data: { token: string; metadata?: unknown; isWebhook?: boolean; isSystem?: boolean },
+    data: {
+      token: string;
+      metadata?: unknown;
+      isWebhook?: boolean;
+      isSystem?: boolean;
+      force?: boolean;
+    },
     specVersion: number,
     body: EventBody,
   ): Promise<HookCreateResult> {
@@ -1322,6 +1519,16 @@ export function createStorage(
      * crash-orphaned partial write, or cross-run conflict.
      */
     async function handleClaimedToken(claim: Record<string, unknown>): Promise<HookCreateResult> {
+      if (++claimPasses > MAX_TRANSITION_ATTEMPTS) {
+        throw new WorkflowWorldError(`Hook token contention on "${data.token}"`, { status: 500 });
+      }
+      if (claim.transfer) {
+        await completeTokenTransfer(claim);
+        const settled = await readHookTokenDoc(data.token);
+        if (settled) return handleClaimedToken(settled);
+        const outcome = await claimToken();
+        return outcome ?? completeHookWrite();
+      }
       if (claim.runId === runId && claim.hookId === hookId) {
         if (await hasHookCreatedEvent(runId, hookId)) {
           // Real duplicate: the entity and its event are both committed.
@@ -1348,6 +1555,17 @@ export function createStorage(
         return completeHookWrite();
       }
 
+      let forceRefusedReason: string | undefined;
+      if (data.force === true) {
+        // A replayed create must not take the token back from a later claimer.
+        if (await hasHookCreatedEvent(runId, hookId)) {
+          throw new EntityConflictError(`Hook "${hookId}" already created`);
+        }
+        const taken = await forceTakeOver(claim);
+        if ('refused' in taken) forceRefusedReason = taken.refused;
+        else return taken.result;
+      }
+
       // Cross-run conflict: a different (runId, hookId) holds this token.
       // Store a hook_conflict event instead of throwing.
       const conflictEventDoc = await commitEventAtNextSlot({
@@ -1357,6 +1575,7 @@ export function createStorage(
         eventData: encodeCbor({
           token: data.token,
           conflictingRunId: claim.runId as string,
+          ...(forceRefusedReason !== undefined && { forceRefusedReason }),
         }),
         specVersion,
         createdAt: body.createdAt,
@@ -1365,6 +1584,67 @@ export function createStorage(
     }
 
     let reclaimed = false;
+    let claimPasses = 0;
+
+    /**
+     * `createHook({ experimental_force: true })`. The token document is the
+     * commit point: one etag-conditioned write records the transfer, and the
+     * rest is idempotent work any process can finish.
+     */
+    async function forceTakeOver(
+      claim: Record<string, unknown>,
+    ): Promise<{ result: HookCreateResult } | { refused: string }> {
+      const victimRunId = claim.runId as string;
+      const victimHookId = claim.hookId as string;
+      const victimRun = await getRunDoc(victimRunId);
+      const victimRunning =
+        victimRun !== undefined && !isTerminalWorkflowRunStatus(victimRun.status as string);
+      // A victim whose runtime cannot read a force-claim disposal would hang
+      // on it, so it is never taken from.
+      if (
+        victimRunning &&
+        ((victimRun.specVersion as number | undefined) ?? 0) <
+          SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM
+      ) {
+        return { refused: 'victim-spec-version' };
+      }
+      const claimedFrom = compact({
+        runId: victimRunId,
+        hookId: victimHookId,
+        ...(victimRunning && {
+          workflowName: victimRun.workflowName,
+          deploymentId: victimRun.deploymentId,
+          runSpecVersion: victimRun.specVersion,
+        }),
+      });
+      const claimerEvent: EventBody = {
+        ...body,
+        eventData: encodeCbor({
+          ...(decodeCbor(body.eventData) as Record<string, unknown>),
+          forceClaimedFrom: claimedFrom,
+        }),
+      };
+      const transfer: TokenTransfer = {
+        victim: { runId: victimRunId, hookId: victimHookId },
+        claimerHookDoc: { ...hookDoc, claimedFrom },
+        claimerEvent,
+      };
+      const { _rid, _self, _attachments, _ts, _etag, ...stored } = claim;
+      const recorded = await replaceTokenDoc({ ...stored, transfer }, _etag);
+      if (!recorded.replaced) {
+        // Someone moved the token first: classify it again.
+        const fresh = await readHookTokenDoc(data.token);
+        const outcome = fresh
+          ? await handleClaimedToken(fresh)
+          : ((await claimToken()) ?? (await completeHookWrite()));
+        return { result: outcome };
+      }
+      await completeTokenTransfer({ ...stored, transfer, _etag: recorded.etag });
+      const eventDoc = await readHookCreatedEvent(runId, hookId);
+      return {
+        result: { hook: deserializeHook(transfer.claimerHookDoc), ...(eventDoc && { eventDoc }) },
+      };
+    }
 
     async function releaseStaleClaim(claim: Record<string, unknown>): Promise<boolean> {
       const ownerRunId = claim.runId as string;
@@ -1492,13 +1772,7 @@ export function createStorage(
         }),
       );
       if (doc.type === 'hook' && doc.token) {
-        deleteOps.push(
-          withCosmosRetry(() => hooksByTokenContainer.item(doc.token, doc.token).delete()).catch(
-            () => {
-              // Token doc may already be deleted
-            },
-          ),
-        );
+        deleteOps.push(releaseTokenClaim(doc.token, runId, doc.hookId));
       }
     }
     await Promise.all(deleteOps);
@@ -2058,7 +2332,9 @@ export function createStorage(
         `hook:${effectiveRunId}:${correlationId}`,
       );
       if (!existingHookDoc) {
-        throw new HookNotFoundError(correlationId);
+        throw data.eventType === 'hook_received'
+          ? await missingHookError(effectiveRunId, correlationId)
+          : new HookNotFoundError(correlationId);
       }
     }
 
@@ -2082,6 +2358,7 @@ export function createStorage(
           metadata?: unknown;
           isWebhook?: boolean;
           isSystem?: boolean;
+          force?: boolean;
         };
 
         if (!correlationId) {
@@ -2311,6 +2588,14 @@ export function createStorage(
             throw new RunExpiredError(
               `Cannot deliver hook on run in terminal state "${doc.status}"`,
             );
+          }
+          // Read after the run document: a takeover commits behind that
+          // document's etag, so either this sees the disposal or the commit
+          // below loses to it.
+          if (
+            !(await readRunPartitionDoc(effectiveRunId, `hook:${effectiveRunId}:${correlationId}`))
+          ) {
+            throw await missingHookError(effectiveRunId, correlationId as string);
           }
           try {
             const resumeId = params?.resumeId;
@@ -2704,7 +2989,11 @@ export function createStorage(
       },
 
       async getByToken(token: string, params?: GetHookParams) {
-        const resource = await readHookTokenDoc(token);
+        let resource = await readHookTokenDoc(token);
+        if (resource?.transfer) {
+          await completeTokenTransfer(resource);
+          resource = await readHookTokenDoc(token);
+        }
 
         if (!resource) {
           throw new HookNotFoundError(token);

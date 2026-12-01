@@ -124,14 +124,23 @@ Declared capabilities:
 - `hookResumeDedup`: a `hook_received` carrying a `resumeId` commits at most
   once per `(runId, resumeId)`. A `resume:` document is created in the same
   transactional batch as the event, so a redelivery returns the first event.
+- `hookForceClaim`: the token claim and the run logs live in different containers,
+  so a force claim is a transfer record written onto the token document behind its
+  ETag. Any instance that meets a pending transfer finishes it: dispose the victim
+  hook (the `hook_disposed` event, the victim run document's ETag and the hook
+  delete share one batch, so a racing `hook_received` is ordered before it or
+  refused), create the claimer's hook, then re-point the token. Each step is
+  idempotent, so a crash at any point converges. A refused delivery surfaces
+  `HookForceClaimedError`. Under contention a delivery can still exhaust its
+  retries on the victim run document and surface the batch error; it was not
+  accepted and is safe to retry.
 
 Not declared:
 
-| Capability                         | Why                                                                                                                                                                        |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `hookForceClaim`                   | The token claim (`hooks_by_token`) and the run log (`workflow_runs`) sit in different containers, and one Cosmos batch cannot span them, so the takeover cannot be atomic. |
-| `hookRetention`, `atomicStartHook` | Not implemented.                                                                                                                                                           |
-| `inBandFence`, `rateLimits`        | Spec 9 and 10 are not implemented.                                                                                                                                         |
+| Capability                         | Why                                |
+| ---------------------------------- | ---------------------------------- |
+| `hookRetention`, `atomicStartHook` | Not implemented.                   |
+| `inBandFence`, `rateLimits`        | Spec 9 and 10 are not implemented. |
 
 ### Queue authentication
 
