@@ -1,3 +1,4 @@
+import { deleteSnapshot, loadSnapshot, saveSnapshot } from './snapshots.js';
 import { tokenCoordinator, type HookPointer } from './token.js';
 import type { CloudflareStorageConfig } from './storage.js';
 /**
@@ -189,6 +190,18 @@ class MockWorkflowRunDOStub {
     );
     await this.store.put('run', updated);
     return { ok: true, attributes: updated.attributes };
+  }
+
+  async deleteSnapshot() {
+    return this.serialize(() => deleteSnapshot(this.store));
+  }
+
+  async loadSnapshot() {
+    return this.serialize(() => loadSnapshot(this.store));
+  }
+
+  async saveSnapshot(bytes: Uint8Array) {
+    return this.serialize(() => saveSnapshot(this.store, bytes));
   }
 
   async getRun(): Promise<WorkflowRun | null> {

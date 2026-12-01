@@ -1,3 +1,4 @@
+import { deleteSnapshot } from './snapshots.js';
 /**
  * Transactional event-application core shared by the real WorkflowRunDO and
  * the in-memory test mocks.
@@ -301,6 +302,7 @@ export async function purgeRunData(
   if (!isTerminalWorkflowRunStatus(run.status))
     return { runId, outcome: 'skipped', reason: 'run_not_terminal', status: run.status };
   if (run.expiredAt && run.expiredAt <= now) return { runId, outcome: 'already_deleted' };
+  await deleteSnapshot(store);
   await store.put(RUN_KEY, {
     ...run,
     input: undefined,

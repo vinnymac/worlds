@@ -1,3 +1,4 @@
+import { deleteSnapshot, loadSnapshot, saveSnapshot } from '../snapshots.js';
 import { tokenCoordinator, type HookPointer } from '../token.js';
 import type { CloudflareStorageConfig } from '../storage.js';
 import { DurableObject } from 'cloudflare:workers';
@@ -239,6 +240,18 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
   /**
    * Get the workflow run
    */
+  async deleteSnapshot() {
+    return this.ctx.storage.transaction((txn) => deleteSnapshot(storeFrom(txn)));
+  }
+
+  async loadSnapshot() {
+    return this.ctx.storage.transaction((txn) => loadSnapshot(storeFrom(txn)));
+  }
+
+  async saveSnapshot(bytes: Uint8Array) {
+    return this.ctx.storage.transaction((txn) => saveSnapshot(storeFrom(txn), bytes));
+  }
+
   async getRun(): Promise<WorkflowRun | null> {
     await this.ensureSchema();
     const run = await this.ctx.storage.get<WorkflowRun>('run');
