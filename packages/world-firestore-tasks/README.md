@@ -79,6 +79,10 @@ slots.
 
 Declared capabilities:
 
+- `dynamicWorkflowCode`: stored inline with the run, echoed on create, and returned
+  by `runs.get` with `resolveData: 'all'`. A `dynamicWorkflowCodeRef` is rejected
+  (no upload hook), so code must fit one document. Safe because every delivery
+  is authenticated (see Queue authentication).
 - `hookResumeDedup`: a `hook_received` carrying a `resumeId` commits at most
   once per `(runId, resumeId)`. A `resumes` document is written in the same
   transaction as the event, so a redelivery returns the first event. A reused
@@ -86,19 +90,21 @@ Declared capabilities:
 
 Not declared:
 
-| Capability                         | Why                                                                                                                                                    |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `hookForceClaim`                   | Feasible in one transaction (token and run log share the 500-write limit), not built.                                                                  |
-| `hookRetention`, `atomicStartHook` | Not implemented.                                                                                                                                       |
-| `dynamicWorkflowCode`              | Storage round-trips it, but the production queue route is not authenticated (see below), and a dynamic start must not run on an unauthenticated route. |
-| `inBandFence`, `rateLimits`        | Spec 9 and 10 are not implemented.                                                                                                                     |
+| Capability                         | Why                                                                                   |
+| ---------------------------------- | ------------------------------------------------------------------------------------- |
+| `hookForceClaim`                   | Feasible in one transaction (token and run log share the 500-write limit), not built. |
+| `hookRetention`, `atomicStartHook` | Not implemented.                                                                      |
+| `inBandFence`, `rateLimits`        | Spec 9 and 10 are not implemented.                                                    |
 
 ### Queue authentication
 
-Under test (the embedded pump) the world declares `queueAuthMode: 'loopback'`
-and the pump sends the app's queue key. In production Cloud Tasks pushes from
-outside the process and cannot carry the key, so the world declares `'skip'`.
-Restrict the flow route to Cloud Tasks with OIDC or private ingress.
+The world always declares `queueAuthMode: 'loopback'`. Under test the embedded
+pump sends the process key. In production every Cloud Tasks task carries a shared
+key (`queueAuthKey` or `WORKFLOW_QUEUE_AUTH_KEY`, 32 random bytes as base64url;
+generate one with `generateQueueAuthKey()` from `@workflow/utils`) in the
+`x-workflow-auth` header. Creating the world with a Cloud Tasks client and no key
+throws. The runtime refuses any delivery without the key with a 401, and the
+handler checks it again. Keep the target URL on HTTPS so the key is not exposed.
 
 ### Run retention
 

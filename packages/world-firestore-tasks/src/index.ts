@@ -27,6 +27,9 @@ export interface FirestoreTasksWorldConfig {
    * Polling interval (ms) when streamerMode is 'polling'. Default: 1000
    */
   streamerPollIntervalMs?: number;
+  /** Shared Cloud Tasks delivery key (32-byte base64url). Required with a
+   * Cloud Tasks client; defaults to `WORKFLOW_QUEUE_AUTH_KEY`. */
+  queueAuthKey?: string;
   /** Per-run event ceiling reported on `run_started`
    * (`EventResult.maxEvents`). Defaults to `WORKFLOW_MAX_EVENTS`, then 25,000. */
   maxEventsPerRun?: number;
@@ -34,7 +37,7 @@ export interface FirestoreTasksWorldConfig {
 
 export function createWorld(
   config: FirestoreTasksWorldConfig = {},
-): World & { start(): Promise<void> } {
+): World & { start(): Promise<void>; close(): Promise<void> } {
   // Refuses a forced spec this world cannot honour before any client is built.
   const specVersion = resolveMintedSpecVersion({});
 
@@ -83,6 +86,7 @@ export function createWorld(
     queueName: queueId,
     targetUrl: target,
     deploymentId,
+    queueAuthKey: config.queueAuthKey,
   });
 
   const streamer = createStreamer({
@@ -111,9 +115,9 @@ export function createWorld(
     specVersion,
 
     // Not declared: hookForceClaim (feasible in one transaction, not built),
-    // hookRetention, atomicStartHook, inBandFence, rateLimits and
-    // dynamicWorkflowCode (the production queue route is not authenticated).
-    capabilities: { hookResumeDedup: true },
+    // hookRetention, atomicStartHook, inBandFence and rateLimits.
+    // dynamicWorkflowCode is inline only, and every delivery is authenticated.
+    capabilities: { hookResumeDedup: true, dynamicWorkflowCode: true },
 
     async start() {
       // Finish any retention purge a crashed process left half-done.
@@ -123,6 +127,10 @@ export function createWorld(
       if (queue.start) {
         await queue.start();
       }
+    },
+
+    async close() {
+      await queue.close();
     },
   };
 }
