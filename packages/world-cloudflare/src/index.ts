@@ -77,7 +77,7 @@ export function createWorld(config?: CloudflareWorldConfig): World {
     // Event ids are slot-numbered and allocated at the commit inside the DO
     // storage transaction, so this world is current-spec compliant by
     // construction (no pre-assigned positions, no noop sealing needed).
-    capabilities: { inBandFence: true },
+    capabilities: { inBandFence: true, atomicStartHook: { active: true } },
     specVersion: mintedSpecVersion(process.env, { inBandFence: true }),
   };
 }

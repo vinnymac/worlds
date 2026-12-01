@@ -1,7 +1,9 @@
+import { requestedStart, type Candidate } from './admission.js';
 import type { HookPointer } from './token.js';
 import {
   EntityConflictError,
   InBandSupersededError,
+  HookConflictError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -72,6 +74,8 @@ function resolveEvent(event: Event, mode: EventsResolveData): Event {
 }
 
 export interface WorkflowRunDOStub {
+  prepareAdmission(request: ApplyEventRequest): Promise<ApplyEventFailure | null>;
+  getCandidate(): Promise<Candidate | undefined>;
   readRunRevision(includeRun: boolean): Promise<{ run: WorkflowRun | null; revision: number }>;
   awaitEvents(cursor?: string): Promise<EventListResponse>;
   awaitRun(timeoutMs: number): Promise<WorkflowRun | null>;
@@ -213,6 +217,22 @@ function throwOutcomeError(
   data: CreateEventRequest | RunCreatedEventRequest,
 ): never {
   switch (outcome.code) {
+    case 'START_CONFLICT': {
+      const start = requestedStart({ runId, data });
+      if (!start) throw new Error('Start conflict without a start hook');
+      throw new HookConflictError(start.token, outcome.conflictingRunId, { kind: 'start' });
+    }
+    case 'START_REJECTED':
+      throw new WorkflowWorldError(outcome.message, {
+        status: 400,
+        code: 'START_HOOK_ADMISSION_REJECTED',
+        reason: outcome.reason,
+      });
+    case 'START_CANCELLED':
+      throw new WorkflowWorldError(outcome.message, {
+        status: 409,
+        code: 'START_HOOK_CANDIDATE_CANCELLED',
+      });
     case 'FENCE_INVALID':
       throw new WorkflowWorldError(outcome.message, { status: 400 });
     case 'SUPERSEDED':
@@ -508,12 +528,16 @@ export function createStorage(config: CloudflareStorageConfig): Storage {
           skipPreload: params?.skipPreload === true,
           sinceCursor: params?.sinceCursor,
         };
+        const start = requestedStart(request);
+        if (start) {
+          const refusal = await stub.prepareAdmission(request);
+          if (refusal) throwOutcomeError(refusal, effectiveRunId, data);
+        }
+        const token =
+          start?.token ?? (data.eventType === 'hook_created' ? data.eventData.token : undefined);
         const outcome =
-          data.eventType === 'hook_created'
-            ? await getRunDO(`token:${data.eventData.token}`).createTokenHook(
-                data.eventData.token,
-                request,
-              )
+          token !== undefined
+            ? await getRunDO('token:' + token).createTokenHook(token, request)
             : await stub.applyEvent(request);
 
         if (

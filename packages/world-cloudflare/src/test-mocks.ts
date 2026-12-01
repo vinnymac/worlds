@@ -1,3 +1,4 @@
+import { prepareCandidate, type Candidate } from './admission.js';
 import { RunChange } from './run-change.js';
 import { deleteSnapshot, loadSnapshot, saveSnapshot } from './snapshots.js';
 import { tokenCoordinator, type HookPointer } from './token.js';
@@ -115,6 +116,13 @@ class MockWorkflowRunDOStub {
     const next = this.writeChain.then(operation, operation);
     this.writeChain = next.catch(() => undefined);
     return next;
+  }
+
+  async prepareAdmission(request: ApplyEventRequest) {
+    return this.serialize(() => prepareCandidate(this.store, request));
+  }
+  async getCandidate() {
+    return this.store.get<Candidate>('candidate');
   }
 
   async createTokenHook(token: string, request: ApplyEventRequest) {

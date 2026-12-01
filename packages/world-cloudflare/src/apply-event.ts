@@ -1,3 +1,4 @@
+import { admitCandidate, requestedStart, type Candidate } from './admission.js';
 import { deleteSnapshot } from './snapshots.js';
 /**
  * Transactional event-application core shared by the real WorkflowRunDO and
@@ -53,6 +54,7 @@ import {
   HookSchema,
   isChildEntityCreationEvent,
   isLegacySpecVersion,
+  isStartHookId,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
   mintedSpecVersion,
@@ -132,6 +134,9 @@ export interface ApplyEventRequest {
 
 export type ApplyEventErrorCode =
   | 'UNSUPPORTED_CODE_REF'
+  | 'START_REJECTED'
+  | 'START_CONFLICT'
+  | 'START_CANCELLED'
   | 'FENCE_INVALID'
   | 'SUPERSEDED'
   | 'WAIT_OUT_OF_BAND'
@@ -151,6 +156,8 @@ export interface ApplyEventFailure {
   ok: false;
   code: ApplyEventErrorCode;
   message: string;
+  reason?: string;
+  conflictingRunId?: string;
   /** Seconds until retry is allowed (TOO_EARLY only). */
   retryAfterSeconds?: number;
   /** The run's spec version (RUN_NOT_SUPPORTED only). */
@@ -259,6 +266,7 @@ async function releaseAllHooks(
   const hooks = await store.list<Hook>({ prefix: HOOK_KEY_PREFIX });
   const released: Array<{ hookId: string; token: string }> = [];
   for (const hook of hooks.values()) {
+    if (hook.tokenRetentionUntil && hook.tokenRetentionUntil.getTime() > Date.now()) continue;
     await store.delete(`${HOOK_KEY_PREFIX}${hook.hookId}`);
     released.push({ hookId: hook.hookId, token: hook.token });
   }
@@ -320,13 +328,13 @@ export async function purgeRunData(
     expiredAt: now,
   });
   // Page within the transaction so a large log does not fill the isolate heap.
-  for (const prefix of [EVENT_KEY_PREFIX, STEP_KEY_PREFIX]) {
+  for (const prefix of [EVENT_KEY_PREFIX, STEP_KEY_PREFIX, HOOK_KEY_PREFIX]) {
     let startAfter: string | undefined;
     for (;;) {
-      const page = await store.list<Event | Step>({ prefix, startAfter, limit: 32 });
+      const page = await store.list<Event | Step | Hook>({ prefix, startAfter, limit: 32 });
       for (const [key, value] of page) {
         const scrubbed = { ...value };
-        for (const field of ['eventData', 'input', 'output', 'error'])
+        for (const field of ['eventData', 'input', 'output', 'error', 'metadata'])
           Reflect.deleteProperty(scrubbed, field);
         await store.put(key, scrubbed);
         startAfter = key;
@@ -341,7 +349,24 @@ export async function applyEvent(
   store: EventStore,
   ctx: ApplyEventContext,
 ): Promise<ApplyEventOutcome> {
-  const outcome = await applyEventCore(store, ctx);
+  const start = requestedStart(ctx);
+  let outcome: ApplyEventOutcome;
+  if (start) {
+    outcome = await admitCandidate(store, ctx, start, (request) =>
+      applyEventCore(store, { ...request, now: ctx.now }),
+    );
+  } else {
+    const candidate = await store.get<Candidate>('candidate');
+    if (candidate && !candidate.accepted) {
+      if (ctx.data.eventType === 'run_cancelled') {
+        await store.put('candidate', { ...candidate, cancelled: true });
+        return failure('START_CANCELLED', 'Candidate cancelled before admission');
+      }
+      if (ctx.data.eventType === 'run_created' || ctx.data.eventType === 'run_started')
+        return failure('START_REJECTED', 'Start candidate requires its token');
+    }
+    outcome = await applyEventCore(store, ctx);
+  }
   if (!outcome.ok) return outcome;
   for (const hook of outcome.releasedHooks) {
     await store.put('release:' + hook.hookId, hook);
@@ -680,6 +705,12 @@ async function applyEventCore(
     if (!existingHook) {
       return failure('HOOK_NOT_FOUND', `Hook "${data.correlationId}" not found`);
     }
+    if (
+      data.eventType === 'hook_received' &&
+      currentRun &&
+      isTerminalWorkflowRunStatus(currentRun.status)
+    )
+      return failure('RUN_EXPIRED', 'Cannot resume a terminal run');
   }
 
   // Non-run_created events require the run to exist (after the resilient
@@ -1059,6 +1090,8 @@ async function applyEventCore(
     }
 
     case 'hook_created': {
+      if (isStartHookId(runId, data.correlationId))
+        return failure('FENCE_INVALID', 'Reserved start hook id');
       const hookId = data.correlationId;
       const token = data.eventData.token;
       const holder = ctx.tokenHolder ?? null;
@@ -1098,6 +1131,7 @@ async function applyEventCore(
           hookId,
           token,
           metadata: data.eventData.metadata,
+          tokenRetentionUntil: data.eventData.tokenRetentionUntil,
           ownerId: '',
           projectId: '',
           environment: '',
