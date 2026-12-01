@@ -4,7 +4,7 @@ import { DurableObject } from 'cloudflare:workers';
 import type { AttributeChange, Event, Hook, Step, WorkflowRun } from '@workflow/world';
 import {
   applyAttributeChanges,
-  SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   validateAttributeChanges,
   WorkflowRunSchema,
 } from '@workflow/world';
@@ -17,6 +17,7 @@ import {
   type EventStore,
   HOOK_KEY_PREFIX,
   listByPrefix,
+  lastCommittedSlot,
   STEP_KEY_PREFIX,
 } from '../apply-event.js';
 import { compact } from '../util.js';
@@ -203,11 +204,11 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
       }
       // Same newer-spec refusal as applyEvent: this world must not mutate a
       // run it cannot fully read.
-      if (run.specVersion !== undefined && run.specVersion > SPEC_VERSION_CURRENT) {
+      if (run.specVersion !== undefined && run.specVersion > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
         return {
           ok: false as const,
           code: 'RUN_NOT_SUPPORTED' as const,
-          message: `Run requires a newer world (run specVersion ${run.specVersion}, world ${SPEC_VERSION_CURRENT})`,
+          message: `Run requires a newer world (run specVersion ${run.specVersion}, world ${SPEC_VERSION_SINGLE_ORCHESTRATOR})`,
           runSpecVersion: run.specVersion,
         };
       }
@@ -300,22 +301,24 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
    * List events with real limit/cursor pagination. Events are keyed by their
    * zero-padded slot eventId, so storage order == slot order.
    */
-  async listEvents(params?: {
-    limit?: number;
-    cursor?: string;
-    sortOrder?: 'asc' | 'desc';
-  }): Promise<{ data: Event[]; cursor: string | null; hasMore: boolean }> {
+  async listEvents(params?: { limit?: number; cursor?: string; sortOrder?: 'asc' | 'desc' }) {
     await this.ensureSchema();
-    return listByPrefix<Event>(
-      storeFrom(this.ctx.storage),
-      EVENT_KEY_PREFIX,
-      {
-        limit: params?.limit,
-        cursor: params?.cursor,
-        sortOrder: params?.sortOrder ?? 'asc',
-      },
-      (event) => event.eventId,
-    );
+    return this.ctx.storage.transaction(async (txn) => {
+      const store = storeFrom(txn);
+      const seq = await lastCommittedSlot(store);
+      const seqInBand = (await store.get<number>('seqInBand')) ?? (seq ? 1 : 0);
+      const page = await listByPrefix<Event>(
+        store,
+        EVENT_KEY_PREFIX,
+        {
+          limit: params?.limit,
+          cursor: params?.cursor,
+          sortOrder: params?.sortOrder ?? 'asc',
+        },
+        (event) => event.eventId,
+      );
+      return { ...page, snapshot: seq === null ? undefined : { seq, seqInBand } };
+    });
   }
 
   /**

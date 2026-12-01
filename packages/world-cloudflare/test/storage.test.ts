@@ -1863,19 +1863,27 @@ describe('Storage (Cloudflare Durable Objects integration)', () => {
         resumeAt,
       });
 
-      const completed = await storage.events.create(run.runId, {
-        eventType: 'wait_completed',
-        correlationId: 'wait-1',
-      });
+      const completed = await storage.events.create(
+        run.runId,
+        {
+          eventType: 'wait_completed',
+          correlationId: 'wait-1',
+        },
+        { inBand: true, expectedSeqInBand: 1 },
+      );
       expect(completed.wait?.status).toBe('completed');
       expect(completed.wait?.completedAt).toBeInstanceOf(Date);
 
       // A replayed wait_completed must not append a second event.
       await expect(
-        storage.events.create(run.runId, {
-          eventType: 'wait_completed',
-          correlationId: 'wait-1',
-        }),
+        storage.events.create(
+          run.runId,
+          {
+            eventType: 'wait_completed',
+            correlationId: 'wait-1',
+          },
+          { inBand: true, expectedSeqInBand: 2 },
+        ),
       ).rejects.toSatisfy((error) => EntityConflictError.is(error));
     });
 
@@ -1886,10 +1894,14 @@ describe('Storage (Cloudflare Durable Objects integration)', () => {
         input: [],
       });
       await expect(
-        storage.events.create(run.runId, {
-          eventType: 'wait_completed',
-          correlationId: 'wait-missing',
-        }),
+        storage.events.create(
+          run.runId,
+          {
+            eventType: 'wait_completed',
+            correlationId: 'wait-missing',
+          },
+          { inBand: true, expectedSeqInBand: 1 },
+        ),
       ).rejects.toMatchObject({ status: 404 });
     });
   });

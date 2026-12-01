@@ -1,4 +1,4 @@
-import { mintedSpecVersion, SPEC_VERSION_CURRENT, type World } from '@workflow/world';
+import { mintedSpecVersion, type World } from '@workflow/world';
 import { type CloudflareQueueConfig, createQueue } from './queue.js';
 import { type CloudflareStorageConfig, createStorage } from './storage.js';
 import { type CloudflareStreamerConfig, createStreamer } from './streamer.js';
@@ -20,9 +20,6 @@ export interface CloudflareWorldConfig {
 }
 
 export function createWorld(config?: CloudflareWorldConfig): World {
-  if (Number(process.env.WORKFLOW_SPEC_VERSION) > SPEC_VERSION_CURRENT) {
-    throw new Error(`This world supports Workflow spec versions through ${SPEC_VERSION_CURRENT}`);
-  }
   // Check for global test environment first (for @workflow/world-testing)
   let env = config?.env;
   if (!env) {
@@ -80,6 +77,7 @@ export function createWorld(config?: CloudflareWorldConfig): World {
     // Event ids are slot-numbered and allocated at the commit inside the DO
     // storage transaction, so this world is current-spec compliant by
     // construction (no pre-assigned positions, no noop sealing needed).
-    specVersion: mintedSpecVersion(),
+    capabilities: { inBandFence: true },
+    specVersion: mintedSpecVersion(process.env, { inBandFence: true }),
   };
 }

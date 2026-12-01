@@ -15,8 +15,17 @@ export function tokenCoordinator(
   async function apply(request: ApplyEventRequest) {
     return env.WORKFLOW_DB.get(env.WORKFLOW_DB.idFromName(request.runId)).applyEvent(request);
   }
-  async function finish(request: ApplyEventRequest) {
-    const outcome = await apply({ ...request, tokenHolder: null });
+  async function finish(request: ApplyEventRequest, recovering = false) {
+    const existing =
+      recovering && request.data.eventType === 'hook_created'
+        ? await env.WORKFLOW_DB.get(env.WORKFLOW_DB.idFromName(request.runId)).getHook(
+            request.data.correlationId,
+          )
+        : null;
+    const outcome =
+      existing?.token === token
+        ? { ok: true as const, hook: existing, hookToIndex: existing, releasedHooks: [] }
+        : await apply({ ...request, tokenHolder: null });
     if (outcome.ok && outcome.hookToIndex) {
       const { runId, hookId, token } = outcome.hookToIndex;
       await env.WORKFLOW_DB.get(env.WORKFLOW_DB.idFromName('hook-id:' + hookId)).setHookPointer({
@@ -35,7 +44,7 @@ export function tokenCoordinator(
   }
   async function owner() {
     const pending = await store.get<ApplyEventRequest>('pending');
-    if (pending) await finish(pending);
+    if (pending) await finish(pending, true);
     const stored = await store.get<Hook | null>('owner');
     if (stored === null) return null;
     const legacy = stored === undefined ? await env.WORKFLOW_INDEX.get('hook:' + token) : null;

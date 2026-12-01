@@ -1,7 +1,13 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { EntityConflictError, RunExpiredError, WorkflowWorldError } from '@workflow/errors';
 import { createWorkflowUrl, getQueueAuthKey, QUEUE_AUTH_HEADER } from '@workflow/utils';
-import { MessageId, type Queue, type QueuePayload, type ValidQueueName } from '@workflow/world';
+import {
+  isSingleOrchestratorMessage,
+  MessageId,
+  type Queue,
+  type QueuePayload,
+  type ValidQueueName,
+} from '@workflow/world';
 import { parse, stringify } from '@fantasticfour/shared';
 import { monotonicFactory } from 'ulid';
 import { debug } from './util.js';
@@ -127,6 +133,7 @@ interface QueueEnvelope {
    * {@link QueueEnvelope.deliveryFailures} and bounded only by
    * {@link MAX_SOFT_RESENDS}.
    */
+  deliveryOffset?: number;
   suspensionCount?: number;
 }
 
@@ -224,7 +231,13 @@ function createTestPump(config: CloudflareQueueConfig) {
       if (typeof timeoutSeconds === 'number') {
         // Same message re-delivered later: the idempotency key stays claimed.
         void delay(timeoutSeconds * 1000).then(() =>
-          enqueue(pathname, { ...envelope, deliveryCount: envelope.deliveryCount + 1 }),
+          enqueue(pathname, {
+            ...envelope,
+            deliveryCount: envelope.deliveryCount + 1,
+            attempt:
+              envelope.attempt +
+              Number(timeoutSeconds > 0 && isSingleOrchestratorMessage(envelope.message)),
+          }),
         );
         return;
       }
@@ -299,6 +312,7 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
       messageId?: string;
       queueName?: string;
       deliveryFailures?: number;
+      deliveryOffset?: number;
       suspensionCount?: number;
     },
     delaySeconds?: number,
@@ -466,9 +480,13 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
           const deliveryFailures = envelope.deliveryFailures ?? 0;
           const attempt = deliveryFailures + retryCount + 1;
 
+          const deliveryCount =
+            retryCount +
+            (envelope.deliveryOffset ?? deliveryFailures + (envelope.suspensionCount ?? 0)) +
+            1;
           const messageIdStr =
-            req.headers.get('CF-Queue-Message-Id') ||
             envelope.messageId ||
+            req.headers.get('CF-Queue-Message-Id') ||
             `msg_${idempotencyKey || Date.now()}`;
 
           // The claim has to survive a suspension re-send, which mints a new
@@ -499,7 +517,7 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
 
           const result = await handler(message, {
             attempt,
-            deliveryCount: attempt + (envelope.suspensionCount ?? 0),
+            deliveryCount,
             createdAt: envelope.timestamp === undefined ? undefined : new Date(envelope.timestamp),
             invocationStartedAt: Date.now(),
             queueName: queueName as ValidQueueName,
@@ -542,7 +560,11 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
             await sendEnvelope(
               {
                 ...envelope,
-                deliveryFailures: deliveryFailures + retryCount,
+                deliveryFailures:
+                  deliveryFailures +
+                  retryCount +
+                  Number(isSingleOrchestratorMessage(message) && result.timeoutSeconds > 0),
+                deliveryOffset: deliveryCount,
                 suspensionCount: suspensions,
                 notBefore: undefined,
               },

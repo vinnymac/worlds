@@ -55,7 +55,7 @@ import {
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
   mintedSpecVersion,
-  SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
   slotToEventId,
   StepSchema,
   validateAttributeChanges,
@@ -118,6 +118,9 @@ export interface ApplyEventRequest {
   /** `CreateEventParams.eventCount`: how many events the writer held when it
    * decided to write. A committed slot above `eventCount + 1` triggers the
    * report half of bump-and-report. */
+  inBand?: boolean;
+  expectedSeqInBand?: number;
+  occurredAt?: Date;
   eventCount?: number;
   /** `CreateEventParams.skipPreload`: omit the run_started event preload. */
   skipPreload?: boolean;
@@ -128,6 +131,9 @@ export interface ApplyEventRequest {
 
 export type ApplyEventErrorCode =
   | 'UNSUPPORTED_CODE_REF'
+  | 'FENCE_INVALID'
+  | 'SUPERSEDED'
+  | 'WAIT_OUT_OF_BAND'
   | 'VALUE_TOO_LARGE'
   | 'RUN_NOT_FOUND'
   | 'STEP_NOT_FOUND'
@@ -230,7 +236,7 @@ export async function listByPrefix<T>(
 
 /** Read the highest committed slot inside the caller's transaction. Returns
  * null when the log's last id is not slot-numbered (a ULID-era run). */
-async function lastCommittedSlot(store: EventStore): Promise<number | null> {
+export async function lastCommittedSlot(store: EventStore): Promise<number | null> {
   const entries = await store.list<Event>({ prefix: EVENT_KEY_PREFIX, limit: 1, reverse: true });
   const last = entries.values().next().value;
   if (last === undefined) return 0;
@@ -408,7 +414,11 @@ async function applyEventCore(
   ) {
     return failure('UNSUPPORTED_CODE_REF', 'This world requires inline dynamicWorkflowCode');
   }
-  const specVersion = data.specVersion ?? mintedSpecVersion();
+  const storedRun = await store.get<WorkflowRun>(RUN_KEY);
+  const specVersion =
+    storedRun?.specVersion ??
+    data.specVersion ??
+    mintedSpecVersion(process.env, { inBandFence: true });
 
   // Slot base for this transaction. The DO serializes applyEvent calls and
   // the storage transaction makes the read atomic with every append below,
@@ -420,7 +430,23 @@ async function applyEventCore(
       `Run "${runId}" has ULID-numbered events and cannot be replayed by this world; drain it on the 4.x build`,
     );
   }
+  const counter = (await store.get<number>('seqInBand')) ?? (baseSlot > 0 ? 1 : 0);
+  const bootstrap =
+    baseSlot === 0 && data.eventType === 'run_started' && data.eventData?.input !== undefined;
+  if (ctx.inBand && data.eventType !== 'run_created') {
+    if (!Number.isSafeInteger(ctx.expectedSeqInBand) || (ctx.expectedSeqInBand ?? -1) < 0)
+      return failure('FENCE_INVALID', 'Expected a nonnegative integer expectedSeqInBand');
+    if (ctx.expectedSeqInBand !== (bootstrap ? 1 : counter))
+      return failure('SUPERSEDED', 'Another orchestrator has written to this run');
+  }
+  if (
+    specVersion === SPEC_VERSION_SINGLE_ORCHESTRATOR &&
+    data.eventType === 'wait_completed' &&
+    !ctx.inBand
+  )
+    return failure('WAIT_OUT_OF_BAND', 'Only the orchestrator can complete a wait');
   let allocated = 0;
+  let inBandAllocated = 0;
 
   /** Build and validate the stored event BEFORE anything is persisted. The
    * slot is drawn at the append; guard failures return before any append, so
@@ -431,7 +457,7 @@ async function applyEventCore(
       ...record,
       runId,
       eventId: slotToEventId(baseSlot + allocated),
-      createdAt: now,
+      createdAt: ctx.inBand && ctx.occurredAt ? ctx.occurredAt : now,
       specVersion,
     };
     // eventData belongs on run_created only; run_started must not carry it.
@@ -443,6 +469,10 @@ async function applyEventCore(
 
   const putEvent = async (event: Event): Promise<void> => {
     await store.put(`${EVENT_KEY_PREFIX}${event.eventId}`, event);
+    if (ctx.inBand || event.eventType === 'run_created') {
+      inBandAllocated++;
+      await store.put('seqInBand', counter + inBandAllocated);
+    }
   };
 
   // ============================================================
@@ -451,7 +481,7 @@ async function applyEventCore(
   // on running steps regardless of run state).
   // ============================================================
   let currentRun: WorkflowRun | undefined;
-  if (data.eventType !== 'run_created') currentRun = await store.get<WorkflowRun>(RUN_KEY);
+  if (data.eventType !== 'run_created') currentRun = storedRun;
   if (
     currentRun?.expiredAt &&
     currentRun.expiredAt <= now &&
@@ -528,10 +558,10 @@ async function applyEventCore(
   // VERSION COMPATIBILITY
   // ============================================================
   if (currentRun) {
-    if ((currentRun.specVersion ?? 0) > SPEC_VERSION_CURRENT) {
+    if ((currentRun.specVersion ?? 0) > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
       return failure(
         'RUN_NOT_SUPPORTED',
-        `Run "${runId}" requires a newer world (run specVersion ${currentRun.specVersion}, world ${SPEC_VERSION_CURRENT})`,
+        `Run "${runId}" requires a newer world (run specVersion ${currentRun.specVersion}, world ${SPEC_VERSION_SINGLE_ORCHESTRATOR})`,
         { runSpecVersion: currentRun.specVersion },
       );
     }
@@ -904,18 +934,19 @@ async function applyEventCore(
             specVersion,
           }),
         );
-        const stepCreatedEvent = buildEvent({
-          eventType: 'step_created',
-          correlationId: data.correlationId,
-          eventData: {
-            stepName,
-            input,
-            workflowName: data.eventData.workflowName,
-            inline: data.eventData.inline,
-          },
-        });
-        await store.put(stepKey, step);
-        await putEvent(stepCreatedEvent);
+        if (specVersion < SPEC_VERSION_SINGLE_ORCHESTRATOR || !data.eventData.inline) {
+          const stepCreatedEvent = buildEvent({
+            eventType: 'step_created',
+            correlationId: data.correlationId,
+            eventData: {
+              stepName,
+              input,
+              workflowName: data.eventData.workflowName,
+              inline: data.eventData.inline,
+            },
+          });
+          await putEvent(stepCreatedEvent);
+        }
         stepCreatedLazily = true;
       }
       if (!step) {
@@ -943,7 +974,10 @@ async function applyEventCore(
       );
       const event = buildEvent({
         ...data,
-        eventData: data.eventData && { ...data.eventData, input: undefined },
+        eventData:
+          specVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR && data.eventData?.inline
+            ? data.eventData
+            : data.eventData && { ...data.eventData, input: undefined },
       });
       await store.put(stepKey, updated);
       await putEvent(event);

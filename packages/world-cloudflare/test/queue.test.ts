@@ -385,7 +385,7 @@ describe('Queue (Cloudflare Queues integration)', () => {
       );
     });
 
-    it('should prefer the CF-Queue-Message-Id header over the envelope', async () => {
+    it('should preserve the logical message ID across Cloudflare deliveries', async () => {
       const handler = vi.fn().mockResolvedValue(undefined);
       const queueHandler = queue.createQueueHandler('workflow:', handler);
 
@@ -403,7 +403,7 @@ describe('Queue (Cloudflare Queues integration)', () => {
       expect(handler).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({
-          messageId: 'msg_cloudflare_123',
+          messageId: 'msg_envelope',
         }),
       );
     });
