@@ -551,7 +551,7 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
     expect(eventIdToSlot(third.event?.eventId ?? '')).toBe(3);
     expect(third.events?.map((e) => eventIdToSlot(e.eventId))).toEqual([1, 2]);
     expect(third.hasMore).toBe(false);
-    expect(third.cursor).toBeNull();
+    expect(third.cursor).toBe(slotToEventId(2));
     // A negative snapshot clamps to 0 instead of crashing slot arithmetic.
     const fourth = await events.create(
       run.runId,

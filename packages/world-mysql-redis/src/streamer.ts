@@ -10,7 +10,15 @@ import type { MySql2Database } from 'drizzle-orm/mysql2';
 import { monotonicFactory } from 'ulid';
 import * as schema from './schema.js';
 
-const { streams } = schema;
+const { streams, runs } = schema;
+
+function liveStreamScope(runId: string) {
+  return and(
+    sql`(${streams.runId} = ${runId} OR ${streams.runId} IS NULL)`,
+    sql`NOT EXISTS (SELECT 1 FROM ${runs} WHERE ${runs.runId} = ${runId}
+      AND ${runs.expiredAt} IS NOT NULL)`,
+  );
+}
 
 /** Opaque pagination cursor for streams.getChunks: last chunkId + running index. */
 interface ChunkCursor {
@@ -59,21 +67,32 @@ export function createStreamer(drizzle: MySql2Database<typeof schema>): Streamer
         ? chunk
         : Buffer.from(chunk);
 
+  async function appendChunks(runId: string, rows: (typeof streams.$inferInsert)[]) {
+    await drizzle.transaction(async (tx) => {
+      const [run] = await tx
+        .select({ expiredAt: runs.expiredAt })
+        .from(runs)
+        .where(eq(runs.runId, runId))
+        .for('share');
+      if (!run?.expiredAt) await tx.insert(streams).values(rows);
+    });
+  }
+
   /** Count of data (non-EOF) chunks in a stream. */
-  async function countDataChunks(name: string): Promise<number> {
+  async function countDataChunks(runId: string, name: string): Promise<number> {
     const [countResult] = await drizzle
       .select({ count: sql<number>`count(*)` })
       .from(streams)
-      .where(and(eq(streams.streamId, name), eq(streams.eof, false)));
+      .where(and(liveStreamScope(runId), eq(streams.streamId, name), eq(streams.eof, false)));
     return Number(countResult?.count ?? 0);
   }
 
   /** Whether the stream has an EOF marker (i.e. is closed). */
-  async function isStreamDone(name: string): Promise<boolean> {
+  async function isStreamDone(runId: string, name: string): Promise<boolean> {
     const [eofRow] = await drizzle
       .select({ eof: streams.eof })
       .from(streams)
-      .where(and(eq(streams.streamId, name), eq(streams.eof, true)))
+      .where(and(liveStreamScope(runId), eq(streams.streamId, name), eq(streams.eof, true)))
       .limit(1);
     return Boolean(eofRow);
   }
@@ -81,20 +100,23 @@ export function createStreamer(drizzle: MySql2Database<typeof schema>): Streamer
   return {
     streams: {
       async write(runId: string, name: string, chunk: string | Uint8Array) {
-        await drizzle.insert(streams).values({
-          chunkId: genChunkId(),
-          streamId: name,
-          runId,
-          chunkData: toBuffer(chunk),
-          eof: false,
-          sequence: Date.now(),
-        });
+        await appendChunks(runId, [
+          {
+            chunkId: genChunkId(),
+            streamId: name,
+            runId,
+            chunkData: toBuffer(chunk),
+            eof: false,
+            sequence: Date.now(),
+          },
+        ]);
       },
 
       async writeMulti(runId: string, name: string, chunks: (string | Uint8Array)[]) {
         if (chunks.length === 0) return;
         // One multi-row INSERT; the monotonic ULID factory keeps chunk order.
-        await drizzle.insert(streams).values(
+        await appendChunks(
+          runId,
           chunks.map((chunk) => ({
             chunkId: genChunkId(),
             streamId: name,
@@ -107,28 +129,39 @@ export function createStreamer(drizzle: MySql2Database<typeof schema>): Streamer
       },
 
       async close(runId: string, name: string): Promise<void> {
-        await drizzle.insert(streams).values({
-          chunkId: genChunkId(),
-          streamId: name,
-          runId,
-          chunkData: Buffer.from([]),
-          eof: true,
-          sequence: Date.now(),
-        });
+        await appendChunks(runId, [
+          {
+            chunkId: genChunkId(),
+            streamId: name,
+            runId,
+            chunkData: Buffer.from([]),
+            eof: true,
+            sequence: Date.now(),
+          },
+        ]);
       },
 
       async get(
-        _runId: string,
+        runId: string,
         name: string,
         startIndex?: number,
       ): Promise<ReadableStream<Uint8Array>> {
         let closed = false;
 
+        async function expired() {
+          const [run] = await drizzle
+            .select({ expiredAt: runs.expiredAt })
+            .from(runs)
+            .where(eq(runs.runId, runId))
+            .limit(1);
+          return Boolean(run?.expiredAt);
+        }
+
         // startIndex is a chunk index: positive skips that many data chunks
         // from the start, negative starts that many chunks before the end.
         let remainingSkip = startIndex ?? 0;
         if (remainingSkip < 0) {
-          const dataCount = await countDataChunks(name);
+          const dataCount = await countDataChunks(runId, name);
           remainingSkip = Math.max(0, dataCount + remainingSkip);
         }
 
@@ -150,11 +183,22 @@ export function createStreamer(drizzle: MySql2Database<typeof schema>): Streamer
                     data: streams.chunkData,
                   })
                   .from(streams)
-                  .where(and(eq(streams.streamId, name), sql`${streams.chunkId} > ${lastChunkId}`))
+                  .where(
+                    and(
+                      liveStreamScope(runId),
+                      eq(streams.streamId, name),
+                      sql`${streams.chunkId} > ${lastChunkId}`,
+                    ),
+                  )
                   .orderBy(asc(streams.chunkId))
                   .limit(50);
 
                 if (!chunks.length) {
+                  if (await expired()) {
+                    closed = true;
+                    controller.close();
+                    return;
+                  }
                   await new Promise((resolve) => setTimeout(resolve, 100));
                   continue;
                 }
@@ -208,7 +252,7 @@ export function createStreamer(drizzle: MySql2Database<typeof schema>): Streamer
       },
 
       async getChunks(
-        _runId: string,
+        runId: string,
         name: string,
         options?: GetChunksOptions,
       ): Promise<StreamChunksResponse> {
@@ -224,6 +268,7 @@ export function createStreamer(drizzle: MySql2Database<typeof schema>): Streamer
           .from(streams)
           .where(
             and(
+              liveStreamScope(runId),
               eq(streams.streamId, name),
               eq(streams.eof, false),
               cursor ? sql`${streams.chunkId} > ${cursor.c}` : undefined,
@@ -256,15 +301,15 @@ export function createStreamer(drizzle: MySql2Database<typeof schema>): Streamer
           data: chunks,
           cursor: nextCursor,
           hasMore,
-          done: await isStreamDone(name),
+          done: await isStreamDone(runId, name),
         };
       },
 
-      async getInfo(_runId: string, name: string): Promise<StreamInfoResponse> {
-        const dataCount = await countDataChunks(name);
+      async getInfo(runId: string, name: string): Promise<StreamInfoResponse> {
+        const dataCount = await countDataChunks(runId, name);
         return {
           tailIndex: dataCount - 1,
-          done: await isStreamDone(name),
+          done: await isStreamDone(runId, name),
         };
       },
     },
