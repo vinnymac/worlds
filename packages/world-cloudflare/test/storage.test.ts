@@ -25,7 +25,7 @@ describe('Storage (Cloudflare Durable Objects integration)', () => {
 
   describeStorageContract(() => storage);
 
-  it('refuses rate events without consuming a slot', async () => {
+  it('refuses out-of-band rate events without consuming a slot', async () => {
     const created = await storage.events.create(null, {
       eventType: 'run_created',
       eventData: { deploymentId: 'deployment', workflowName: 'rate', input: [] },

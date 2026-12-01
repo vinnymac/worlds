@@ -1,3 +1,5 @@
+import { reserveRate, type RatePending, type RateResult } from '../rate.js';
+import { finishRate } from '../apply-event.js';
 import {
   applyTransfer,
   releaseTransfer,
@@ -15,7 +17,7 @@ import type { AttributeChange, Event, Hook, Step, WorkflowRun } from '@workflow/
 import {
   applyAttributeChanges,
   isTerminalWorkflowRunStatus,
-  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  SPEC_VERSION_RATE_LIMITS,
   validateAttributeChanges,
   WorkflowRunSchema,
 } from '@workflow/world';
@@ -153,6 +155,18 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
    * outcomes (not thrown) because typed errors do not survive the RPC
    * boundary with their `name` intact.
    */
+  async reserveRate(pending: RatePending) {
+    return this.ctx.storage.transaction((txn) => reserveRate(storeFrom(txn), pending));
+  }
+
+  async finishRate(pending: RatePending, decision: RateResult | null) {
+    const result = await this.ctx.storage.transaction((txn) =>
+      finishRate(storeFrom(txn), pending, decision),
+    );
+    this.changes.notify();
+    return result;
+  }
+
   async prepareTransfer(transfer: Transfer, role: TransferRole, origin?: Hook['claimedFrom']) {
     return this.ctx.storage.transaction((txn) =>
       prepareTransfer(storeFrom(txn), transfer, role, origin),
@@ -256,11 +270,11 @@ export class WorkflowRunDO extends DurableObject<CloudflareStorageConfig['env']>
       }
       // Same newer-spec refusal as applyEvent: this world must not mutate a
       // run it cannot fully read.
-      if (run.specVersion !== undefined && run.specVersion > SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+      if (run.specVersion !== undefined && run.specVersion > SPEC_VERSION_RATE_LIMITS) {
         return {
           ok: false as const,
           code: 'RUN_NOT_SUPPORTED' as const,
-          message: `Run requires a newer world (run specVersion ${run.specVersion}, world ${SPEC_VERSION_SINGLE_ORCHESTRATOR})`,
+          message: `Run requires a newer world (run specVersion ${run.specVersion}, world ${SPEC_VERSION_RATE_LIMITS})`,
           runSpecVersion: run.specVersion,
         };
       }

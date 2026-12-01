@@ -61,6 +61,27 @@ describe('Real Cloudflare Durable Objects', () => {
     stub = getRunStub(runId);
   });
 
+  it('serializes rate reservations across SQLite run objects', async () => {
+    const world = createWorld({ env });
+    const key = crypto.randomUUID();
+    const call = async () => {
+      const { run } = await world.events.create(null, {
+        eventType: 'run_created',
+        specVersion: 10,
+        eventData: { workflowName: 'rate', deploymentId: 'd', input: [] },
+      });
+      const id = run!.runId;
+      const request = {
+        eventType: 'rate_created' as const,
+        correlationId: key,
+        eventData: { key, limit: 1, periodMs: 60000, expiresAt: new Date(Date.now() + 120000) },
+      };
+      const result = await world.events.create(id, request, { inBand: true, expectedSeqInBand: 1 });
+      expect((await world.events.list({ runId: id })).snapshot).toEqual({ seq: 2, seqInBand: 2 });
+      return result.event!.eventType;
+    };
+    expect((await Promise.all([call(), call()])).sort()).toEqual(['rate_acquired', 'rate_created']);
+  });
   it('commits a forced transfer between SQLite objects and redirects late deliveries', async () => {
     const world = createWorld({ env });
     const token = crypto.randomUUID();
