@@ -2,6 +2,7 @@ import type { Firestore, Query, Transaction } from '@google-cloud/firestore';
 import { FieldPath, FieldValue } from '@google-cloud/firestore';
 import {
   EntityConflictError,
+  HookForceClaimedError,
   HookNotFoundError,
   RunExpiredError,
   RunNotSupportedError,
@@ -52,6 +53,7 @@ import {
   purgesUserDataOnFinish,
   requiresNewerWorld,
   SPEC_VERSION_CURRENT,
+  SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
   slotToEventId,
   entityResolveData,
   stripEventDataRefs,
@@ -394,6 +396,7 @@ function hookFromDoc(data: FirebaseFirestore.DocumentData): Hook {
       createdAt: fromFirestoreTimestamp(data.createdAt) || new Date(),
       metadata: deserializeNestedArrays(data.metadata),
       isSystem: data.isSystem,
+      claimedFrom: data.claimedFrom,
     }),
   );
 }
@@ -1567,12 +1570,143 @@ export function createStorage(
             status: 400,
           });
         }
-        const hookData = eventData as { token: string; metadata?: unknown; isSystem?: boolean };
+        const hookData = eventData as {
+          token: string;
+          metadata?: unknown;
+          isSystem?: boolean;
+          force?: boolean;
+        };
         if (!hookData.token) {
           debug('[hook_created] Missing token in eventData');
         }
         const hookRef = runRef.collection('hooks').doc(correlationId);
         const tokenRef = firestore.collection('hooks_by_token').doc(hookData.token);
+
+        // `createHook({ experimental_force: true })`: one transaction appends
+        // hook_disposed{forceClaimedBy} to the victim's log, deletes its hook,
+        // re-points the token and journals the claimer's hook_created. The
+        // victim's hook document is in the read set of any concurrent
+        // hook_received, so exactly one of them wins the commit.
+        const takeOverToken = async (
+          tx: Transaction,
+          allocator: SlotAllocator,
+          existing: FirebaseFirestore.DocumentData,
+        ): Promise<{ event: Event; hook?: Hook }> => {
+          // A hook_created already journaled for this hook means this is a
+          // replay, whether or not the token has since moved on again.
+          const own = await tx.get(
+            eventsCol
+              .where('correlationId', '==', correlationId)
+              .where('eventType', '==', 'hook_created')
+              .limit(1),
+          );
+          if (!own.empty) {
+            throw new EntityConflictError(`Hook "${correlationId}" already created`);
+          }
+
+          const victimRunId = String(existing.runId);
+          const victimHookId = String(existing.hookId);
+          const victimRunRef = firestore.collection('workflow_runs').doc(victimRunId);
+          const victimHookRef = victimRunRef.collection('hooks').doc(victimHookId);
+          const [victimRunSnap, victimHookSnap] = await tx.getAll(victimRunRef, victimHookRef);
+          const victimRun = victimRunSnap.exists
+            ? (victimRunSnap.data() as FirebaseFirestore.DocumentData)
+            : undefined;
+          const victimRunning =
+            victimRun !== undefined && !isTerminalWorkflowRunStatus(String(victimRun.status));
+
+          // A victim whose runtime cannot read a force-claim disposal would
+          // hang on it, so it is never taken from: the claimer gets the
+          // ordinary conflict, marked as declined on purpose.
+          if (
+            victimRunning &&
+            (typeof victimRun.specVersion === 'number' ? victimRun.specVersion : 0) <
+              SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM
+          ) {
+            const { eventRef, record } = allocator.allocate({
+              eventType: 'hook_conflict',
+              eventData: {
+                token: hookData.token,
+                conflictingRunId: victimRunId,
+                forceRefusedReason: 'victim-spec-version',
+              },
+            });
+            tx.create(eventRef, record);
+            return { event: stripEventDataRefs(parseEventRecord(record), resolveData) };
+          }
+
+          const claimedFrom = compact({
+            runId: victimRunId,
+            hookId: victimHookId,
+            ...(victimRunning && {
+              workflowName: victimRun.workflowName,
+              deploymentId: victimRun.deploymentId,
+              runSpecVersion: victimRun.specVersion,
+            }),
+          });
+
+          if (victimRunning) {
+            const disposalData = {
+              token: hookData.token,
+              forceClaimedBy: { runId: effectiveRunId, hookId: correlationId },
+            };
+            if (victimRunId === effectiveRunId) {
+              const disposal = allocator.allocate({
+                eventType: 'hook_disposed',
+                correlationId: victimHookId,
+                eventData: disposalData,
+              });
+              tx.create(disposal.eventRef, disposal.record);
+            } else {
+              // Read outside the transaction's read set, like readMaxSlot:
+              // the create at the slot-named document arbitrates the race.
+              const victimEvents = victimRunRef.collection('events');
+              const tail = await victimEvents.orderBy('eventId', 'desc').limit(1).get();
+              const tailSlot = tail.empty ? FIRST_EVENT_SLOT - 1 : eventIdToSlot(tail.docs[0].id);
+              if (tailSlot === null) {
+                throw new WorkflowWorldError(
+                  `Run "${victimRunId}" predates slot identity and cannot accept new events.`,
+                  { status: 500 },
+                );
+              }
+              const disposedId = slotToEventId(tailSlot + 1);
+              tx.create(victimEvents.doc(disposedId), {
+                runId: victimRunId,
+                eventId: disposedId,
+                eventType: 'hook_disposed',
+                correlationId: victimHookId,
+                eventData: serializeEventData(disposalData),
+                specVersion: victimRun.specVersion ?? effectiveSpecVersion,
+                createdAt: new Date(),
+              });
+            }
+          }
+          if (victimHookSnap.exists) tx.delete(victimHookRef);
+
+          const { eventRef, record } = allocator.allocate({
+            eventData: { ...eventData, forceClaimedFrom: claimedFrom },
+          });
+          const hookDoc = {
+            runId: effectiveRunId,
+            hookId: correlationId,
+            token: hookData.token,
+            ownerId: '',
+            projectId: '',
+            environment: '',
+            specVersion: effectiveSpecVersion,
+            createdAt: new Date(),
+            metadata: serializeNestedArrays(hookData.metadata),
+            claimedFrom,
+            ...(hookData.isSystem !== undefined ? { isSystem: hookData.isSystem } : {}),
+          };
+          tx.create(eventRef, record);
+          tx.set(hookRef, hookDoc);
+          tx.set(tokenRef, hookDoc);
+          return {
+            event: stripEventDataRefs(parseEventRecord(record), resolveData),
+            hook: HookSchema.parse(compact({ ...hookDoc, metadata: hookData.metadata })),
+          };
+        };
 
         result = await runEventTransaction(async (tx, allocator) => {
           const [runSnap, tokenSnap] = await tx.getAll(runRef, tokenRef);
@@ -1632,6 +1766,10 @@ export function createStorage(
                 event: stripEventDataRefs(parseEventRecord(record), resolveData),
                 hook: hookFromDoc(existing),
               };
+            }
+
+            if (hookData.force === true) {
+              return await takeOverToken(tx, allocator, existing);
             }
 
             // Cross-hook / cross-run conflict: a different (runId, hookId)
@@ -1756,6 +1894,35 @@ export function createStorage(
             firestore.collectionGroup('hooks').where('hookId', '==', correlationId).limit(1),
           );
           if (hookQuery.empty) {
+            // A hook another run took over answers with a redirect, so the
+            // resume follows the token instead of dropping the payload.
+            const disposal = await tx.get(
+              eventsCol
+                .where('correlationId', '==', correlationId)
+                .where('eventType', '==', 'hook_disposed')
+                .limit(1),
+            );
+            const disposed = disposal.empty
+              ? undefined
+              : (deserializeEventData(disposal.docs[0].data().eventData) as
+                  | { token?: string; forceClaimedBy?: { runId?: string; hookId?: string } }
+                  | undefined);
+            const claimedBy = disposed?.forceClaimedBy;
+            if (typeof claimedBy?.runId === 'string' && typeof claimedBy.hookId === 'string') {
+              const requestToken = (eventData as { token?: unknown } | undefined)?.token;
+              const token = typeof requestToken === 'string' ? requestToken : disposed?.token;
+              const successor = token
+                ? await tx.get(firestore.collection('hooks_by_token').doc(token))
+                : undefined;
+              const owner = successor?.exists
+                ? (successor.data() as FirebaseFirestore.DocumentData)
+                : undefined;
+              throw new HookForceClaimedError(
+                token ?? '',
+                typeof owner?.runId === 'string' ? owner.runId : claimedBy.runId,
+                typeof owner?.hookId === 'string' ? owner.hookId : claimedBy.hookId,
+              );
+            }
             throw new HookNotFoundError(correlationId);
           }
           assertSpecSupported(
