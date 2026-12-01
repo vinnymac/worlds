@@ -1,6 +1,10 @@
 import { ulid } from 'ulid';
 import { parse } from '@fantasticfour/shared';
-import { expectEventType, expectRejectedWith } from '@fantasticfour/testing';
+import {
+  describeStorageContract,
+  expectEventType,
+  expectRejectedWith,
+} from '@fantasticfour/testing';
 import { MySqlContainer } from '@testcontainers/mysql';
 import { RedisContainer } from '@testcontainers/redis';
 import { EntityConflictError, TooEarlyError } from '@workflow/errors';
@@ -129,6 +133,8 @@ describe('Storage (MySQL + Redis integration)', () => {
     await mysqlContainer?.stop();
     await redisContainer?.stop();
   });
+
+  describeStorageContract(() => ({ events, runs, steps }));
 
   it('matches status arrays and strips only step inputs from create and list', async () => {
     const pending = await createRun();
