@@ -1,5 +1,5 @@
 import { SPEC_VERSION_RATE_LIMITS } from '@workflow/world';
-import type { Event } from '@workflow/world';
+import type { CreateEventRequest, Event } from '@workflow/world';
 import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
 import { IN_BAND_SEQ_AT_RUN_CREATION } from '@workflow/world';
 import { capabilities } from '../src/capabilities.js';
@@ -131,6 +131,141 @@ describe('Storage (MySQL integration)', () => {
     await pool?.end();
     await connection?.end();
     await container?.stop();
+  });
+
+  describe('hook resume deduplication', () => {
+    const specVersion = mintedSpecVersion(process.env, capabilities);
+    const params = { resumeId: 'resume-1', resumePayloadDigest: 'digest-1' };
+    const hookId = 'resume-hook';
+    const token = 'resume-token';
+    const received = {
+      eventType: 'hook_received',
+      correlationId: hookId,
+      eventData: { token, payload: ['resume'] },
+    } satisfies CreateEventRequest;
+
+    async function createRunWithHook() {
+      const { run } = await events.create(null, {
+        eventType: 'run_created',
+        specVersion,
+        eventData: { deploymentId: 'test', workflowName: 'resume-test', input: [] },
+      });
+      if (!run) throw new Error('Expected run to be created');
+      await events.create(run.runId, {
+        eventType: 'hook_created',
+        correlationId: hookId,
+        eventData: { token },
+      });
+      return run.runId;
+    }
+
+    async function listDeliveries(runId: string) {
+      const { data } = await events.list({ runId });
+      return data.filter((event) => event.eventType === 'hook_received');
+    }
+
+    it('returns the first delivery even after the hook is disposed and the run is cancelled', async () => {
+      expect(capabilities.hookResumeDedup).toBe(true);
+      const runId = await createRunWithHook();
+      const { event } = await events.create(runId, received, params);
+      if (!event) throw new Error('Expected hook delivery');
+      expect(event).toMatchObject({ resumeId: params.resumeId, eventData: received.eventData });
+      await events.create(runId, { eventType: 'hook_disposed', correlationId: hookId });
+      await events.create(runId, { eventType: 'run_cancelled' });
+      const retry = await events.create(runId, received, params);
+      expect(retry.event).toEqual(event);
+      expect(await events.get(runId, event.eventId)).toEqual(event);
+      expect(await listDeliveries(runId)).toEqual([event]);
+    });
+
+    it('converges 16 concurrent deliveries without consuming extra slots', async () => {
+      const runId = await createRunWithHook();
+      const results = await Promise.all(
+        Array.from({ length: 16 }, () => events.create(runId, received, params)),
+      );
+      const [first] = results;
+      expect(first?.event).toMatchObject({
+        eventId: slotToEventId(3),
+        resumeId: params.resumeId,
+      });
+      for (const result of results) expect(result.event).toEqual(first?.event);
+      expect(await listDeliveries(runId)).toEqual([first?.event]);
+      const { event } = await events.create(runId, received, { resumeId: 'resume-next' });
+      expect(event?.eventId).toBe(slotToEventId(4));
+    });
+
+    it('recovers the committed delivery after the write loses its response', async () => {
+      const runId = await createRunWithHook();
+      const transaction = db.transaction.bind(db);
+      const lostResponse = new Error('Lost response after commit');
+      const fault = vi.spyOn(db, 'transaction').mockImplementationOnce(async (write, config) => {
+        await transaction(write, config);
+        throw lostResponse;
+      });
+      try {
+        await expect(events.create(runId, received, params)).rejects.toBe(lostResponse);
+      } finally {
+        fault.mockRestore();
+      }
+      const committed = await listDeliveries(runId);
+      expect(committed).toHaveLength(1);
+      expect(committed[0]).toMatchObject({ resumeId: params.resumeId });
+      const retry = await events.create(runId, received, params);
+      expect(retry.event).toEqual(committed[0]);
+      expect(await listDeliveries(runId)).toEqual(committed);
+    });
+
+    it('delivers distinct resume IDs on the same hook', async () => {
+      const runId = await createRunWithHook();
+      const first = await events.create(runId, received, params);
+      const second = await events.create(
+        runId,
+        { ...received, eventData: { token, payload: ['second'] } },
+        { resumeId: 'resume-2', resumePayloadDigest: 'digest-2' },
+      );
+      expect(second.event).toMatchObject({
+        resumeId: 'resume-2',
+        eventData: { payload: ['second'] },
+      });
+      expect(second.event?.eventId).not.toBe(first.event?.eventId);
+      expect(await listDeliveries(runId)).toEqual([first.event, second.event]);
+    });
+
+    it('rejects reuse of a resume ID with a different hook or digest', async () => {
+      const runId = await createRunWithHook();
+      const { event } = await events.create(runId, received, params);
+      await expect(
+        events.create(runId, { ...received, correlationId: 'other-hook' }, params),
+      ).rejects.toThrow(EntityConflictError);
+      await expect(
+        events.create(runId, received, { ...params, resumePayloadDigest: 'other-digest' }),
+      ).rejects.toThrow(EntityConflictError);
+      expect(await listDeliveries(runId)).toEqual([event]);
+    });
+
+    it('appends unkeyed batch hook deliveries independently of keyed deliveries', async () => {
+      const runId = await createRunWithHook();
+      const { event } = await events.create(runId, received, params);
+      const batch = [{ event: received }];
+      const first = await events.createBatch?.(runId, batch);
+      const second = await events.createBatch?.(runId, batch);
+      expect(first).toMatchObject({
+        allocated: 1,
+        results: [{ status: 200, event: { eventId: slotToEventId(4) } }],
+      });
+      expect(second).toMatchObject({
+        allocated: 1,
+        results: [{ status: 200, event: { eventId: slotToEventId(5) } }],
+      });
+      const deliveries = await listDeliveries(runId);
+      expect(deliveries.map((delivery) => delivery.resumeId)).toEqual([
+        params.resumeId,
+        undefined,
+        undefined,
+      ]);
+      expect((await events.create(runId, received, params)).event).toEqual(event);
+      expect(await listDeliveries(runId)).toEqual(deliveries);
+    });
   });
 
   const actualNow = Date.now;

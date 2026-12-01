@@ -289,16 +289,16 @@ describe('Audit: adversarial v5 migration probes', () => {
       const t2Insert = c2
         .query(RAW_SLOT_INSERT, [run.runId, run.runId])
         .then(() => (t2State = 'resolved'))
-        .catch((e) => {
+        .catch((error: unknown) => {
           t2State = 'rejected';
-          throw e;
+          return error;
         });
       await new Promise((r) => setTimeout(r, 700));
       expect(t2State).toBe('pending'); // blocked on the duplicate-key wait
 
       // T1 commits; T2's insert must now fail with ER_DUP_ENTRY on PRIMARY.
       await c1.commit();
-      await expect(t2Insert).rejects.toMatchObject({ code: 'ER_DUP_ENTRY' });
+      expect(await t2Insert).toMatchObject({ code: 'ER_DUP_ENTRY' });
 
       // Retry inside the SAME still-open T2 transaction (what insertEventRow
       // does). READ COMMITTED must let it see T1's commit and take slot 3.
