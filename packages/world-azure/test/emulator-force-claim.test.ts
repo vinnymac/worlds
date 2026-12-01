@@ -696,6 +696,7 @@ describe.skipIf(IS_WINDOWS)('hookForceClaim (real Cosmos DB emulator)', () => {
     hookRetention: { active: true },
     atomicStartHook: { active: true },
     inBandFence: true,
+    rateLimits: true,
   };
   inBandFenceConformance({
     name: 'azure',

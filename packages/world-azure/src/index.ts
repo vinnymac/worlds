@@ -23,6 +23,10 @@ export interface AzureWorldConfig {
   /** Per-run event ceiling reported on `run_started`
    * (`EventResult.maxEvents`). Defaults to `WORKFLOW_MAX_EVENTS`, then 25,000. */
   maxEventsPerRun?: number;
+  /** Namespace for rate limit keys, so worlds sharing a database keep separate limits. Defaults to `workflow`. */
+  rateLimitScope?: string;
+  /** How long a rate reservation may wait for its event before another writer reclaims it. Defaults to 60 s. */
+  rateLeaseMs?: number;
 }
 
 /**
@@ -69,7 +73,7 @@ export function createAzureWorld(
   config: AzureWorldConfig = {},
 ): World & { start(): Promise<void>; close(): Promise<void> } {
   // Refuses a forced spec this world cannot honour before any client is built.
-  const specVersion = resolveMintedSpecVersion({ inBandFence: true });
+  const specVersion = resolveMintedSpecVersion({ inBandFence: true, rateLimits: true });
 
   const databaseName = config.databaseName || process.env.COSMOS_DATABASE || 'workflow';
   const queueName = config.queueName || process.env.SERVICE_BUS_QUEUE || 'workflow-queue';
@@ -185,7 +189,6 @@ export function createAzureWorld(
     // compliant by construction: no pre-assigned positions, no noop sealing.
     specVersion,
 
-    // Not declared: rateLimits.
     // hookForceClaim converges through a transfer record on the token document.
     // dynamicWorkflowCode is inline only, and every delivery is authenticated.
     capabilities: {
@@ -194,6 +197,7 @@ export function createAzureWorld(
       hookRetention: { active: true },
       atomicStartHook: { active: true },
       inBandFence: true,
+      rateLimits: true,
       dynamicWorkflowCode: true,
     },
 
@@ -258,6 +262,8 @@ export function createAzureWorld(
         hooksByTokenContainer: db.container(CONTAINER_HOOKS_BY_TOKEN),
         deploymentId,
         maxEventsPerRun: config.maxEventsPerRun,
+        rateLimitScope: config.rateLimitScope,
+        rateLeaseMs: config.rateLeaseMs,
         purgeStreams: (runId) => streamer.purgeRun(runId),
       });
       storageInstance = storage;
