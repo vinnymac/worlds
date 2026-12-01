@@ -109,6 +109,10 @@ budget; `runs.cancelMany` cancels each run through the atomic cancel script and
 reports a per-run outcome; `queue.queueBatch` pipelines every enqueue script in
 one round trip and reports a malformed entry without failing the batch.
 
+`experimental_snapshots` keeps one snapshot envelope per run, stored as raw
+bytes. A save on an ended run stores nothing, and the terminal run transition
+deletes the snapshot in the same script that ends the run.
+
 ## Data Retention
 
 A run started with `retention: 0` (the `$retention` attribute set to `"0"`)

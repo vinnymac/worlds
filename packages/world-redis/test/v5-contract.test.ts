@@ -7,7 +7,7 @@ import {
   RunNotSupportedError,
   WorkflowRunNotFoundError,
 } from '@workflow/errors';
-import type { Event, WorkflowRun } from '@workflow/world';
+import { slotToEventId, type Event, type WorkflowRun } from '@workflow/world';
 import { Redis } from 'ioredis';
 import { ulid } from 'ulid';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, test, vi } from 'vitest';
@@ -15,6 +15,7 @@ import {
   createEventsStorage,
   createHooksStorage,
   createRunsStorage,
+  createSnapshotsStorage,
   createStepsStorage,
 } from '../src/storage.js';
 import { capabilities } from '../src/capabilities.js';
@@ -558,6 +559,50 @@ describe('stable v5 contract (Redis integration)', () => {
           eventData: { writer: { type: 'workflow' }, changes },
         }),
       ).rejects.toMatchObject({ name: 'AttributeValidationError' });
+    });
+  });
+
+  describe('experimental_snapshots', () => {
+    const metadata = {
+      eventsCursor: slotToEventId(1),
+      createdAt: new Date(),
+      eventCount: 1,
+      formatVersion: 4,
+      clockMs: 100,
+      rngDraws: 7,
+      serdeRootPtr: 3,
+      lastUlid: ulid(),
+      engineVersion: 'test',
+    };
+
+    it('round-trips snapshot bytes with their metadata and clears them at termination', async () => {
+      const run = await startedRun();
+      const snapshots = createSnapshotsStorage({ redis, keyPrefix });
+      expect(await snapshots.load(run.runId)).toBeNull();
+      await snapshots.save(run.runId, bytes(1, 2), metadata);
+      const latest = { ...metadata, eventsCursor: null, eventCount: 2 };
+      const data = new Uint8Array(70_000).map((_, i) => i % 251);
+      await snapshots.save(run.runId, data, latest);
+      expect(await snapshots.load(run.runId)).toEqual({ data, metadata: latest });
+
+      await events.create(run.runId, { eventType: 'run_cancelled' });
+      expect(await snapshots.load(run.runId)).toBeNull();
+      // A save racing the end of the run stores nothing.
+      await snapshots.save(run.runId, data, latest);
+      expect(await snapshots.load(run.runId)).toBeNull();
+      await snapshots.delete(run.runId);
+      await snapshots.delete(run.runId);
+    });
+
+    it('refuses a snapshot of a missing run and deletes on request', async () => {
+      const snapshots = createSnapshotsStorage({ redis, keyPrefix });
+      await expect(snapshots.save('wrun_missing', bytes(1), metadata)).rejects.toBeInstanceOf(
+        WorkflowRunNotFoundError,
+      );
+      const run = await startedRun();
+      await snapshots.save(run.runId, bytes(5), metadata);
+      await snapshots.delete(run.runId);
+      expect(await snapshots.load(run.runId)).toBeNull();
     });
   });
 
