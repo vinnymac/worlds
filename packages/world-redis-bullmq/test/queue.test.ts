@@ -5,7 +5,7 @@
  * blocking-connection hygiene.
  */
 import http from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { type AddressInfo, connect, createServer as createNetServer, type Socket } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { RedisContainer } from '@testcontainers/redis';
 import type { QueuePayload, ValidQueueName } from '@workflow/world';
@@ -18,6 +18,7 @@ interface Delivery {
   queueName: string;
   messageId: string;
   attempt: number;
+  deliveryCount: number;
   at: number;
 }
 
@@ -58,6 +59,7 @@ describe('BullMQ queue audit', () => {
           queueName: String(req.headers['x-vqs-queue-name']),
           messageId: String(req.headers['x-vqs-message-id']),
           attempt: Number(req.headers['x-vqs-message-attempt']),
+          deliveryCount: Number(req.headers['x-vqs-message-delivery-count']),
           at: Date.now(),
         };
         deliveries.push(d);
@@ -114,6 +116,55 @@ describe('BullMQ queue audit', () => {
       // deliveries 2 and 3 must be delayed by ~300ms each, not immediate retries
       expect(got[1].at - got[0].at).toBeGreaterThanOrEqual(250);
       expect(got[2].at - got[1].at).toBeGreaterThanOrEqual(250);
+    } finally {
+      await world.close();
+      redis.disconnect();
+    }
+  }, 30_000);
+
+  test('maxConcurrency: one spec 9 run gets one orchestrator delivery at a time, steps never wait', async () => {
+    const mark = since();
+    const spans: { messageId: string; start: number; end: number }[] = [];
+    responder = (d, res) => {
+      setTimeout(() => {
+        spans.push({ messageId: d.messageId, start: d.at, end: Date.now() });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+      }, 300);
+    };
+    const run = { runId: 'wrun_serial', runSpecVersion: 9 } as unknown as QueuePayload;
+    const step = {
+      runId: 'wrun_serial',
+      stepId: 'step_1',
+      runSpecVersion: 9,
+    } as unknown as QueuePayload;
+    const { redis, world } = makeWorld('aud_serial_');
+    try {
+      await world.start();
+      const orchestrator = await Promise.all([
+        world.queue(wf('wrun_serial'), run),
+        world.queue(wf('wrun_serial'), run),
+        world.queue(wf('wrun_serial'), run),
+      ]);
+      const stepMsg = await world.queue(wf('wrun_serial'), step);
+      const deadline = Date.now() + 20_000;
+      while (spans.length < 4 && Date.now() < deadline) await sleep(50);
+      const got = newSince(mark);
+      expect(got).toHaveLength(4);
+      // Time parked behind the lease is not a delivery.
+      for (const d of got) expect(d.deliveryCount).toBe(1);
+
+      const runSpans = spans
+        .filter((s) => orchestrator.some((o) => o.messageId === s.messageId))
+        .sort((a, b) => a.start - b.start);
+      expect(runSpans).toHaveLength(3);
+      for (let i = 1; i < runSpans.length; i++) {
+        expect(runSpans[i].start).toBeGreaterThanOrEqual(runSpans[i - 1].end);
+      }
+      // Woken by the release, not by the 5s backstop.
+      expect(runSpans[2].start - runSpans[0].end).toBeLessThan(2_000);
+      const stepSpan = spans.find((s) => s.messageId === stepMsg.messageId);
+      expect(stepSpan?.start).toBeLessThan(runSpans[0].end);
     } finally {
       await world.close();
       redis.disconnect();
@@ -395,6 +446,42 @@ describe('BullMQ queue audit', () => {
       probe.disconnect();
     } finally {
       await world.close();
+      redis.disconnect();
+    }
+  }, 30_000);
+  test('close() returns while its Redis connections are reconnecting', async () => {
+    const target = new URL(redisUrl);
+    const sockets = new Set<Socket>();
+    const proxy = createNetServer((client) => {
+      const upstream = connect(Number(target.port), target.hostname);
+      for (const [a, b] of [
+        [client, upstream],
+        [upstream, client],
+      ] as const) {
+        sockets.add(a);
+        a.pipe(b);
+        a.on('error', () => b.destroy());
+        a.on('close', () => b.destroy());
+      }
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+    const proxyUrl = `redis://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    const redis = new Redis(proxyUrl, { maxRetriesPerRequest: null });
+    redis.on('error', () => {});
+    const world = createQueue(redis, { redis: proxyUrl, jobPrefix: 'aud_down_', baseUrl });
+    try {
+      await world.start();
+      await new Promise<void>((resolve) => {
+        proxy.close(() => resolve());
+        for (const socket of sockets) socket.destroy();
+      });
+      await sleep(300);
+      const outcome = await Promise.race([
+        world.close().then(() => 'closed'),
+        sleep(5_000).then(() => 'still closing'),
+      ]);
+      expect(outcome).toBe('closed');
+    } finally {
       redis.disconnect();
     }
   }, 30_000);

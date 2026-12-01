@@ -16,4 +16,7 @@ export const capabilities: WorldCapabilities = {
   // One script checks the key's arrival time and commits the decided event;
   // rate events are single writes since this World has no events.createBatch.
   rateLimits: true,
+  // A spec 9 run's orchestrator deliveries hold a per-run lease; the others
+  // park delayed until its release wakes them. Step jobs skip it.
+  maxConcurrency: true,
 };
