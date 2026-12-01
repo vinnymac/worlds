@@ -53,6 +53,8 @@ import {
   entityResolveData,
   EventSchema,
   eventIdToSlot,
+  decodeSnapshotEnvelope,
+  encodeSnapshotEnvelope,
   FIRST_EVENT_SLOT,
   HookSchema,
   IN_BAND_SEQ_AT_RUN_CREATION,
@@ -907,9 +909,10 @@ const LUA_PURGE_RUN_FN = `
  * KEYS[7] = run expiry marker key
  * KEYS[8] = steps by run index key
  * KEYS[9] = streams by run set key
- * KEYS[10] = in-band fence key
- * KEYS[11] = event mirror stream key
- * KEYS[12] = expiry marker key
+ * KEYS[10] = snapshot key
+ * KEYS[11] = in-band fence key
+ * KEYS[12] = event mirror stream key
+ * KEYS[13] = expiry marker key
  * ARGV[1] = SHA-1 of the expected current run JSON
  * ARGV[2] = updated run JSON
  * ARGV[3] = run ID
@@ -917,7 +920,7 @@ const LUA_PURGE_RUN_FN = `
  * ARGV[5] = event JSON (placeholder id; '' = record no event)
  * ARGV[6] = placeholder
  * ARGV[7] = event key prefix
- * ARGV[8] = release hooks and waits ("1" or "0")
+ * ARGV[8] = release hooks, waits and the snapshot ("1" or "0")
  * ARGV[9] = purged run JSON ('' = keep the data)
  * ARGV[10] = hook key prefix
  * ARGV[11] = hook token key prefix
@@ -975,6 +978,7 @@ const LUA_RUN_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_PURGE_RUN_FN}
       redis.call('DEL', ARGV[12] .. correlationId)
     end
     redis.call('DEL', KEYS[6])
+    redis.call('DEL', KEYS[10])
   end
   if ARGV[9] ~= '' then
     redis.call('SET', KEYS[1], ARGV[9])
@@ -1063,6 +1067,30 @@ const LUA_PURGE_RUN = `${LUA_PURGE_RUN_FN}
 `;
 
 /**
+ * Store a run's snapshot envelope unless the run has ended; the terminal
+ * transition deletes the snapshot in its own script, so none outlives it.
+ *
+ * KEYS[1] = run key
+ * KEYS[2..4] = completed, failed, cancelled run status index keys
+ * KEYS[5] = snapshot key
+ * ARGV[1] = run ID
+ * ARGV[2] = envelope bytes
+ * Returns: -1 if the run doesn't exist, 0 if it has ended, 1 when stored
+ */
+const LUA_SAVE_SNAPSHOT = `
+  if redis.call('EXISTS', KEYS[1]) == 0 then
+    return -1
+  end
+  for i = 2, 4 do
+    if redis.call('ZSCORE', KEYS[i], ARGV[1]) then
+      return 0
+    end
+  end
+  redis.call('SET', KEYS[5], ARGV[2])
+  return 1
+`;
+
+/**
  * Resolve a pagination cursor to its rank in the index. A cursor that no
  * longer resolves (bogus input, or the entity was deleted while paginating)
  * fails loudly instead of silently skipping the first item of the index.
@@ -1098,13 +1126,14 @@ const SCRIPTS = {
   wfCreateWaitWithEvent: { numberOfKeys: 8, lua: LUA_CREATE_WAIT_WITH_EVENT },
   wfCasCompleteWaitWithEvent: { numberOfKeys: 7, lua: LUA_CAS_COMPLETE_WAIT_WITH_EVENT },
   wfAttrSetWithEvent: { numberOfKeys: 7, lua: LUA_ATTR_SET_WITH_EVENT },
-  wfRunTransitionWithEvent: { numberOfKeys: 12, lua: LUA_RUN_TRANSITION_WITH_EVENT },
+  wfRunTransitionWithEvent: { numberOfKeys: 13, lua: LUA_RUN_TRANSITION_WITH_EVENT },
   wfStepTransitionWithEvent: { numberOfKeys: 11, lua: LUA_STEP_TRANSITION_WITH_EVENT },
   wfPurgeRun: { numberOfKeys: 6, lua: LUA_PURGE_RUN },
+  wfSaveSnapshot: { numberOfKeys: 5, lua: LUA_SAVE_SNAPSHOT },
 } as const;
 
 type ScriptName = keyof typeof SCRIPTS;
-type ScriptFn = (...args: string[]) => Promise<unknown>;
+type ScriptFn = (...args: (string | Buffer)[]) => Promise<unknown>;
 type RedisWithScripts = Redis & Record<ScriptName, ScriptFn>;
 
 /** Clients that already have the scripts attached; every storage factory calls
@@ -1951,6 +1980,7 @@ export function createEventsStorage(config: RedisStorageConfig): Storage['events
       runExpiredKey(runId),
       stepsIndexKey(runId),
       streamsByRunKey(runId),
+      `${keyPrefix}snapshot:${runId}`,
       inBandFenceKey(runId),
       eventMirrorKey(runId),
       runExpiredKey(runId),
@@ -3851,6 +3881,42 @@ export function createStepsStorage(config: RedisStorageConfig): Storage['steps']
 /**
  * Create storage for hooks using Redis strings and sorted sets
  */
+/** VM snapshots: one envelope per run, gone once the run ends. */
+export function createSnapshotsStorage(
+  config: RedisStorageConfig,
+): NonNullable<Storage['experimental_snapshots']> {
+  const { redis, keyPrefix } = config;
+  const scripts = withScripts(redis);
+  const snapshotKey = (runId: string) => `${keyPrefix}snapshot:${runId}`;
+  const statusKey = (status: string) => `${keyPrefix}runs:by_status:${status}`;
+  return {
+    async save(runId, data, metadata) {
+      const result = await scripts.wfSaveSnapshot(
+        `${keyPrefix}run:${runId}`,
+        statusKey('completed'),
+        statusKey('failed'),
+        statusKey('cancelled'),
+        snapshotKey(runId),
+        runId,
+        Buffer.from(encodeSnapshotEnvelope(metadata, data)),
+      );
+      if (result === -1) throw new WorkflowRunNotFoundError(runId);
+    },
+    async load(runId) {
+      const stored = await redis.getBuffer(snapshotKey(runId));
+      if (!stored) return null;
+      const envelope = decodeSnapshotEnvelope(
+        new Uint8Array(stored.buffer, stored.byteOffset, stored.byteLength),
+      );
+      if (!envelope) throw new Error(`Snapshot of run "${runId}" is not a snapshot envelope`);
+      return envelope;
+    },
+    async delete(runId) {
+      await redis.del(snapshotKey(runId));
+    },
+  };
+}
+
 export function createHooksStorage(config: RedisStorageConfig): Storage['hooks'] {
   const { redis, keyPrefix } = config;
 

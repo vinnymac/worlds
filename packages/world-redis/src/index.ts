@@ -9,6 +9,7 @@ import {
   createEventsStorage,
   createHooksStorage,
   createRunsStorage,
+  createSnapshotsStorage,
   createStepsStorage,
 } from './storage.js';
 import { createStreamer, type StreamStats } from './streamer.js';
@@ -26,6 +27,7 @@ function createStorage(
     events: createEventsStorage(config),
     hooks: createHooksStorage(config),
     steps: createStepsStorage(config),
+    experimental_snapshots: createSnapshotsStorage(config),
   };
 }
 
