@@ -10,6 +10,7 @@ import {
 } from '@workflow/world';
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
   boolean,
   customType,
   index,
@@ -183,6 +184,19 @@ export const steps = schema.table(
     specVersion: integer('spec_version'),
   } satisfies DrizzlishOfType<Cborized<Step, 'input' | 'output' | 'error'>>,
   (tb) => [index().on(tb.runId), index().on(tb.status)],
+);
+
+export const rateLimits = schema.table(
+  'workflow_rate_limits',
+  {
+    scope: varchar('scope', { length: 64 }).notNull(),
+    key: varchar('key', { length: 64 }).notNull(),
+    tatUs: bigint('tat_us', { mode: 'number' }),
+  },
+  (table) => [
+    primaryKey({ columns: [table.scope, table.key] }),
+    index('idx_workflow_rate_limits_expiry').on(table.scope, table.tatUs),
+  ],
 );
 
 export const inBandFences = schema.table('workflow_in_band_fences', {
