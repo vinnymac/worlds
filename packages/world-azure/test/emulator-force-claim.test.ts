@@ -707,18 +707,43 @@ describe.skipIf(IS_WINDOWS)('hookForceClaim (real Cosmos DB emulator)', () => {
     secondEvents: () => newStorage().events,
   });
   const actualNow = Date.now;
+  let advanced = 0;
   atomicStartHookConformance({
     name: 'azure',
     storage: () => storage(),
     capabilities: () => declared,
     newRunId: () => `wrun_${ulid(Date.now())}`,
     secondEvents: () => newStorage().events,
+    // The token claim and the run commit in different partitions, so a crash
+    // between them leaves a claim with no run: stage it with that crash.
+    // stageAcceptedRowlessCandidate stays unset: the accepted decision commits
+    // in the run's own batch, so an accepted candidate always has its run.
+    async stageUnacknowledgedClaim(runId, token) {
+      const crashing = newStorage(
+        crashOnBatch(runsContainer, createsEvent('run_created')),
+        hooksContainer,
+      );
+      await expect(
+        crashing.events.create(runId, {
+          eventType: 'run_created',
+          eventData: {
+            deploymentId: DEPLOYMENT,
+            workflowName: `staged-${n++}`,
+            input: [],
+            startHook: { token },
+          },
+        }),
+      ).rejects.toThrow('simulated crash');
+    },
     retentionReadsAdvanceClock: true,
     advanceClock(ms) {
-      if (ms === 0) vi.useRealTimers();
-      else {
+      if (ms === 0) {
+        advanced = 0;
+        vi.useRealTimers();
+      } else {
+        advanced += ms;
         vi.useFakeTimers({ toFake: ['Date'] });
-        vi.setSystemTime(actualNow() + ms);
+        vi.setSystemTime(actualNow() + advanced);
       }
     },
   });
