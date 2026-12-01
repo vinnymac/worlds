@@ -118,6 +118,13 @@ export function createWorld(
     specVersion,
 
     // dynamicWorkflowCode is inline only, and every delivery is authenticated.
+    // Undeclared on purpose:
+    // maxConcurrency: Cloud Tasks limits dispatches per queue, never per run.
+    // invoke: the queue is asynchronous only, with no exclusive active runner.
+    // experimental_queueHold: a sender cannot claim a queued task for inline work.
+    // resolvedHookResume: no refusal path guarantees nothing was written for cached delivery.
+    // deploymentAffinity: deployment ids do not route deliveries to immutable builds.
+    // rateEventsInBatch: needs events.createBatch, which this world does not implement.
     capabilities: {
       hookResumeDedup: true,
       hookForceClaim: true,
