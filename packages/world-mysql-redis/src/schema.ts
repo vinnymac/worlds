@@ -21,6 +21,8 @@ import {
   primaryKey,
   text,
   timestamp,
+  uniqueIndex,
+  varbinary,
   varchar,
 } from 'drizzle-orm/mysql-core';
 import { Cbor, type Cborized } from './cbor.js';
@@ -116,10 +118,10 @@ export const events = schema.table(
     eventDataJson: json('payload'),
     eventData: Cbor<unknown>()('payload_cbor'),
     specVersion: int('spec_version'),
-    // `resumeId` is omitted deliberately: this world does not advertise lazy
-    // hook-resume dedup, so it never persists the resume idempotency key.
+    resumeId: varbinary('resume_id', { length: 1020 }),
+    resumePayloadDigest: varchar('resume_payload_digest', { length: 255 }),
   } satisfies DrizzlishOfType<
-    Cborized<Omit<Event, 'resumeId'> & { eventData?: undefined }, 'eventData'>
+    Cborized<Event & { eventData?: undefined }, 'eventData'> & { resumePayloadDigest?: string }
   >,
   (tb) => [
     // Event ids are per-run slot positions, so `evnt_...0001` exists once per
@@ -127,6 +129,7 @@ export const events = schema.table(
     // globally-unique ULIDs, which this key also admits. The key leads with
     // runId, so it also serves every by-run lookup and range scan.
     primaryKey({ columns: [tb.runId, tb.eventId] }),
+    uniqueIndex('workflow_events_resume_unique').on(tb.runId, tb.resumeId),
     index('idx_workflow_events_correlation_id').on(tb.correlationId),
     // The entity-creation unique guard (step_created / hook_created /
     // wait_created / attr_set once per (run, correlation)) lives in
