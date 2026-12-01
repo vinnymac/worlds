@@ -104,21 +104,7 @@ const legacyEventUlid = monotonicFactory();
  * with `MAX_EVENTS_EXCEEDED` once the replay log reaches it. */
 const DEFAULT_MAX_EVENTS_PER_RUN = 25_000;
 
-/** Positions one insert tries before giving up (concurrent-write storm only). */
-const SLOT_INSERT_MAX_ATTEMPTS = 40;
-/** Collisions that retry immediately: the duplicate-key check already waited
- * on the conflicting writer's commit, so an extra sleep buys nothing. */
-const SLOT_INSERT_IMMEDIATE_ATTEMPTS = 8;
-const SLOT_INSERT_BASE_DELAY_MS = 2;
-const SLOT_INSERT_MAX_DELAY_MS = 40;
-
-/**
- * Isolation for every transaction an event insert can run inside. A lost
- * slot race retries inside the same transaction, which only terminates if
- * the retry can see rows committed since the transaction began. MySQL's
- * default REPEATABLE READ pins the first statement's snapshot; READ
- * COMMITTED takes a fresh one per statement.
- */
+// Each append reads the log after acquiring the slot marker lock.
 const SLOT_INSERT_TRANSACTION = { isolationLevel: 'read committed' } as const;
 
 export interface EventsStorageOptions {
@@ -239,95 +225,71 @@ interface InsertedEventRow {
   occurredAt: Date | null;
 }
 
-/**
- * Inserts one event row, retrying while the position it computed is taken.
- * The slot is computed inside the INSERT (see {@link nextSlotId}) and the
- * composite primary key on (run_id, id) arbitrates the race: a loser's
- * duplicate-key check has already waited on the winner's commit, so the
- * retry re-reads a store that has advanced. MySQL statements do not poison
- * their transaction on error, so the loop can live inside one; that
- * transaction must be READ COMMITTED (see {@link SLOT_INSERT_TRANSACTION}).
- *
- * `db` must be a transaction: it pins the connection, and the read-back
- * below relies on read-own-writes. While our slot is uncommitted, no other
- * writer can commit anything at or above it for this run (density: they
- * must pass through our slot first and block on the duplicate check), so
- * the run's max id inside this transaction is exactly the row we inserted.
- *
- * Returns `undefined` only for a fixed-id insert that lost, where the
- * conflict is the caller's answer rather than something to retry.
- */
+async function lockSlotMarker(db: DrizzleOrTx, runId: string): Promise<void> {
+  const [marker] = await db
+    .select({ runId: schema.eventSlots.runId })
+    .from(schema.eventSlots)
+    .where(eq(schema.eventSlots.runId, runId))
+    .for('update');
+  if (!marker) throw new Error(`Missing event slot marker for run "${runId}"`);
+}
+
+// The marker serializes appends. The log determines the next slot.
 async function insertEventRow(
   db: DrizzleOrTx,
   values: EventRowInsert,
 ): Promise<InsertedEventRow | undefined> {
   const events = schema.events;
-  const allocates = typeof values.eventId !== 'string';
-  for (let attempt = 0; ; attempt++) {
-    try {
-      if (typeof values.eventId === 'string') {
-        await db.insert(events).values({
-          runId: values.runId,
-          eventId: values.eventId,
-          correlationId: values.correlationId,
-          eventType: values.eventType,
-          eventData: values.eventData,
-          occurredAt: values.occurredAt,
-          specVersion: values.specVersion,
-        });
-      } else {
-        const payload = values.eventData != null ? Buffer.from(encode(values.eventData)) : null;
-        const occurredAt = values.occurredAt ? toUtcSqlTimestamp(values.occurredAt) : null;
-        await db.execute(
-          sql`INSERT INTO ${events} (\`id\`, \`run_id\`, \`type\`, \`correlation_id\`, \`payload_cbor\`, \`occurred_at\`, \`spec_version\`) SELECT ${values.eventId}, ${values.runId}, ${values.eventType}, ${values.correlationId ?? null}, ${payload}, ${occurredAt}, ${values.specVersion}`,
-        );
-      }
-    } catch (error: unknown) {
-      if (isDuplicateKeyError(error, 'workflow_events.PRIMARY')) {
-        if (!allocates) {
-          return undefined;
-        }
-        if (attempt >= SLOT_INSERT_MAX_ATTEMPTS) {
-          throw new WorkflowWorldError(
-            `Could not allocate an event slot for run "${values.runId}" after ${SLOT_INSERT_MAX_ATTEMPTS} attempts`,
-            { status: 503 },
-          );
-        }
-        if (attempt >= SLOT_INSERT_IMMEDIATE_ATTEMPTS) {
-          const delay = Math.min(
-            SLOT_INSERT_MAX_DELAY_MS,
-            SLOT_INSERT_BASE_DELAY_MS * 2 ** (attempt - SLOT_INSERT_IMMEDIATE_ATTEMPTS),
-          );
-          await sleep(Math.random() * delay);
-        }
-        continue;
-      }
-      // Every other unique violation raises, which is what lets callers
-      // translate a dedup conflict on workflow_events_entity_creation_unique.
-      throw error;
+  if (typeof values.eventId !== 'string') await lockSlotMarker(db, values.runId);
+  try {
+    if (typeof values.eventId === 'string') {
+      await db.insert(events).values({
+        runId: values.runId,
+        eventId: values.eventId,
+        correlationId: values.correlationId,
+        eventType: values.eventType,
+        eventData: values.eventData,
+        occurredAt: values.occurredAt,
+        specVersion: values.specVersion,
+      });
+    } else {
+      const payload = values.eventData != null ? Buffer.from(encode(values.eventData)) : null;
+      const occurredAt = values.occurredAt ? toUtcSqlTimestamp(values.occurredAt) : null;
+      await db.execute(
+        sql`INSERT INTO ${events} (\`id\`, \`run_id\`, \`type\`, \`correlation_id\`, \`payload_cbor\`, \`occurred_at\`, \`spec_version\`) SELECT ${values.eventId}, ${values.runId}, ${values.eventType}, ${values.correlationId ?? null}, ${payload}, ${occurredAt}, ${values.specVersion}`,
+      );
     }
-    // MySQL has no INSERT ... RETURNING; re-read the committed row. For an
-    // allocated slot the run's max id inside this transaction is our row
-    // (see the density argument above); for a fixed id, read it directly.
-    const where =
-      typeof values.eventId === 'string'
-        ? and(eq(events.runId, values.runId), eq(events.eventId, values.eventId))
-        : eq(events.runId, values.runId);
-    const [row] = await db
-      .select({
-        eventId: events.eventId,
-        createdAt: events.createdAt,
-        occurredAt: events.occurredAt,
-      })
-      .from(events)
-      .where(where)
-      .orderBy(desc(events.eventId))
-      .limit(1);
-    if (!row) {
-      throw new EntityConflictError(`Event for run "${values.runId}" could not be created`);
+  } catch (error: unknown) {
+    if (
+      typeof values.eventId === 'string' &&
+      isDuplicateKeyError(error, 'workflow_events.PRIMARY')
+    ) {
+      return undefined;
     }
-    return row;
+    // Every other unique violation raises, which is what lets callers
+    // translate a dedup conflict on workflow_events_entity_creation_unique.
+    throw error;
   }
+  // MySQL has no INSERT ... RETURNING; re-read the committed row. For an
+  // allocated slot the run's max id inside this transaction is our row.
+  const where =
+    typeof values.eventId === 'string'
+      ? and(eq(events.runId, values.runId), eq(events.eventId, values.eventId))
+      : eq(events.runId, values.runId);
+  const [row] = await db
+    .select({
+      eventId: events.eventId,
+      createdAt: events.createdAt,
+      occurredAt: events.occurredAt,
+    })
+    .from(events)
+    .where(where)
+    .orderBy(desc(events.eventId))
+    .limit(1);
+  if (!row) {
+    throw new EntityConflictError(`Event for run "${values.runId}" could not be created`);
+  }
+  return row;
 }
 
 /**
