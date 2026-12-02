@@ -56,11 +56,15 @@ injection:
   The SQL worlds add a nullable unique key on (run_id, resume_id) in a new
   migration.
 - rateEventsInBatch with events.createBatch: world-mysql, world-mysql-redis,
-  world-postgres-redis, world-cloudflare, world-redis, world-redis-bullmq and
-  world-upstash. The redis family plans a batch in JS and commits it in one
-  script that rechecks every read. The others cannot admit a batch
-  at consecutive slots in one atomic step and leave it undeclared; the
-  runtime falls back to single writes, so no feature is lost.
+  world-postgres-redis, world-cloudflare, world-redis, world-redis-bullmq,
+  world-upstash, world-azure and world-firestore-tasks. The redis family plans
+  a batch in JS and commits it in one script that rechecks every read. Azure
+  commits one Cosmos transactional batch per run and refuses a batch over 100
+  operations or 2 MiB. Firestore commits one transaction. world-nats-jetstream
+  cannot admit a batch at consecutive slots in one atomic step and leaves it
+  undeclared; the runtime falls back to single writes, so no feature is lost.
+  hook_received is refused inside a batch because a batch item carries no
+  resume id to deduplicate on.
 - maxConcurrency: the three SQL worlds, world-redis and world-redis-bullmq.
   The rest have no per-run delivery gate that holds across processes.
 - events.subscribe: every world except world-upstash, whose REST transport
