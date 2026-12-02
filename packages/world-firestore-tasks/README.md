@@ -153,14 +153,28 @@ Declared capabilities:
   snapshot when the budget ends) and `queueBatch` (Cloud Tasks has no batch send,
   so it runs the single sends 10 at a time and reports each entry).
 
-- Not declared: `runs.cancelMany`, `events.createBatch` and `rateEventsInBatch`.
-  `@workflow/world-postgres` 5.5.1 has no `cancelMany`, and the runtime's bulk
-  cancel (`@workflow/core` 5.8.1 `cancelRuns`) skips the wake that its single
-  `cancelRun` sends to a spec 9 run, so the per-run loop is the correct one.
-  `createBatch` must commit all items at consecutive slots or none; each event
-  type here is its own read-then-commit handler (a Firestore transaction cannot read after its first write), so a batch would need
-  every handler rewritten as a pure planner. The runtime writes the events one
-  by one instead, and `rateEventsInBatch` needs `createBatch`.
+- `events.createBatch` and `rateEventsInBatch`: one Firestore transaction plans
+  every item and commits once, so the block takes consecutive slots with no
+  other writer between its items (a racing writer that takes a slot below the
+  block fails the commit and the whole batch replans against the advanced log).
+  Handlers stage their writes on an in-memory overlay (`src/event-tx.ts`), so
+  each item reads what the earlier items wrote and a refused item rolls back only
+  its own writes. Per item: a refusal answers its status and code, and later
+  items of the same entity are answered `409 batch-earlier-position-failed`.
+  `allocated` counts the admitted items; a stale `expectedSeqInBand` refuses the
+  whole block with 412. Rate events must end the batch and are decided in order;
+  past 25 decisions per attempt the rest answer `503 rate-batch-deferred` with
+  nothing committed, and the runtime sends them again. A batch carries at most
+  100 items and is refused, never split. `run_created`, `run_started`,
+  `run_cancelled`, `hook_created`, `hook_disposed`, `attr_set`, `hook_received`
+  (resume dedup keys on a `resumeId` a batch item cannot carry) and
+  `rate_failed` are refused with 400. A retried in-band batch is refused with
+  412; a retried plain batch answers 409 per item.
+
+- Not declared: `runs.cancelMany`. `@workflow/world-postgres` 5.5.1 has no
+  `cancelMany`, and the runtime's bulk cancel (`@workflow/core` 5.8.1
+  `cancelRuns`) skips the wake that its single `cancelRun` sends to a spec 9
+  run, so the per-run loop is the correct one.
 
 - Also not declared: `maxConcurrency` (Cloud Tasks limits dispatches per queue,
   never per run, so the in-band fence alone keeps overlap safe), `invoke`,

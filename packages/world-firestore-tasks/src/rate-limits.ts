@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import type { Firestore, Transaction } from '@google-cloud/firestore';
+import type { Firestore } from '@google-cloud/firestore';
+import type { EventTx } from './event-tx.js';
 import { EntityConflictError, TooEarlyError, WorkflowWorldError } from '@workflow/errors';
 import {
   assertRateLimitKeyAllowed,
@@ -33,7 +34,7 @@ export type CommittedRateEvent =
 export interface RateDecision {
   committed: CommittedRateEvent;
   /** Stage the writes once the committed event's slot is known. */
-  apply(tx: Transaction, slot: number): void;
+  apply(tx: EventTx, slot: number): void;
 }
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -46,7 +47,7 @@ function invalid(error: unknown, fallback: string): WorkflowWorldError {
 
 /** Decide a reservation. Reads only; the key's new time is staged by `apply`. */
 async function reserve(
-  tx: Transaction,
+  tx: EventTx,
   firestore: Firestore,
   scope: string,
   request: Reservation,
@@ -123,7 +124,7 @@ async function reserve(
 }
 
 export interface RateWriteContext {
-  tx: Transaction;
+  tx: EventTx;
   firestore: Firestore;
   scope: string;
   runRef: FirebaseFirestore.DocumentReference;
@@ -144,7 +145,7 @@ export async function decideRateWrite(context: RateWriteContext): Promise<RateDe
 
   const stage = (
     reserved: Awaited<ReturnType<typeof reserve>>,
-  ): ((tx: Transaction, slot: number) => void) => {
+  ): ((tx: EventTx, slot: number) => void) => {
     return (writer, slot) => {
       if (reserved.tatUs !== undefined) {
         writer.set(firestore.collection(RATE_LIMITS_COLLECTION).doc(reserved.limitKey), {

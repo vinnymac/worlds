@@ -124,13 +124,13 @@ export function createWorld(
     // experimental_queueHold: a sender cannot claim a queued task for inline work.
     // resolvedHookResume: no refusal path guarantees nothing was written for cached delivery.
     // deploymentAffinity: deployment ids do not route deliveries to immutable builds.
-    // rateEventsInBatch: needs events.createBatch, which this world does not implement.
     capabilities: {
       hookResumeDedup: true,
       hookForceClaim: true,
       hookRetention: { active: true },
       inBandFence: true,
       rateLimits: true,
+      rateEventsInBatch: true,
       atomicStartHook: { active: true },
       dynamicWorkflowCode: true,
     },
