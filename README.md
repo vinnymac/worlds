@@ -28,7 +28,7 @@ dependency pins live in the `catalog` block of `pnpm-workspace.yaml`.
 
 - **[@fantasticfour/world-azure](./packages/world-azure)**: Azure Cosmos DB + Service Bus World implementation with Change Feed streaming.
 
-- **[@fantasticfour/world-cloudflare](./packages/world-cloudflare)**: Cloudflare Durable Objects World implementation with edge-native SQLite storage and global <10ms latency.
+- **[@fantasticfour/world-cloudflare](./packages/world-cloudflare)**: Cloudflare World implementation on Durable Objects with SQLite storage, Queues and KV, running the workflow runtime in Workers.
 
 - **[@fantasticfour/world-firestore-tasks](./packages/world-firestore-tasks)**: GCP Firestore + Cloud Tasks World implementation with real-time streaming and excellent developer experience.
 
