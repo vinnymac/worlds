@@ -23,7 +23,7 @@ describe('rate reservations', () => {
           },
         },
       ],
-      { inBand: true, expectedSeqInBand: 1, eventCount: 1 }
+      { inBand: true, expectedSeqInBand: 1, eventCount: 1 },
     );
     expect(result.results[0]?.status).not.toBe(200);
     expect(result.results[1]?.status).toBe(200);
