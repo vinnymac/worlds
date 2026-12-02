@@ -115,10 +115,25 @@ Declared capabilities:
   key nor the call moved since the decision, stores the new arrival time and
   commits the decided event; a lost race decides again. The arrival time
   expires once it lapses.
+- `rateEventsInBatch`: `events.createBatch` decides trailing `rate_created`
+  and `rate_acquired` items in order, after the fence, against the arrival
+  times earlier items in the same batch moved. A key that keeps moving under
+  the batch defers that item and every later rate item with a retryable
+  `503 rate-batch-deferred`; nothing is reserved for them.
 
-Not declared: `rateEventsInBatch` (the World has no `events.createBatch`, so
-rate events are single writes) and `resolvedHookResume` (the storage API has
-no cached Hook delivery endpoint).
+Not declared: `resolvedHookResume` (the storage API has no cached Hook
+delivery endpoint).
+
+`events.createBatch` takes up to 100 step, wait, `run_completed`,
+`run_failed` and rate events. The World plans every item in JavaScript against
+the values it read, then one script checks the fence and that none of those
+values moved, and commits the whole plan: consecutive slots, entity changes,
+index updates, the run's release and retention purge, and the stream mirror.
+If a value moved, nothing is written and the World plans again. Each item gets
+the status its single write would get; a refused item takes no slot and
+refuses the later items for the same entity. A stale fence refuses the whole
+block with a 412. `hook_received` is not batchable, because a batch item
+cannot carry a `resumeId`.
 
 Every entity change commits in one Lua script together with its event, so a
 run or step never changes state without the matching event in the log.
