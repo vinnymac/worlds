@@ -2,8 +2,6 @@ import type { WorldCapabilities } from '@workflow/world';
 
 // Left out (each fails closed):
 // invoke: deliveries are asynchronous HTTP POSTs; nothing keeps one runner per run processing inputs.
-// rateEventsInBatch, events.createBatch: each event type is decided by its own script, so a
-//   batch cannot commit consecutive slots atomically with per-item outcomes.
 // resolvedHookResume: The storage API has no cached Hook delivery endpoint.
 // deploymentAffinity: the deployment id is configured (default upstash-default) and routes nothing.
 // maxConcurrency: QStash would need per-run flow control this repo cannot test, and loopback
@@ -28,4 +26,7 @@ export const capabilities: WorldCapabilities = {
   inBandFence: true,
   // One script checks the key's arrival time and commits the decided event.
   rateLimits: true,
+  // events.createBatch plans the batch in JS and commits it in one script that
+  // rechecks every read, so its rate events take consecutive slots in order.
+  rateEventsInBatch: true,
 };

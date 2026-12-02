@@ -11,15 +11,19 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import type {
+  BatchEventItemResult,
+  BatchEventRequest,
   BulkCancelWorkflowRunResult,
   BulkCancelWorkflowRunsRequest,
   BulkCancelWorkflowRunsResult,
+  CreateEventBatchParams,
   CreateEventParams,
   CreateEventRequest,
   DeleteRunDataResult,
   DeleteRunsDataRequest,
   DeleteRunsDataResult,
   Event,
+  EventBatchResult,
   EventLogSnapshot,
   EventResult,
   GetEventParams,
@@ -93,6 +97,12 @@ import {
   type RateRequest,
   rateKeyDigest,
 } from './rate-limits.js';
+import {
+  EARLIER_POSITION_FAILED,
+  groupBatchRequests,
+  RATE_DEFERRED,
+  refusedItem,
+} from './event-batch.js';
 import { parseStoredEvents, resolveEventData } from './stored-event.js';
 import { compact, stringify, parse } from './util.js';
 
@@ -114,6 +124,21 @@ const MAX_CAS_ATTEMPTS = 5;
 /** Rate commits retry while other reservations move the key; each failed
  * attempt means another commit landed, so the key always makes progress. */
 const MAX_RATE_ATTEMPTS = 64;
+
+/** Step writes `create` accepts without reading their run (upstream parity). */
+const SKIP_RUN_VALIDATION: ReadonlySet<string> = new Set(['step_completed', 'step_retrying']);
+
+/** Replans a batch makes before it reports contention. */
+const MAX_BATCH_ATTEMPTS = 32;
+
+/** Lost commits on one rate key after which a batch defers its rate items. */
+const RATE_DEFER_AFTER = 4;
+
+/** wfApplyBatch's first payload ARGV. */
+const BATCH_PAYLOAD_ARGV = 9;
+
+/** A batch's own earlier append, as a correlation's latest event. */
+const BATCH_APPEND = '\u0000batch';
 
 /** Re-read interval of `runs.waitForTerminalStatus`; REST has no push. */
 const TERMINAL_WAIT_POLL_MS = 1000;
@@ -232,6 +257,156 @@ const START_HOOK_DECISION_TTL_MS = START_HOOK_CANDIDATE_MAX_AGE_MS + 60 * 60 * 1
 
 /** The error a script returns for a stale in-band count. */
 const IN_BAND_SUPERSEDED_REPLY = 'IN_BAND_SUPERSEDED';
+
+/** The refusal a run in terminal `status` gives an event; the idempotent
+ * repeat of `run_cancelled` is the caller's to answer first. */
+function refuseOnTerminalRun(
+  data: CreateEventRequest | RunCreatedEventRequest,
+  runId: string,
+  status: string,
+): void {
+  if (data.eventType === 'run_started') {
+    throw new RunExpiredError(`Workflow run "${runId}" is already in terminal state "${status}"`);
+  }
+  if (isTerminalRunEventType(data.eventType)) {
+    throw new EntityConflictError(`Cannot transition run from terminal state "${status}"`);
+  }
+  // A lazy step_started creates a step, so it is refused here too.
+  if (isChildEntityCreationEvent(data)) {
+    throw new EntityConflictError(
+      `Cannot create new entities on run in terminal state "${status}"`,
+    );
+  }
+  if (data.eventType === 'attr_set') {
+    throw new EntityConflictError(`Cannot set attributes on run in terminal state "${status}"`);
+  }
+}
+
+/**
+ * The refusal a step event (other than step_created) gets from its step and
+ * run: `step` is null when absent, `runStatus` undefined when unread.
+ */
+function refuseStepEvent(
+  data: CreateEventRequest | RunCreatedEventRequest,
+  stepId: string,
+  step: Step | null,
+  lazyStart: boolean,
+  runStatus: string | undefined,
+): void {
+  if (!step) {
+    if (!lazyStart) throw new WorkflowWorldError(`Step "${stepId}" not found`, { status: 404 });
+    return;
+  }
+  // Lazy start exactly-once gate: a lazy step_started always CREATES the
+  // step. An existing step means a concurrent handler won the create;
+  // EntityConflictError maps to `skipped` in the runtime's executeStep.
+  if (lazyStart) throw new EntityConflictError(`Step "${stepId}" already created`);
+  if (isTerminalStepStatus(step.status)) {
+    throw new EntityConflictError(`Cannot modify step in terminal state "${step.status}"`);
+  }
+  // A step_started begins work nothing will consume on a finished run,
+  // so it is refused even when a redelivery finds the step running.
+  if (runStatus !== undefined && isTerminalWorkflowRunStatus(runStatus)) {
+    if (step.status !== 'running' || data.eventType === 'step_started') {
+      throw new RunExpiredError(
+        `Cannot ${data.eventType === 'step_started' ? 'start' : 'modify non-running'} step on run in terminal state "${runStatus}"`,
+      );
+    }
+  }
+}
+
+type StepUpdateRequest = Extract<
+  CreateEventRequest,
+  { eventType: 'step_started' | 'step_completed' | 'step_failed' | 'step_retrying' }
+>;
+
+/** The fields a step transition sets on its existing step. */
+function stepUpdateFields(
+  data: StepUpdateRequest,
+  existing: Step,
+  now: Date,
+): Record<string, unknown> {
+  switch (data.eventType) {
+    case 'step_started':
+      // Retry backoff gate: reject early starts so the queue redelivers
+      // after the remaining backoff instead of burning retry attempts.
+      if (existing.retryAfter && existing.retryAfter.getTime() > Date.now()) {
+        throw new TooEarlyError(
+          `Cannot start step "${data.correlationId}": retryAfter timestamp has not been reached yet`,
+          { retryAfter: Math.ceil((existing.retryAfter.getTime() - Date.now()) / 1000) },
+        );
+      }
+      return {
+        status: 'running' as const,
+        attempt: existing.attempt + 1,
+        startedAt: existing.startedAt ?? now,
+        retryAfter: undefined,
+      };
+    case 'step_completed':
+      return { status: 'completed' as const, output: data.eventData?.result, completedAt: now };
+    case 'step_failed':
+      // The serialized error is stored verbatim.
+      return { status: 'failed' as const, error: data.eventData.error, completedAt: now };
+    case 'step_retrying':
+      return {
+        status: 'pending' as const,
+        error: data.eventData.error,
+        retryAfter: data.eventData.retryAfter,
+      };
+  }
+}
+
+/** A step as step_created (or, already started, a lazy step_started) creates it. */
+function newStepEntity(
+  runId: string,
+  stepId: string,
+  creation: { stepName: string; input: unknown },
+  specVersion: number,
+  now: Date,
+  started: boolean,
+): Record<string, unknown> {
+  return {
+    runId,
+    stepId,
+    stepName: creation.stepName,
+    input: creation.input,
+    ...(started
+      ? { status: 'running' as const, attempt: 1, startedAt: now }
+      : { status: 'pending' as const, attempt: 0 }),
+    specVersion,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+/** A wait as wait_created creates it. */
+function newWaitEntity(
+  runId: string,
+  correlationId: string,
+  resumeAt: Date,
+  specVersion: number,
+  now: Date,
+): Record<string, unknown> {
+  return {
+    waitId: `${runId}-${correlationId}`,
+    runId,
+    status: 'waiting' as const,
+    resumeAt,
+    completedAt: undefined,
+    createdAt: now,
+    updatedAt: now,
+    specVersion,
+  };
+}
+
+/** The fields run_completed / run_failed set besides status and timestamps. */
+function terminalRunFields(
+  data: Extract<CreateEventRequest, { eventType: 'run_completed' | 'run_failed' }>,
+): Record<string, unknown> {
+  return data.eventType === 'run_completed'
+    ? { output: data.eventData?.output, error: undefined }
+    : { output: undefined, error: data.eventData.error, errorCode: data.eventData.errorCode };
+}
 
 // ============================================================
 // Lua Scripts for Atomic Multi-Key Writes
@@ -883,6 +1058,49 @@ const LUA_PURGE_RUN_FN = `
   end
 `;
 
+/** Release a finished run's hooks (honoring retention), waits and snapshot. */
+const LUA_RELEASE_RUN_FN = `
+  local function releaseRun(hooksIdx, waitsIdx, snapshotKey, hookPrefix, tokenPrefix, waitPrefix, nowMs)
+    local keptUntil = 0
+    for _, hookId in ipairs(redis.call('ZRANGE', hooksIdx, 0, -1)) do
+      local hookKey = hookPrefix .. hookId
+      local raw = redis.call('GET', hookKey)
+      local hook = raw and cjson.decode(raw) or {}
+      local tokenKey = type(hook['token']) == 'string' and tokenPrefix .. hook['token'] or nil
+      local owner = tokenKey and redis.call('GET', tokenKey)
+      if owner and string.sub(owner, 1, 1) == '{' then
+        local ok, claim = pcall(cjson.decode, owner)
+        owner = ok and type(claim) == 'table' and claim['hookId'] or owner
+      end
+      local retainUntil = tonumber(hook['retainUntilMs'])
+      if retainUntil and retainUntil > nowMs then
+        -- Retained: readable, refusing deliveries, holding its token.
+        redis.call('PEXPIREAT', hookKey, retainUntil)
+        if owner == hookId then
+          redis.call('PEXPIREAT', tokenKey, retainUntil)
+        end
+        keptUntil = math.max(keptUntil, retainUntil)
+      else
+        if owner == hookId then
+          redis.call('DEL', tokenKey)
+        end
+        redis.call('DEL', hookKey)
+        redis.call('ZREM', hooksIdx, hookId)
+      end
+    end
+    if keptUntil > 0 then
+      redis.call('PEXPIREAT', hooksIdx, keptUntil)
+    else
+      redis.call('DEL', hooksIdx)
+    end
+    for _, correlationId in ipairs(redis.call('ZRANGE', waitsIdx, 0, -1)) do
+      redis.call('DEL', waitPrefix .. correlationId)
+    end
+    redis.call('DEL', waitsIdx)
+    redis.call('DEL', snapshotKey)
+  end
+`;
+
 /**
  * Atomically transition a run (CAS + status index move) AND append its
  * event. Terminal transitions also release the run's hooks (but keep a hook
@@ -920,7 +1138,7 @@ const LUA_PURGE_RUN_FN = `
  * Returns: [-1, ''] if the run doesn't exist, [0, ''] on CAS mismatch,
  *          [1, eventId] on success
  */
-const LUA_RUN_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_PURGE_RUN_FN}
+const LUA_RUN_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_PURGE_RUN_FN}${LUA_RELEASE_RUN_FN}
   local existing = redis.call('GET', KEYS[1])
   if not existing then
     return {-1, ''}
@@ -936,49 +1154,93 @@ const LUA_RUN_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_PURGE_RUN_FN}
     eventId = appendEvent(KEYS[4], '', ARGV[7], ARGV[5], ARGV[6])
   end
   if ARGV[8] == '1' then
-    local keptUntil = 0
-    for _, hookId in ipairs(redis.call('ZRANGE', KEYS[5], 0, -1)) do
-      local hookKey = ARGV[10] .. hookId
-      local raw = redis.call('GET', hookKey)
-      local hook = raw and cjson.decode(raw) or {}
-      local tokenKey = type(hook['token']) == 'string' and ARGV[11] .. hook['token'] or nil
-      local owner = tokenKey and redis.call('GET', tokenKey)
-      if owner and string.sub(owner, 1, 1) == '{' then
-        local ok, claim = pcall(cjson.decode, owner)
-        owner = ok and type(claim) == 'table' and claim['hookId'] or owner
-      end
-      local retainUntil = tonumber(hook['retainUntilMs'])
-      if retainUntil and retainUntil > tonumber(ARGV[4]) then
-        -- Retained: readable, refusing deliveries, holding its token.
-        redis.call('PEXPIREAT', hookKey, retainUntil)
-        if owner == hookId then
-          redis.call('PEXPIREAT', tokenKey, retainUntil)
-        end
-        keptUntil = math.max(keptUntil, retainUntil)
-      else
-        if owner == hookId then
-          redis.call('DEL', tokenKey)
-        end
-        redis.call('DEL', hookKey)
-        redis.call('ZREM', KEYS[5], hookId)
-      end
-    end
-    if keptUntil > 0 then
-      redis.call('PEXPIREAT', KEYS[5], keptUntil)
-    else
-      redis.call('DEL', KEYS[5])
-    end
-    for _, correlationId in ipairs(redis.call('ZRANGE', KEYS[6], 0, -1)) do
-      redis.call('DEL', ARGV[12] .. correlationId)
-    end
-    redis.call('DEL', KEYS[6])
-    redis.call('DEL', KEYS[10])
+    releaseRun(KEYS[5], KEYS[6], KEYS[10], ARGV[10], ARGV[11], ARGV[12], tonumber(ARGV[4]))
   end
   if ARGV[9] ~= '' then
     redis.call('SET', KEYS[1], ARGV[9])
     purgeRunData(KEYS[7], KEYS[8], ARGV[13], KEYS[4], ARGV[7], KEYS[9], ARGV[14], KEYS[11])
   end
   return {1, eventId}
+`;
+
+/**
+ * Commit a planned event batch in one execution: every guard the plan was
+ * decided under is checked before anything is written, so the block lands at
+ * consecutive slots with no other writer in between, or not at all.
+ *
+ * KEYS[1] = events by run index key
+ * KEYS[2] = run key
+ * KEYS[3] = hooks by run index key
+ * KEYS[4] = waits by run index key
+ * KEYS[5] = steps by run index key
+ * KEYS[6] = streams by run set key
+ * KEYS[7] = snapshot key
+ * KEYS[8] = resume claims hash
+ * KEYS[9] = expiry marker key
+ * KEYS[10] = in-band fence key
+ * ARGV[1] = plan JSON: {guards: [kind, key, expected][], ops: op[]}. A 'get'
+ *   guard expects 'sha1:' + SHA-1 of the key's value ('' = absent), a 'top'
+ *   guard the latest member of a correlation index ('' = empty).
+ * ARGV[2] = event key prefix
+ * ARGV[3] = now (ms), for hook retention
+ * ARGV[4..8] = hook, hook token, wait, step and run stream key prefixes
+ * ARGV[9..] = payloads the ops name by ARGV index; the last ARGV is the fence
+ * Ops (ARGV indexes as numbers, 0 = none):
+ *   {'append', corrKey|'', event, scrubbedEvent, placeholder}
+ *   {'set', key, value, scrubbedValue}
+ *   {'zadd', key, score, member} / {'zrem', key, member}
+ *   {'tat', key, value, expireAtMs}
+ *   {'release'} / {'purge', purgedRun}
+ * The scrubbed variants are stored once the run's data was purged.
+ * Returns: [0, key] when a guard failed (nothing written), else
+ *          [1, eventId, scrubbed (0|1), ...] per append
+ */
+const LUA_APPLY_BATCH = `${LUA_APPEND_EVENT_FN}${LUA_PURGE_RUN_FN}${LUA_RELEASE_RUN_FN}
+  local plan = cjson.decode(ARGV[1])
+  for _, guard in ipairs(plan.guards) do
+    local have
+    if guard[1] == 'top' then
+      have = redis.call('ZREVRANGE', guard[2], 0, 0)[1] or ''
+    else
+      local raw = redis.call('GET', guard[2])
+      have = raw and 'sha1:' .. redis.sha1hex(raw) or ''
+    end
+    if have ~= guard[3] then
+      return {0, guard[2]}
+    end
+  end
+  local function pick(full, scrubbed)
+    if scrubbed > 0 and redis.call('EXISTS', KEYS[9]) == 1 then
+      return ARGV[scrubbed], 1
+    end
+    return ARGV[full], 0
+  end
+  local reply = {1}
+  for _, op in ipairs(plan.ops) do
+    local kind = op[1]
+    if kind == 'append' then
+      local json, scrubbed = pick(op[3], op[4])
+      reply[#reply + 1] = appendEvent(KEYS[1], op[2], ARGV[2], json, op[5])
+      reply[#reply + 1] = scrubbed
+    elseif kind == 'set' then
+      redis.call('SET', op[2], (pick(op[3], op[4])))
+    elseif kind == 'zadd' then
+      redis.call('ZADD', op[2], op[3], op[4])
+    elseif kind == 'zrem' then
+      redis.call('ZREM', op[2], op[3])
+    elseif kind == 'tat' then
+      redis.call('SET', op[2], op[3])
+      redis.call('PEXPIREAT', op[2], op[4])
+    elseif kind == 'release' then
+      releaseRun(KEYS[3], KEYS[4], KEYS[7], ARGV[4], ARGV[5], ARGV[6], tonumber(ARGV[3]))
+    elseif kind == 'purge' then
+      redis.call('SET', KEYS[2], ARGV[op[2]])
+      purgeRunData(KEYS[9], KEYS[5], ARGV[7], KEYS[1], ARGV[2], KEYS[6], ARGV[8], KEYS[8])
+    else
+      error({err = 'unknown batch op ' .. tostring(kind)})
+    end
+  end
+  return reply
 `;
 
 /**
@@ -2648,8 +2910,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     // can reuse it instead of issuing a second billed request for the same
     // key. CAS retries still re-read, since a retry needs a fresh snapshot.
     let validationRun: DigestedRead<WorkflowRun> | null = null;
-    const skipRunValidationEvents = ['step_completed', 'step_retrying'];
-    if (data.eventType !== 'run_created' && !skipRunValidationEvents.includes(data.eventType)) {
+    if (data.eventType !== 'run_created' && !SKIP_RUN_VALIDATION.has(data.eventType)) {
       validationRun = await readWithDigest<WorkflowRun>(redis, runKey(effectiveRunId));
       if (validationRun) {
         currentRun = {
@@ -2856,34 +3117,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         };
       }
 
-      // For run_started on terminal runs, use RunExpiredError so the
-      // runtime knows to exit without retrying.
-      if (data.eventType === 'run_started') {
-        throw new RunExpiredError(
-          `Workflow run "${effectiveRunId}" is already in terminal state "${currentRun.status}"`,
-        );
-      }
-
-      // Other run state transitions are not allowed on terminal runs
-      if (isTerminalRunEventType(data.eventType)) {
-        throw new EntityConflictError(
-          `Cannot transition run from terminal state "${currentRun.status}"`,
-        );
-      }
-
-      // Creating new entities on terminal runs is not allowed. A lazy
-      // step_started creates a step, so it is rejected here too.
-      if (createsChildEntity) {
-        throw new EntityConflictError(
-          `Cannot create new entities on run in terminal state "${currentRun.status}"`,
-        );
-      }
-
-      if (data.eventType === 'attr_set') {
-        throw new EntityConflictError(
-          `Cannot set attributes on run in terminal state "${currentRun.status}"`,
-        );
-      }
+      refuseOnTerminalRun(data, effectiveRunId, currentRun.status);
     }
 
     // Step-related event validation (ordering and terminal state)
@@ -2896,34 +3130,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         validatedStep = StepSchema.parse(compact(parse<Step>(stepData)));
       }
 
-      if (!validatedStep && !lazyStepStart) {
-        throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, { status: 404 });
-      }
-
-      // Lazy start exactly-once gate: a lazy step_started always CREATES the
-      // step. An existing step means a concurrent handler won the create;
-      // EntityConflictError maps to `skipped` in the runtime's executeStep.
-      if (lazyStepStart && validatedStep) {
-        throw new EntityConflictError(`Step "${data.correlationId}" already created`);
-      }
-
-      if (validatedStep) {
-        if (isTerminalStepStatus(validatedStep.status)) {
-          throw new EntityConflictError(
-            `Cannot modify step in terminal state "${validatedStep.status}"`,
-          );
-        }
-
-        // A step_started begins work nothing will consume on a finished run,
-        // so it is refused even when a redelivery finds the step running.
-        if (currentRun && isTerminalWorkflowRunStatus(currentRun.status)) {
-          if (validatedStep.status !== 'running' || data.eventType === 'step_started') {
-            throw new RunExpiredError(
-              `Cannot ${data.eventType === 'step_started' ? 'start' : 'modify non-running'} step on run in terminal state "${currentRun.status}"`,
-            );
-          }
-        }
-      }
+      refuseStepEvent(data, data.correlationId, validatedStep, lazyStepStart, currentRun?.status);
     }
 
     // Hook-related event validation (ordering). A keyed delivery skips it:
@@ -3039,17 +3246,14 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     if (data.eventType === 'step_created') {
       const eventData = data.eventData;
 
-      const newStep = {
-        runId: effectiveRunId,
-        stepId: data.correlationId,
-        stepName: eventData.stepName,
-        input: eventData.input,
-        status: 'pending' as const,
-        attempt: 0,
-        specVersion: effectiveSpecVersion,
-        createdAt: now,
-        updatedAt: now,
-      };
+      const newStep = newStepEntity(
+        effectiveRunId,
+        data.correlationId,
+        eventData,
+        effectiveSpecVersion,
+        now,
+        false,
+      );
       const placeholder = eventIdPlaceholder();
       const event = {
         ...data,
@@ -3250,18 +3454,13 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     // Handle wait_created event: create wait entity + event atomically
     if (data.eventType === 'wait_created') {
       const eventData = data.eventData;
-      const waitCompositeKey = `${effectiveRunId}-${data.correlationId}`;
-
-      const newWait = {
-        waitId: waitCompositeKey,
-        runId: effectiveRunId,
-        status: 'waiting' as const,
-        resumeAt: eventData.resumeAt,
-        completedAt: undefined,
-        createdAt: now,
-        updatedAt: now,
-        specVersion: effectiveSpecVersion,
-      };
+      const newWait = newWaitEntity(
+        effectiveRunId,
+        data.correlationId,
+        eventData.resumeAt,
+        effectiveSpecVersion,
+        now,
+      );
       const placeholder = eventIdPlaceholder();
       const event = {
         ...data,
@@ -3575,39 +3774,17 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       }
     }
 
-    // Handle run_completed event: CAS transition + cleanup hooks/waits
-    if (data.eventType === 'run_completed') {
-      const eventData = data.eventData;
+    // run_completed / run_failed: CAS transition + cleanup hooks/waits. A
+    // run_failed error payload is serialized data and is stored verbatim.
+    if (data.eventType === 'run_completed' || data.eventType === 'run_failed') {
       ({ run, event: committedEvent } = await applyTerminalRunTransition(
         effectiveRunId,
-        'run_completed',
-        'completed',
+        data.eventType,
+        data.eventType === 'run_completed' ? 'completed' : 'failed',
         now,
         eventBody,
         fence,
-        () => ({
-          output: eventData?.output,
-          error: undefined,
-        }),
-      ));
-    }
-
-    // Handle run_failed event: CAS transition + cleanup hooks/waits. The
-    // error payload is serialized data and is stored verbatim.
-    if (data.eventType === 'run_failed') {
-      const eventData = data.eventData;
-      ({ run, event: committedEvent } = await applyTerminalRunTransition(
-        effectiveRunId,
-        'run_failed',
-        'failed',
-        now,
-        eventBody,
-        fence,
-        () => ({
-          output: undefined,
-          error: eventData.error,
-          errorCode: eventData.errorCode,
-        }),
+        () => terminalRunFields(data),
       ));
     }
 
@@ -3713,18 +3890,14 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
         const lazyData = data.eventData as { stepName: string; input: unknown };
         // Created already started: the claim, the synthetic step_created,
         // and the step_started commit in one script.
-        const newStep = {
-          runId: effectiveRunId,
+        const newStep = newStepEntity(
+          effectiveRunId,
           stepId,
-          stepName: lazyData.stepName,
-          input: lazyData.input,
-          status: 'running' as const,
-          attempt: 1,
-          startedAt: now,
-          specVersion: effectiveSpecVersion,
-          createdAt: now,
-          updatedAt: now,
-        };
+          lazyData,
+          effectiveSpecVersion,
+          now,
+          true,
+        );
         const placeholder = eventIdPlaceholder();
         const stepCreatedEvent = {
           eventType: 'step_created' as const,
@@ -3789,79 +3962,25 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
           now,
           eventBody,
           { refuseIfRunTerminal: true, fence },
-          (existing) => {
-            // Retry backoff gate: reject early starts so the queue redelivers
-            // after the remaining backoff instead of burning retry attempts.
-            if (existing.retryAfter && existing.retryAfter.getTime() > Date.now()) {
-              throw new TooEarlyError(
-                `Cannot start step "${stepId}": retryAfter timestamp has not been reached yet`,
-                {
-                  retryAfter: Math.ceil((existing.retryAfter.getTime() - Date.now()) / 1000),
-                },
-              );
-            }
-            return {
-              status: 'running' as const,
-              attempt: existing.attempt + 1,
-              // Only set startedAt on the first start
-              startedAt: existing.startedAt ?? now,
-              // Clear retryAfter now that the step has started
-              retryAfter: undefined,
-            };
-          },
+          (existing) => stepUpdateFields(data, existing, now),
         ));
       }
     }
 
-    // Handle step_completed event: terminal state with output
-    if (data.eventType === 'step_completed' && data.correlationId) {
-      const eventData = data.eventData;
+    // step_completed, step_failed and step_retrying patch the step in place.
+    if (
+      (data.eventType === 'step_completed' ||
+        data.eventType === 'step_failed' ||
+        data.eventType === 'step_retrying') &&
+      data.correlationId
+    ) {
       ({ step, event: committedEvent } = await applyStepUpdate(
         effectiveRunId,
         data.correlationId,
         now,
         eventBody,
         { refuseIfRunTerminal: false, fence },
-        () => ({
-          status: 'completed' as const,
-          output: eventData?.result,
-          completedAt: now,
-        }),
-      ));
-    }
-
-    // Handle step_failed event: terminal state with the serialized error
-    // stored verbatim.
-    if (data.eventType === 'step_failed' && data.correlationId) {
-      const eventData = data.eventData;
-      ({ step, event: committedEvent } = await applyStepUpdate(
-        effectiveRunId,
-        data.correlationId,
-        now,
-        eventBody,
-        { refuseIfRunTerminal: false, fence },
-        () => ({
-          status: 'failed' as const,
-          error: eventData.error,
-          completedAt: now,
-        }),
-      ));
-    }
-
-    // Handle step_retrying event: sets status back to 'pending', records error
-    if (data.eventType === 'step_retrying' && data.correlationId) {
-      const eventData = data.eventData;
-      ({ step, event: committedEvent } = await applyStepUpdate(
-        effectiveRunId,
-        data.correlationId,
-        now,
-        eventBody,
-        { refuseIfRunTerminal: false, fence },
-        () => ({
-          status: 'pending' as const,
-          error: eventData.error,
-          retryAfter: eventData.retryAfter,
-        }),
+        (existing) => stepUpdateFields(data, existing, now),
       ));
     }
 
@@ -3933,6 +4052,561 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
     };
   }
 
+  // ============================================================
+  // Event batches: JS decides every item against a snapshot it reads, and one
+  // wfApplyBatch execution commits the decisions only if nothing it read has
+  // moved. A moved read replans the whole batch.
+  // ============================================================
+
+  type BatchGuard = [kind: 'get' | 'top', key: string, expected: string];
+  type BatchOp =
+    | [kind: 'append', corrKey: string, event: number, scrubbed: number, placeholder: string]
+    | [kind: 'set', key: string, value: number, scrubbed: number]
+    | [kind: 'zadd', key: string, score: string, member: string]
+    | [kind: 'zrem', key: string, member: string]
+    | [kind: 'tat', key: string, value: string, expireAtMs: string]
+    | [kind: 'release']
+    | [kind: 'purge', purgedRun: number];
+
+  /** What a planned item answers with once its block commits. */
+  interface PlannedItem {
+    /** Position of the item's (last) append among the block's appends. */
+    append: number;
+    event: Omit<StoredEventShape, 'eventId'>;
+    scrubbedEvent: Omit<StoredEventShape, 'eventId'>;
+    step?: { full: Record<string, unknown>; scrubbed: Record<string, unknown> };
+    wait?: Record<string, unknown>;
+    run?: Record<string, unknown>;
+  }
+
+  /** A batch's reads (each recorded as a guard) and planned writes. */
+  class BatchPlan {
+    readonly guards = new Map<string, BatchGuard>();
+    readonly ops: BatchOp[] = [];
+    readonly payloads: string[] = [];
+    appends = 0;
+    /** Rate arrival-time keys, by the first item that decided against each. */
+    readonly rateKeys = new Map<string, number>();
+    private readonly read = new Map<string, unknown>();
+    private readonly readTops = new Map<string, string>();
+    private readonly readTypes = new Map<string, string[]>();
+    private written = new Map<string, unknown>();
+    private appended = new Map<string, string[]>();
+    private released = false;
+
+    constructor(readonly runId: string) {}
+
+    /** A key's value as the batch leaves it so far, unparsed or as the client decoded it. */
+    async get(key: string): Promise<unknown> {
+      if (this.written.has(key)) return this.written.get(key) ?? null;
+      if (this.released && key.startsWith(waitKey(this.runId, ''))) return null;
+      if (!this.read.has(key)) {
+        const read = await readWithDigest<unknown>(redis, key);
+        this.read.set(key, read ? read.value : null);
+        this.guards.set(`get:${key}`, ['get', key, read?.digest ?? '']);
+      }
+      return this.read.get(key) ?? null;
+    }
+
+    /** The latest event id of a correlation; '' none, a sentinel for this batch's. */
+    async latest(corrKey: string): Promise<string> {
+      let top = this.readTops.get(corrKey);
+      if (top === undefined) {
+        [top = ''] = await redis.zrange<string[]>(corrKey, 0, 0, { rev: true });
+        this.readTops.set(corrKey, top);
+        this.guards.set(`top:${corrKey}`, ['top', corrKey, top]);
+      }
+      return this.appended.get(corrKey)?.length ? BATCH_APPEND : top;
+    }
+
+    /** The event types logged under a correlation, this batch's included. */
+    async types(corrKey: string): Promise<string[]> {
+      await this.latest(corrKey);
+      let types = this.readTypes.get(corrKey);
+      if (!types) {
+        // Bodies are immutable once written; the top guard covers new ones.
+        const ids = await redis.zrange<string[]>(corrKey, 0, -1);
+        const bodies = ids.length
+          ? await redis.mget<unknown[]>(...ids.map((id) => eventKey(this.runId, id)))
+          : [];
+        types = bodies.map((body) => {
+          if (body === null || body === undefined)
+            throw new Error(`An event of "${corrKey}" is indexed but missing`);
+          return parse<{ eventType: string }>(body).eventType;
+        });
+        this.readTypes.set(corrKey, types);
+      }
+      return [...types, ...(this.appended.get(corrKey) ?? [])];
+    }
+
+    private payload(json: string): number {
+      this.payloads.push(json);
+      return BATCH_PAYLOAD_ARGV + this.payloads.length - 1;
+    }
+
+    set(key: string, value: Record<string, unknown>, scrubbed?: Record<string, unknown>): void {
+      const json = stringify(value);
+      this.ops.push([
+        'set',
+        key,
+        this.payload(json),
+        scrubbed ? this.payload(stringify(scrubbed)) : 0,
+      ]);
+      this.written.set(key, json);
+    }
+
+    zadd(key: string, score: number, member: string): void {
+      this.ops.push(['zadd', key, String(score), member]);
+    }
+
+    zrem(key: string, member: string): void {
+      this.ops.push(['zrem', key, member]);
+    }
+
+    tat(key: string, tatUs: number): void {
+      // A lapsed arrival time decides like none, so the key expires then.
+      this.ops.push(['tat', key, String(tatUs), String(Math.ceil(tatUs / 1000) + 1)]);
+      this.written.set(key, String(tatUs));
+    }
+
+    /** Append an event; returns its position among the block's appends. */
+    append(
+      correlationId: string | undefined,
+      event: Omit<StoredEventShape, 'eventId'>,
+      scrubbed?: Omit<StoredEventShape, 'eventId'>,
+    ): number {
+      const placeholder = eventIdPlaceholder();
+      const corrKey = correlationId ? eventsByCorrelationKey(this.runId, correlationId) : '';
+      this.ops.push([
+        'append',
+        corrKey,
+        this.payload(stringify({ ...event, eventId: placeholder })),
+        scrubbed ? this.payload(stringify({ ...scrubbed, eventId: placeholder })) : 0,
+        placeholder,
+      ]);
+      if (corrKey)
+        this.appended.set(corrKey, [...(this.appended.get(corrKey) ?? []), event.eventType]);
+      return this.appends++;
+    }
+
+    release(): void {
+      this.ops.push(['release']);
+      this.released = true;
+    }
+
+    purge(run: Record<string, unknown>): void {
+      this.ops.push(['purge', this.payload(stringify(run))]);
+    }
+
+    /** Undo the writes planned since `mark()`; reads (and their guards) stay. */
+    mark(): () => void {
+      const { ops, payloads, appends, released } = this;
+      const [opCount, payloadCount] = [ops.length, payloads.length];
+      const written = new Map(this.written);
+      const appended = new Map(this.appended);
+      return () => {
+        ops.length = opCount;
+        payloads.length = payloadCount;
+        this.appends = appends;
+        this.released = released;
+        this.written = written;
+        this.appended = appended;
+      };
+    }
+  }
+
+  /**
+   * Decide one batch item as its single `create` would, planning its writes.
+   * Throws the error the single write would have refused with.
+   */
+  async function planBatchItem(
+    plan: BatchPlan,
+    request: BatchEventRequest,
+    index: number,
+    inBand: boolean,
+  ): Promise<PlannedItem> {
+    const { runId } = plan;
+    const data = request.event;
+    const now = request.occurredAt ?? new Date();
+    const specVersion = data.specVersion ?? declaredSpecVersion;
+    if (specVersion > SPEC_VERSION_RATE_LIMITS) {
+      throw new RunNotSupportedError(specVersion, SPEC_VERSION_RATE_LIMITS);
+    }
+    const runJson = await plan.get(runKey(runId));
+    if (!runJson) throw new WorkflowRunNotFoundError(runId);
+    const run = parse<WorkflowRun>(runJson);
+    // The single path reads no run for these, so a finished run lets them land.
+    const runStatus = SKIP_RUN_VALIDATION.has(data.eventType) ? undefined : run.status;
+    const event: Omit<StoredEventShape, 'eventId'> = {
+      ...data,
+      runId,
+      createdAt: now,
+      specVersion,
+    };
+    const { eventData: _eventData, ...scrubbedEvent } = event;
+
+    if (data.eventType === 'rate_created' || data.eventType === 'rate_acquired') {
+      if (!inBand || (run.specVersion ?? 0) < SPEC_VERSION_RATE_LIMITS) {
+        throw new WorkflowWorldError('Rate events require an in-band write on a spec 10 run', {
+          status: 400,
+        });
+      }
+      return planRateItem(plan, data, run, now, specVersion, index);
+    }
+    if (runStatus !== undefined && isTerminalWorkflowRunStatus(runStatus)) {
+      refuseOnTerminalRun(data, runId, runStatus);
+    }
+
+    switch (data.eventType) {
+      case 'step_created': {
+        const key = stepKey(runId, data.correlationId);
+        if (await plan.get(key)) {
+          throw new EntityConflictError(`Step "${data.correlationId}" already exists`);
+        }
+        const step = newStepEntity(
+          runId,
+          data.correlationId,
+          data.eventData,
+          specVersion,
+          now,
+          false,
+        );
+        plan.set(key, step);
+        plan.zadd(stepsIndexKey(runId), now.getTime(), data.correlationId);
+        const append = plan.append(data.correlationId, event);
+        return { append, event, scrubbedEvent, step: { full: step, scrubbed: step } };
+      }
+      case 'step_started':
+      case 'step_completed':
+      case 'step_failed':
+      case 'step_retrying': {
+        const stepId = data.correlationId;
+        const key = stepKey(runId, stepId);
+        const raw = await plan.get(key);
+        const existing = raw ? StepSchema.parse(compact(parse<Step>(raw))) : null;
+        const lazy =
+          data.eventType === 'step_started' && isChildEntityCreationEvent(data) ? data : undefined;
+        refuseStepEvent(data, stepId, existing, lazy !== undefined, runStatus);
+        if (!existing && lazy) {
+          const creation = lazy.eventData;
+          const step = newStepEntity(runId, stepId, creation, specVersion, now, true);
+          plan.set(key, step);
+          plan.zadd(stepsIndexKey(runId), now.getTime(), stepId);
+          // Before spec 9 the input lives on a synthetic step_created; a spec 9
+          // run logs the step_started alone, input included.
+          let started = event;
+          if ((run.specVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+            plan.append(stepId, {
+              eventType: 'step_created',
+              runId,
+              createdAt: now,
+              specVersion,
+              correlationId: stepId,
+              eventData: { stepName: creation.stepName, input: creation.input },
+            });
+            const { input: _input, ...startedData } = creation;
+            started = { ...event, eventData: startedData };
+          }
+          const append = plan.append(stepId, started);
+          return { append, event: started, scrubbedEvent, step: { full: step, scrubbed: step } };
+        }
+        if (!existing) throw new Error(`Step "${stepId}" passed validation while missing`);
+        const updated = { ...existing, ...stepUpdateFields(data, existing, now), updatedAt: now };
+        const { input: _input, output: _output, error: _error, ...scrubbed } = updated;
+        plan.set(key, updated, scrubbed);
+        const append = plan.append(stepId, event, scrubbedEvent);
+        return { append, event, scrubbedEvent, step: { full: updated, scrubbed } };
+      }
+      case 'wait_created': {
+        const key = waitKey(runId, data.correlationId);
+        if (await plan.get(key)) {
+          throw new EntityConflictError(`Wait "${data.correlationId}" already exists`);
+        }
+        const wait = newWaitEntity(
+          runId,
+          data.correlationId,
+          data.eventData.resumeAt,
+          specVersion,
+          now,
+        );
+        plan.set(key, wait);
+        plan.zadd(waitsIndexKey(runId), now.getTime(), data.correlationId);
+        const append = plan.append(data.correlationId, event);
+        return { append, event, scrubbedEvent, wait };
+      }
+      case 'wait_completed': {
+        const waitId = data.correlationId;
+        const raw = await plan.get(waitKey(runId, waitId));
+        const existing = raw ? WaitSchema.parse(compact(parse<Wait>(raw))) : null;
+        let wait: Record<string, unknown> | undefined;
+        if ((run.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+          if (!inBand) {
+            throw new WorkflowWorldError('Only the run orchestrator can complete this wait', {
+              status: 409,
+              code: 'wait-completion-in-band-only',
+            });
+          }
+          // Decided from the log, so it lands after the run's end deleted the wait.
+          const types = await plan.types(eventsByCorrelationKey(runId, waitId));
+          if (types.includes('wait_completed')) {
+            throw new EntityConflictError(`Wait "${waitId}" already completed`);
+          }
+          if (!types.includes('wait_created')) {
+            throw new WorkflowWorldError(`Wait "${waitId}" not found`, { status: 404 });
+          }
+        } else {
+          if (!existing)
+            throw new WorkflowWorldError(`Wait "${waitId}" not found`, { status: 404 });
+          if (existing.status === 'completed') {
+            throw new EntityConflictError(`Wait "${waitId}" already completed`);
+          }
+          if (isTerminalWorkflowRunStatus(run.status)) {
+            throw new EntityConflictError(
+              `Cannot complete wait "${waitId}" on run "${runId}" in a terminal state`,
+            );
+          }
+        }
+        if (existing) {
+          wait = { ...existing, status: 'completed' as const, completedAt: now, updatedAt: now };
+          plan.set(waitKey(runId, waitId), wait);
+        }
+        const append = plan.append(waitId, event);
+        return { append, event, scrubbedEvent, ...(wait && { wait }) };
+      }
+      case 'run_completed':
+      case 'run_failed': {
+        const status = data.eventType === 'run_completed' ? 'completed' : 'failed';
+        const updated = {
+          ...run,
+          ...terminalRunFields(data),
+          status,
+          completedAt: now,
+          updatedAt: now,
+        };
+        plan.set(runKey(runId), updated);
+        plan.zrem(runsByStatusKey(run.status), runId);
+        plan.zadd(runsByStatusKey(status), now.getTime(), runId);
+        const append = plan.append(undefined, event);
+        plan.release();
+        if (purgesOnFinish(runId, run.attributes)) plan.purge(purgedRun(updated, now));
+        return { append, event, scrubbedEvent, run: updated };
+      }
+      default:
+        throw new WorkflowWorldError(`Unsupported batch event "${data.eventType}"`, {
+          status: 400,
+        });
+    }
+  }
+
+  /** Decide a rate call against its key as `commitRateEvent` does. */
+  async function planRateItem(
+    plan: BatchPlan,
+    data: Extract<CreateEventRequest, { eventType: 'rate_created' | 'rate_acquired' }>,
+    run: WorkflowRun,
+    createdAt: Date,
+    specVersion: number,
+    index: number,
+  ): Promise<PlannedItem> {
+    const { runId } = plan;
+    const latest = await plan.latest(eventsByCorrelationKey(runId, data.correlationId));
+    const nowMs = Date.now();
+    let tatKey: string | undefined;
+    const readTat = async (key: string): Promise<number | undefined> => {
+      tatKey = `${keyPrefix}rate:${rateKeyDigest(key)}`;
+      if (!plan.rateKeys.has(tatKey)) plan.rateKeys.set(tatKey, index);
+      const tat = await plan.get(tatKey);
+      return tat === null ? undefined : Number(tat);
+    };
+    let decision: RateDecision;
+    if (data.eventType === 'rate_created') {
+      if (latest) throw new EntityConflictError('The rate limit call was already recorded');
+      assertRateKeyAllowed(data.eventData);
+      decision = decideReservation(
+        data.eventData,
+        await readTat(data.eventData.key),
+        0,
+        createdAt,
+        nowMs,
+      );
+    } else {
+      const createdSlot = parseCreatedSlot(data);
+      const createdId = slotToEventId(createdSlot);
+      // An event body never changes once written; the correlation guard covers the rest.
+      const raw = await redis.get<unknown>(eventKey(runId, createdId));
+      const created = raw
+        ? EventSchema.parse(compact(parse<Record<string, unknown>>(raw)))
+        : undefined;
+      const wake = decideWake(data, createdSlot, created, latest !== createdId, nowMs);
+      if (wake.kind === 'settled') {
+        decision = wake.decision;
+      } else {
+        decision = decideReservation(
+          wake.reservation,
+          await readTat(wake.reservation.key),
+          wake.lateWakes,
+          createdAt,
+          nowMs,
+        );
+      }
+    }
+    if (isTerminalWorkflowRunStatus(run.status)) {
+      throw new EntityConflictError(
+        `Cannot append ${data.eventType} to run "${runId}" in a terminal state`,
+      );
+    }
+    if (decision.tatUs !== undefined && tatKey) plan.tat(tatKey, decision.tatUs);
+    const event = {
+      ...decision.event,
+      correlationId: data.correlationId,
+      runId,
+      createdAt,
+      specVersion,
+    };
+    const { eventData: _eventData, ...scrubbedEvent } = event;
+    return { append: plan.append(data.correlationId, event), event, scrubbedEvent };
+  }
+
+  /**
+   * `events.createBatch`: plan the batch against what it reads, then commit
+   * the plan in one script that first re-checks every read. Another writer
+   * moving anything the plan read replans the batch; persistent contention on
+   * a rate key defers that and every later rate item (503, nothing reserved).
+   */
+  async function createBatch(
+    runId: string,
+    requests: BatchEventRequest[],
+    params?: CreateEventBatchParams,
+  ): Promise<EventBatchResult> {
+    const groups = groupBatchRequests(requests, params);
+    const inBand = params?.inBand === true;
+    const fence = inBand ? String(params?.expectedSeqInBand) : '';
+    const resolveData = params?.resolveData ?? 'all';
+    const rateConflicts = new Map<string, number>();
+    let deferFrom = Number.POSITIVE_INFINITY;
+    for (let attempt = 0; attempt < MAX_BATCH_ATTEMPTS; attempt++) {
+      if (attempt > 0) await sleep(Math.random() * Math.min(50, 5 * 2 ** Math.min(attempt - 1, 4)));
+      const plan = new BatchPlan(runId);
+      const runJson = await plan.get(runKey(runId));
+      if (!runJson) throw new WorkflowRunNotFoundError(runId);
+      const runSpec = parse<WorkflowRun>(runJson).specVersion ?? 0;
+      if (runSpec > SPEC_VERSION_RATE_LIMITS) {
+        throw new RunNotSupportedError(runSpec, SPEC_VERSION_RATE_LIMITS);
+      }
+      if (isPreSlotSpecVersion(runSpec)) {
+        throw new WorkflowWorldError(`Run "${runId}" predates event batches`, { status: 400 });
+      }
+
+      const outcomes: (PlannedItem | BatchEventItemResult)[] = [];
+      const refused = new Set<string>();
+      for (const group of groups) {
+        if (refused.has(group.key)) {
+          for (const { index } of group.items) outcomes[index] = EARLIER_POSITION_FAILED;
+          continue;
+        }
+        if (group.items[0] && group.items[0].index >= deferFrom) {
+          for (const { index } of group.items) outcomes[index] = RATE_DEFERRED;
+          continue;
+        }
+        const restore = plan.mark();
+        try {
+          for (const { index, request } of group.items) {
+            outcomes[index] = await planBatchItem(plan, request, index, inBand);
+          }
+        } catch (error: unknown) {
+          restore();
+          const refusal = refusedItem(error);
+          refused.add(group.key);
+          for (const { index } of group.items) outcomes[index] = refusal;
+        }
+      }
+
+      const reply = await redis
+        .eval<string[], [0, string] | [1, ...(string | number)[]]>(
+          LUA_APPLY_BATCH,
+          [
+            eventsIndexKey(runId),
+            runKey(runId),
+            hooksIndexKey(runId),
+            waitsIndexKey(runId),
+            stepsIndexKey(runId),
+            streamsByRunKey(runId),
+            `${keyPrefix}snapshot:${runId}`,
+            hookResumesKey(runId),
+            runExpiredKey(runId),
+            inBandFenceKey(runId),
+          ],
+          [
+            JSON.stringify({ guards: [...plan.guards.values()], ops: plan.ops }),
+            eventKeyPrefix(runId),
+            String(Date.now()),
+            hookKey(''),
+            hooksByTokenKey(''),
+            waitKey(runId, ''),
+            stepKey(runId, ''),
+            `${keyPrefix}stream:${runId}:`,
+            ...plan.payloads,
+            fence,
+          ],
+        )
+        .catch((err: unknown) => rethrowSuperseded(runId, err));
+
+      if (reply[0] === 0) {
+        const moved = reply[1];
+        const from = plan.rateKeys.get(moved);
+        if (from !== undefined) {
+          const conflicts = (rateConflicts.get(moved) ?? 0) + 1;
+          rateConflicts.set(moved, conflicts);
+          if (conflicts >= RATE_DEFER_AFTER) deferFrom = Math.min(deferFrom, from);
+        }
+        continue;
+      }
+
+      const results: BatchEventItemResult[] = [];
+      for (const outcome of outcomes) {
+        if (!('append' in outcome)) {
+          results.push(outcome);
+          continue;
+        }
+        const eventId = reply[1 + outcome.append * 2];
+        const scrubbed = reply[2 + outcome.append * 2] === 1;
+        if (typeof eventId !== 'string') throw new Error('wfApplyBatch returned too few events');
+        const stored = { ...(scrubbed ? outcome.scrubbedEvent : outcome.event), eventId };
+        const [event] = await parseRunEvents(runId, [stored]);
+        if (!event) throw new Error(`Batch event "${eventId}" did not parse`);
+        results.push({
+          status: 200,
+          event: resolveEventData(event, resolveData),
+          ...(outcome.step && {
+            step: StepSchema.parse(compact(scrubbed ? outcome.step.scrubbed : outcome.step.full)),
+          }),
+          ...(outcome.wait && { wait: WaitSchema.parse(compact(outcome.wait)) }),
+          ...(outcome.run && { run: WorkflowRunSchema.parse(compact(outcome.run)) }),
+        });
+      }
+      const allocated = (reply.length - 1) / 2;
+      // The report spans up to the block's first slot, which a lazy start's
+      // synthetic step_created may hold rather than any item's own event.
+      const first = results.find((result) => result.event)?.event;
+      const blockStart = reply[1];
+      const report =
+        inBand && params?.eventCount !== undefined && first && typeof blockStart === 'string'
+          ? await reportSkippedSlots(
+              { event: { ...first, eventId: blockStart } },
+              params.eventCount,
+              resolveData,
+            )
+          : undefined;
+      return {
+        results,
+        allocated,
+        ...(report && { events: report.events, hasMore: report.hasMore }),
+      };
+    }
+    throw new WorkflowWorldError(`Concurrent update contention on run "${runId}" batch`, {
+      status: 500,
+    });
+  }
+
   const create = (async (
     runId: string | null,
     data: CreateEventRequest | RunCreatedEventRequest,
@@ -3981,6 +4655,7 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
 
   return {
     create,
+    createBatch,
 
     async get(runId: string, eventId: string, params?: GetEventParams): Promise<Event> {
       const data = await redis.get<string>(eventKey(runId, eventId));
