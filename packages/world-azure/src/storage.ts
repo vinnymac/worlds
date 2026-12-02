@@ -15,6 +15,7 @@ import {
 } from '@workflow/errors';
 import type {
   AttributeChange,
+  BatchEventItemResult,
   CreateEventParams,
   CreateEventRequest,
   Event,
@@ -68,7 +69,6 @@ import {
   isTerminalRunEventType,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
-  TERMINAL_WORKFLOW_RUN_STATUSES,
   MAX_EVENT_SLOT,
   purgesUserDataOnFinish,
   requiresNewerWorld,
@@ -89,6 +89,8 @@ import {
 } from '@workflow/world';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { monotonicFactory } from 'ulid';
+import { assertFitsOneBatch, BatchPlan, LIVE_RUN_CONDITION } from './batch-plan.js';
+import { groupBatch, isRateItem, MAX_RATE_DECISIONS_PER_BATCH } from './batch.js';
 import { encodeCbor, decodeCbor } from './cbor.js';
 import {
   createRateLedger,
@@ -146,6 +148,15 @@ const MAX_SLOT_ATTEMPTS = 64;
 
 /** The in-band write in flight: its run and the count its writer expects. */
 const inBandWrite = new AsyncLocalStorage<{ runId: string; expected: number }>();
+
+/** The batch being planned: handlers read and commit into it, not the container. */
+const batchPlan = new AsyncLocalStorage<BatchPlan>();
+
+/** The plan a handler of `runId` writes into, when a batch is being planned. */
+function activePlan(runId: string): BatchPlan | undefined {
+  const plan = batchPlan.getStore();
+  return plan?.runId === runId ? plan : undefined;
+}
 
 /** Jitter ceiling in ms per lost slot attempt, so a large fan-out spreads out. */
 const SLOT_RETRY_JITTER_MS = 4;
@@ -588,6 +599,8 @@ export function createStorage(
   ): Promise<{ doc: CosmosDoc; etag: string; seqInBand: number } | undefined> {
     const write = inBandWrite.getStore();
     if (write?.runId !== runId) return undefined;
+    const plan = activePlan(runId);
+    if (plan) return plan.fence;
     const doc = await readRunPartitionDoc(runId, `fence:${runId}`);
     if (!doc) return undefined;
     const seqInBand = doc.seqInBand;
@@ -629,6 +642,18 @@ export function createStorage(
     extraOps: (eventDocs: CosmosDoc[]) => OperationInput[] = () => [],
   ): Promise<CosmosDoc[]> {
     const runId = bodies[0].runId;
+    const plan = activePlan(runId);
+    if (plan) {
+      // Planned, not committed: the batch commits the whole block at once.
+      const eventDocs = bodies.map((body, i) => eventDocAt(body, slotToEventId(plan.cursor + i)));
+      const creates: OperationInput[] = eventDocs.map((eventDoc) => ({
+        operationType: BulkOperationType.Create,
+        resourceBody: toResourceBody(eventDoc),
+      }));
+      await plan.apply([...creates, ...extraOps(eventDocs)], eventDocs.length);
+      plan.cursor += eventDocs.length;
+      return eventDocs;
+    }
     for (let attempt = 0; attempt < MAX_SLOT_ATTEMPTS; attempt++) {
       if (attempt > 2) {
         await new Promise((resolve) =>
@@ -763,6 +788,12 @@ export function createStorage(
    * Returns undefined when the document does not exist.
    */
   async function readRunPartitionDoc(runId: string, docId: string): Promise<CosmosDoc | undefined> {
+    const plan = activePlan(runId);
+    if (plan) return plan.read(docId);
+    return readStoredDoc(runId, docId);
+  }
+
+  async function readStoredDoc(runId: string, docId: string): Promise<CosmosDoc | undefined> {
     try {
       const { resource } = await withCosmosRetry(() => container.item(docId, runId).read());
       return (resource as CosmosDoc | undefined) ?? undefined;
@@ -1282,16 +1313,21 @@ export function createStorage(
 
       // Cleanup hooks/waits when run reaches terminal state so tokens are
       // released for reuse by future workflows.
-      if (
-        eventType === 'run_completed' ||
-        eventType === 'run_failed' ||
-        eventType === 'run_cancelled'
-      ) {
-        await cleanupRunScopedEntities(runId, true);
-      }
-      if (purges) {
-        await purgeRunData(runId);
-      }
+      const finishRun = async () => {
+        if (
+          eventType === 'run_completed' ||
+          eventType === 'run_failed' ||
+          eventType === 'run_cancelled'
+        ) {
+          await cleanupRunScopedEntities(runId, true);
+        }
+        if (purges) {
+          await purgeRunData(runId);
+        }
+      };
+      const plan = activePlan(runId);
+      if (plan) plan.afterCommit.push(finishRun);
+      else await finishRun();
 
       return { run: deserializeRun(doc), eventDoc };
     }
@@ -1565,7 +1601,7 @@ export function createStorage(
       id: runDoc.id as string,
       resourceBody: {
         operations: [{ op: 'set', path: '/specVersion', value: runDoc.specVersion as number }],
-        condition: `from c where NOT (c.status IN (${TERMINAL_WORKFLOW_RUN_STATUSES.map((status) => `'${status}'`).join(', ')}))`,
+        condition: LIVE_RUN_CONDITION,
       },
     };
   }
@@ -3612,7 +3648,11 @@ export function createStorage(
             resourceBody: toResourceBody(runDoc),
           },
         ]);
-        if (receipt) await rateLedger.settle(receipt);
+        if (receipt) {
+          const plan = activePlan(runId);
+          if (plan) plan.receipts.push(receipt);
+          else await rateLedger.settle(receipt);
+        }
         return eventDoc;
       } catch (error: unknown) {
         if (receipt) {
@@ -3769,6 +3809,201 @@ export function createStorage(
 
     return result;
   }) as Storage['events']['create'];
+
+  const batchErrorStatus: Readonly<Record<string, number>> = {
+    AttributeValidationError: 400,
+    EntityConflictError: 409,
+    HookNotFoundError: 404,
+    RunNotSupportedError: 400,
+    TooEarlyError: 425,
+    WorkflowRunNotFoundError: 404,
+  };
+
+  /**
+   * Plan every item against one in-memory view of the run and commit it as a
+   * single transactional batch in the run's partition, so the block takes
+   * consecutive slots with no writer between its items. The handlers are the
+   * single-write ones, reading and committing into the plan. A refused item
+   * rolls back its own writes, and later items of the same entity are refused
+   * too. A lost race on a slot, the count or an entity replans from scratch.
+   */
+  const createBatch: NonNullable<Storage['events']['createBatch']> = async (
+    runId,
+    requests,
+    params,
+  ) => {
+    const groups = groupBatch(requests, params);
+    const inBand = params?.inBand === true;
+    const expected = params?.expectedSeqInBand ?? 0;
+    const resolveData = params?.resolveData ?? 'all';
+
+    for (let attempt = 0; attempt < MAX_SLOT_ATTEMPTS; attempt++) {
+      if (attempt > 2) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.random() * SLOT_RETRY_JITTER_MS * attempt),
+        );
+      }
+      const plan = new BatchPlan(runId, await nextEventSlot(runId), (docId) =>
+        readStoredDoc(runId, docId),
+      );
+      const release = async (receipts: readonly RateReceipt[]) => {
+        for (const receipt of receipts) {
+          await rateLedger.release(receipt).catch((releaseError) => {
+            debug('rate reservation left for reclaim', { releaseError });
+          });
+        }
+      };
+      try {
+        const runDoc = await plan.read(`run:${runId}`);
+        if (!runDoc) throw new WorkflowRunNotFoundError(runId);
+        const runSpec = runDoc.specVersion as number | undefined;
+        if (requiresNewerWorld(runSpec)) {
+          throw new RunNotSupportedError(runSpec as number, SPEC_VERSION_CURRENT);
+        }
+        if (isLegacySpecVersion(runSpec)) {
+          throw new WorkflowWorldError('Event batches are not supported on a legacy run', {
+            status: 400,
+          });
+        }
+        const fenceDoc = inBand ? await readStoredDoc(runId, `fence:${runId}`) : undefined;
+        if (fenceDoc) {
+          const seqInBand = fenceDoc.seqInBand;
+          if (typeof seqInBand !== 'number' || typeof fenceDoc._etag !== 'string') {
+            throw new WorkflowWorldError(`Run "${runId}" holds a malformed in-band count`, {
+              status: 500,
+            });
+          }
+          if (seqInBand !== expected) {
+            throw new InBandSupersededError(
+              `In-band write on run ${runId} expected seqInBand ${expected}, but the run is at ${seqInBand}. Another orchestrator wrote in-band events this one has not seen; stop writing and redeliver.`,
+              { seqInBand },
+            );
+          }
+          plan.fence = { doc: fenceDoc, etag: fenceDoc._etag, seqInBand };
+        }
+
+        const results: BatchEventItemResult[] = [];
+        const refused = new Set<string>();
+        let admitted = 0;
+        let rateDecisions = 0;
+        let deferred = false;
+        let firstEvent: Event | undefined;
+        for (const group of groups) {
+          const key = group[0].event.correlationId ?? '';
+          if (refused.has(key)) {
+            for (const _ of group) {
+              results.push({
+                status: 409,
+                error: 'batch-earlier-position-failed',
+                message: 'An earlier write for this entity was refused',
+              });
+            }
+            continue;
+          }
+          if (isRateItem(group[0])) {
+            deferred ||= rateDecisions >= MAX_RATE_DECISIONS_PER_BATCH;
+            rateDecisions += 1;
+            if (deferred) {
+              results.push({
+                status: 503,
+                error: 'rate-batch-deferred',
+                message: 'The batch reached its rate decision budget; send this item again',
+              });
+              continue;
+            }
+          }
+          const savepoint = plan.savepoint();
+          try {
+            const entries: BatchEventItemResult[] = [];
+            let groupAdmitted = 0;
+            for (const { event, occurredAt, stepCreatedAt, computeInstanceId } of group) {
+              const before = plan.cursor;
+              const itemParams: CreateEventParams = {
+                resolveData: params?.resolveData,
+                inBand: params?.inBand,
+                expectedSeqInBand: params?.expectedSeqInBand,
+                requestId: params?.requestId,
+                occurredAt,
+                stepCreatedAt,
+                computeInstanceId,
+              };
+              const response = await batchPlan.run(plan, () =>
+                inBand
+                  ? inBandWrite.run({ runId, expected }, () => createImpl(runId, event, itemParams))
+                  : createImpl(runId, event, itemParams),
+              );
+              if (!response.event) throw new EntityConflictError('Batch event did not append');
+              if (plan.cursor > before) {
+                groupAdmitted += 1;
+                firstEvent ??= response.event;
+              }
+              entries.push({
+                status: 200,
+                event: response.event,
+                step: response.step,
+                run: response.run,
+                wait: response.wait,
+              });
+            }
+            results.push(...entries);
+            admitted += groupAdmitted;
+          } catch (error: unknown) {
+            if (!(error instanceof Error)) throw error;
+            const worldError = WorkflowWorldError.is(error) ? error : undefined;
+            const status = worldError?.status ?? batchErrorStatus[error.name];
+            if (status === undefined || status >= 500) throw error;
+            await release(plan.rollback(savepoint));
+            refused.add(key);
+            const code =
+              worldError?.code ?? (error.name === 'EntityConflictError' ? 'conflict' : error.name);
+            for (const _ of group) results.push({ status, message: error.message, error: code });
+          }
+        }
+
+        const fence = plan.fence;
+        const advanceFence = fence !== undefined && admitted > 0;
+        const operations = plan.finalize(
+          advanceFence
+            ? [
+                {
+                  operationType: BulkOperationType.Replace,
+                  id: fence.doc.id as string,
+                  ifMatch: fence.etag,
+                  resourceBody: toResourceBody({
+                    ...fence.doc,
+                    seqInBand: fence.seqInBand + admitted,
+                  }),
+                },
+              ]
+            : [],
+        );
+        assertFitsOneBatch(operations, requests.length);
+        if (operations.length > 0) await commitBatch(operations, runId);
+
+        for (const receipt of plan.receipts) {
+          await rateLedger.settle(receipt);
+        }
+        for (const step of plan.afterCommit) await step();
+        const report =
+          inBand && params?.eventCount !== undefined && firstEvent
+            ? await reportSkippedSlots({ event: firstEvent }, params.eventCount, resolveData)
+            : undefined;
+        return {
+          results,
+          allocated: admitted,
+          ...(report?.events !== undefined && { events: report.events, hasMore: report.hasMore }),
+        };
+      } catch (error: unknown) {
+        await release(plan.receipts);
+        const raced = isWrappedBatchError(error) || isPreconditionFailedError(error);
+        if (!raced) throw error;
+      }
+    }
+    throw new WorkflowWorldError(
+      `Event slot contention on run "${runId}" exceeded ${MAX_SLOT_ATTEMPTS} attempts`,
+      { status: 500 },
+    );
+  };
 
   return {
     experimental_snapshots: {
@@ -3970,6 +4205,7 @@ export function createStorage(
 
     events: {
       create,
+      createBatch,
 
       subscribe(
         runId: string,

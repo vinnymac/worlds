@@ -201,14 +201,31 @@ Declared capabilities:
   snapshot when the budget ends) and `queueBatch` (Service Bus has no batch send,
   so it runs the single sends 10 at a time and reports each entry).
 
-- Not declared: `runs.cancelMany`, `events.createBatch` and `rateEventsInBatch`.
-  `@workflow/world-postgres` 5.5.1 has no `cancelMany`, and the runtime's bulk
-  cancel (`@workflow/core` 5.8.1 `cancelRuns`) skips the wake that its single
-  `cancelRun` sends to a spec 9 run, so the per-run loop is the correct one.
-  `createBatch` must commit all items at consecutive slots or none; each event
-  type here is its own read-then-commit handler (Cosmos transactional batches cap at 100 operations in one partition), so a batch would need
-  every handler rewritten as a pure planner. The runtime writes the events one
-  by one instead, and `rateEventsInBatch` needs `createBatch`.
+- `events.createBatch` and `rateEventsInBatch`: one Cosmos transactional batch in
+  the run's partition. The existing handlers run against an in-memory plan
+  (`src/batch-plan.ts`) instead of the container: each item reads what the
+  earlier items planned, takes the next slot from one cursor, and a refused item
+  rolls back only its own writes. The net writes (one per document, ETag
+  conditioned, plus the run fence replace) then commit atomically, so the block
+  takes consecutive slots or nothing. A racing writer that takes a slot makes
+  the commit fail and the batch replans against the advanced log. Per item: a
+  refusal answers its status and code, and later items of the same entity are
+  answered `409 batch-earlier-position-failed`. `allocated` counts the admitted
+  items; a stale `expectedSeqInBand` refuses the whole block with 412. Rate
+  events must end the batch; their reservations in the rate limit partition
+  follow the single-write claim and receipt protocol and are settled after the
+  commit or released when it fails. Past 25 decisions per attempt the rest
+  answer `503 rate-batch-deferred` with nothing committed. A batch needing more
+  than 100 operations or 2 MiB is refused with 400, never split. `run_created`,
+  `run_started`, `run_cancelled`, `hook_created`, `hook_disposed`, `attr_set`,
+  `hook_received` (resume dedup keys on a `resumeId` a batch item cannot carry)
+  and `rate_failed` are refused with 400. A retried in-band batch is refused with
+  412; a retried plain batch answers 409 per item.
+
+- Not declared: `runs.cancelMany`. `@workflow/world-postgres` 5.5.1 has no
+  `cancelMany`, and the runtime's bulk cancel (`@workflow/core` 5.8.1
+  `cancelRuns`) skips the wake that its single `cancelRun` sends to a spec 9 run,
+  so the per-run loop is the correct one.
 
 - Also not declared: `maxConcurrency` (Service Bus serializes a run only on a
   session-enabled queue; `start()` creates a plain one and the consumer setup
