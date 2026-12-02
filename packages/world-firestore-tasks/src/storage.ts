@@ -109,6 +109,13 @@ const MAX_CREATE_ATTEMPTS = 100;
 /** A lost slot race surfaces as ALREADY_EXISTS (6) from the event doc create,
  * or as ABORTED (10) when the transaction's read set changed underneath it.
  * Both mean: re-derive the slot from the store and try again. */
+/** An accepted start decision whose run this read has not seen yet. The
+ * other copy of the candidate is committing, so the transaction reruns. */
+class StartCreationPending extends Error {}
+
+/** Reruns allowed while the other copy of a start candidate commits. */
+const MAX_START_PENDING_ATTEMPTS = 20;
+
 function isSlotContentionError(err: unknown): boolean {
   const code = (err as { code?: number }).code;
   return code === 6 || code === 10;
@@ -1312,7 +1319,17 @@ export function createStorage(
     ): Promise<T> {
       // In a batch the driver owns the transaction, the fence and the slot
       // cursor; the handler only plans its writes.
-      if (batch) return fn(batch.tx, makeAllocator(batch.cursor));
+      if (batch) {
+        try {
+          return await fn(batch.tx, makeAllocator(batch.cursor));
+        } catch (err) {
+          // The batch driver owns the reruns, so report the missing run.
+          if (err instanceof StartCreationPending) {
+            throw new WorkflowRunNotFoundError(effectiveRunId);
+          }
+          throw err;
+        }
+      }
       for (let attempt = 0; ; attempt++) {
         const baseSlot = await readMaxSlot();
         try {
@@ -1339,7 +1356,11 @@ export function createStorage(
             { maxAttempts: 1 },
           );
         } catch (err) {
-          if (!isSlotContentionError(err) || attempt >= MAX_CREATE_ATTEMPTS) {
+          if (err instanceof StartCreationPending) {
+            if (attempt >= MAX_START_PENDING_ATTEMPTS) {
+              throw new WorkflowRunNotFoundError(effectiveRunId);
+            }
+          } else if (!isSlotContentionError(err) || attempt >= MAX_CREATE_ATTEMPTS) {
             throw err;
           }
           if (attempt >= 3) {
@@ -1415,9 +1436,9 @@ export function createStorage(
             if (admission.kind === 'refused') return { refusedBy: admission.conflictingRunId };
             if (admission.kind === 'replay') {
               const first = await eventsCol.where('eventType', '==', 'run_created').limit(1).get();
-              if (!preExisting.exists || first.empty) {
-                throw new WorkflowRunNotFoundError(effectiveRunId);
-              }
+              // The run read sits outside the transaction, so it can
+              // predate the decision the other copy committed with its run.
+              if (!preExisting.exists || first.empty) throw new StartCreationPending();
               return {
                 event: stripEventDataRefs(eventFromDoc(first.docs[0].data()), resolveData),
                 run: runFromDoc(preExisting.data() as FirebaseFirestore.DocumentData),
@@ -1563,9 +1584,8 @@ export function createStorage(
                     return { record: null };
                   }
                   // An accepted decision without its run is a creation the
-                  // other copy has yet to commit; retry until it appears.
-                  if (admission.kind === 'replay')
-                    throw new WorkflowRunNotFoundError(effectiveRunId);
+                  // other copy has yet to commit; rerun until it appears.
+                  if (admission.kind === 'replay') throw new StartCreationPending();
                   startEcho = { ...runInput.startHook, hookId: startHookId(effectiveRunId) };
                 }
                 const now = new Date();
