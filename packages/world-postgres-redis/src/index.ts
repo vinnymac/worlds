@@ -11,7 +11,7 @@ import {
   type RunStatusWaiter,
   type RunUpdateListener,
 } from './notify.js';
-import { createQueue } from './queue.js';
+import { createQueue, resolveVisibilityMs } from './queue.js';
 import {
   createEventsStorage,
   type EventsStorageOptions,
@@ -56,6 +56,7 @@ export function createWorld(
   if (Number.isInteger(requestedSpec) && requestedSpec > SPEC_VERSION_RATE_LIMITS) {
     throw new Error(`Postgres + Redis World cannot mint Workflow spec ${requestedSpec}`);
   }
+  resolveVisibilityMs(config);
 
   // Create Redis client for queue
   // Batches commands issued in the same event-loop tick into one write;

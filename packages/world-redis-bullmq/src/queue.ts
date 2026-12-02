@@ -110,6 +110,12 @@ export interface QueueStats {
   delayed: number;
 }
 
+/**
+ * Node coerces a timer delay above this to 1 ms. BullMQ derives its lock
+ * renewal timer from lockDuration, so the option is capped here.
+ */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
 interface QueueJobData {
   /** The full workflow queue name (e.g. `__wkf_workflow_wrun_...`) */
   queueName: ValidQueueName;
@@ -208,6 +214,15 @@ export function createQueue(
   const httpTimeoutMs = config.httpTimeoutMs ?? 300_000;
   const stalledInterval = config.stalledInterval ?? 30_000;
   const maxStalledCount = config.maxStalledCount ?? 1;
+  const lockDuration = config.lockDuration;
+  if (
+    lockDuration !== undefined &&
+    (!Number.isSafeInteger(lockDuration) || lockDuration <= 0 || lockDuration > MAX_TIMER_DELAY_MS)
+  ) {
+    throw new RangeError(
+      `lockDuration must be a positive integer <= ${MAX_TIMER_DELAY_MS}, got ${lockDuration}`,
+    );
+  }
   const idempotencyTtlMs = config.idempotencyTtlMs;
 
   // Reuse the full ioredis options (tls, username, path, sentinels, ...) so
@@ -549,6 +564,7 @@ export function createQueue(
       concurrency,
       stalledInterval,
       maxStalledCount,
+      ...(lockDuration !== undefined && { lockDuration }),
       // Low drainDelay reduces idle pickup latency.
       drainDelay: 300,
     });

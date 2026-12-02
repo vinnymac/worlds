@@ -35,6 +35,13 @@ export interface FirestoreTasksWorldConfig {
   maxEventsPerRun?: number;
   /** Rate limit namespace for worlds sharing one Firestore. Defaults to `workflow`. */
   rateLimitScope?: string;
+  /**
+   * How long Cloud Tasks waits for a task's response (ms) before failing the
+   * attempt and retrying it while the first request may still run. Integer in
+   * [15_000, 1_800_000], else construction throws. Cloud Tasks only; the test
+   * pump keeps its 300_000 HTTP timeout. Default: Cloud Tasks' own, 600_000 (10 minutes)
+   */
+  dispatchDeadlineMs?: number;
 }
 
 export function createWorld(
@@ -89,6 +96,7 @@ export function createWorld(
     targetUrl: target,
     deploymentId,
     queueAuthKey: config.queueAuthKey,
+    dispatchDeadlineMs: config.dispatchDeadlineMs,
   });
 
   const streamer = createStreamer({

@@ -53,6 +53,17 @@ interface NatsJetStreamWorldConfig {
   // Optional key prefix for KV buckets and streams (default: 'workflow_')
   keyPrefix?: string;
 
+  // How long JetStream waits for an ack before redelivering, in ms. Workers
+  // heartbeat from their event loop every third of this, so raise it if steps
+  // block the loop for longer. Set on the shared durable consumer, which every
+  // worker re-reads, so prefer the same value everywhere (min: 1_000,
+  // max: 2_073_600_000, which is 24 days; default: 30_000)
+  //
+  // Each worker pulls one message at a time, so a stream has at most
+  // queueConcurrency deliveries in flight and every message costs a pull round
+  // trip: raise queueConcurrency for throughput.
+  ackWaitMs?: number;
+
   // Per-run event ceiling reported to the runtime, which fails runs that
   // exceed it with MAX_EVENTS_EXCEEDED
   // (default: process.env.WORKFLOW_MAX_EVENTS, else 25_000)
@@ -169,18 +180,13 @@ workflow_hooks_by_token: Token->hookId mapping
 
 ### Queuing: JetStream Work Queues
 
-Two streams for job processing:
-
-```
-workflow_flows:  Workflow execution jobs
-workflow_steps:  Step execution jobs
-```
+Workers share a durable consumer on the `workflow_flows` stream for workflow and step deliveries.
 
 **Features:**
 
-- Native deduplication via `Nats-Msg-Id` (2-minute window)
-- Exactly-once semantics with `AckPolicy.Explicit`
-- Automatic retry via `MaxDeliver=3`
+- Native deduplication via `Nats-Msg-Id` (15-minute default window)
+- Explicit acknowledgments and redelivery of unacknowledged messages
+- Automatic retry with a limit of 320 deliveries, including delayed continuations and suspensions
 - Work queue mode for load balancing
 - 7-day retention for job replay
 

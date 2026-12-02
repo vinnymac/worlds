@@ -30,7 +30,12 @@ describe('Queue (Redis integration)', () => {
 
   const received: ReceivedMessage[] = [];
   /** Per-test response override: return a status to short-circuit. */
-  let respond: (attempt: number) => { status: number; body?: string } | undefined = () => undefined;
+  let respond: (
+    attempt: number,
+  ) =>
+    | { status: number; body?: string }
+    | undefined
+    | Promise<{ status: number; body?: string } | undefined> = () => undefined;
   /** How long the handler takes per delivery. */
   let holdMs = 0;
 
@@ -82,7 +87,7 @@ describe('Queue (Redis integration)', () => {
       req.on('end', () => {
         void (async () => {
           const attempt = Number.parseInt(String(req.headers['x-vqs-message-attempt']), 10);
-          const override = respond(attempt);
+          const override = await respond(attempt);
           if (override) {
             res.statusCode = override.status;
             res.setHeader('content-type', 'application/json');
@@ -350,6 +355,7 @@ describe('Queue (Redis integration)', () => {
     await vi.waitFor(() => expect(received).toHaveLength(1), { timeout: 15_000 });
     expect(await redis.llen(`${jobPrefix}flows:processing:dead-host-1-abc`)).toBe(0);
   }, 30_000);
+
   it('stop() returns while its Redis connections are reconnecting', async () => {
     // ioredis leaves a command pending forever when disconnect() lands during
     // a reconnect, so stop() must not wait on the commands themselves.
@@ -392,5 +398,108 @@ describe('Queue (Redis integration)', () => {
     } finally {
       viaProxy.disconnect();
     }
+  }, 30_000);
+
+  it('does not park a message a reclaim already settled elsewhere', async () => {
+    const jobPrefix = `qtestparkfence_${Date.now()}_`;
+    const listKey = `${jobPrefix}flows`;
+    // Another delivery holds the run lease, so this message must park.
+    await redis.set(`${listKey}:orchestrator:wrun_parkfence`, 'msg_other', 'PX', 60_000);
+    let staleResult: unknown;
+    const duplicate = redis.duplicate.bind(redis);
+    const spy = vi.spyOn(redis, 'duplicate').mockImplementation((override) => {
+      const client = duplicate(override);
+      return new Proxy(client, {
+        get(target, prop, receiver) {
+          if (prop !== 'eval') return Reflect.get(target, prop, receiver);
+          return async (script: string, numKeys: number, ...args: string[]) => {
+            if (numKeys !== 4 || !script.includes('SADD') || staleResult !== undefined) {
+              return target.eval(script, numKeys, ...args);
+            }
+            // The worker stalled after BLMOVE: a reclaim moved its entry on
+            // and another worker delivered and acked it.
+            await redis.lrem(args[2], 1, args[6]);
+            staleResult = await target.eval(script, numKeys, ...args);
+            return staleResult;
+          };
+        },
+      });
+    });
+    try {
+      const q = createQueue(redis, { redis: '', jobPrefix, queueConcurrency: 1, baseUrl });
+      queues.push(q);
+      await q.start();
+      await q.queue(queueName, { runId: 'wrun_parkfence', runSpecVersion: 9 } as QueuePayload);
+      await vi.waitFor(() => expect(staleResult).toBe(0), { timeout: 10_000 });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await redis.zcard(`${listKey}:delayed`)).toBe(0);
+    expect(await redis.scard(`${listKey}:orchestrator:wrun_parkfence:parked`)).toBe(0);
+    expect(received).toHaveLength(0);
+  }, 30_000);
+
+  /**
+   * Stalls worker A mid-dispatch, expires its owner key, and lets worker B
+   * reclaim and hold the redelivery, then settles A with `staleResult`.
+   */
+  async function reclaimWhileStalled(staleResult: { status: number; body?: string }) {
+    const jobPrefix = `qtestfence_${Date.now()}_`;
+    const settlers: ((result: { status: number; body?: string }) => void)[] = [];
+    respond = () => new Promise((resolve) => settlers.push(resolve));
+    const config = { redis: '', jobPrefix, queueConcurrency: 1, baseUrl };
+    // A huge TTL means A only writes its owner key at the top of each loop.
+    const a = createQueue(redis, { ...config, heartbeatTtlMs: 3_000_000 });
+    queues.push(a);
+    await a.start();
+    await a.queue(queueName, payload, { idempotencyKey: 'fenced' });
+    await vi.waitFor(() => expect(settlers).toHaveLength(1), { timeout: 10_000 });
+
+    const owners = await redis.keys(`${jobPrefix}flows:processing:*:owner`);
+    expect(owners).toHaveLength(1);
+    const ownerKey = owners[0];
+    await redis.del(ownerKey);
+
+    const b = createQueue(redis, config);
+    queues.push(b);
+    await b.start();
+    await vi.waitFor(() => expect(settlers).toHaveLength(2), { timeout: 10_000 });
+
+    settlers[0](staleResult);
+    // A rewrites its owner key only after the settle call returns.
+    await vi.waitFor(async () => expect(await redis.exists(ownerKey)).toBe(1), { timeout: 10_000 });
+    return { jobPrefix, settlers, settleRedelivery: settlers[1] };
+  }
+
+  it('ignores a stale ack after its message was reclaimed', async () => {
+    const { jobPrefix, settlers, settleRedelivery } = await reclaimWhileStalled({
+      status: 200,
+      body: '{}',
+    });
+    const reservation = `${jobPrefix}flows:idempotent:fenced`;
+    // The redelivery still runs, so the key stays reserved and dedups.
+    expect(await redis.exists(reservation)).toBe(1);
+    await queues[0].queue(queueName, payload, { idempotencyKey: 'fenced' });
+    await new Promise((resolve) => global.setTimeout(resolve, 500));
+    expect(settlers).toHaveLength(2);
+
+    settleRedelivery({ status: 200, body: '{}' });
+    await vi.waitFor(async () => expect(await redis.exists(reservation)).toBe(0), {
+      timeout: 10_000,
+    });
+  }, 30_000);
+
+  it('ignores a stale defer after its message was reclaimed', async () => {
+    const { jobPrefix, settlers, settleRedelivery } = await reclaimWhileStalled({
+      status: 503,
+      body: JSON.stringify({ timeoutSeconds: 60 }),
+    });
+    const delayed = `${jobPrefix}flows:delayed`;
+    expect(await redis.zcard(delayed)).toBe(0);
+    await new Promise((resolve) => global.setTimeout(resolve, 500));
+    expect(settlers).toHaveLength(2);
+
+    settleRedelivery({ status: 503, body: JSON.stringify({ timeoutSeconds: 60 }) });
+    await vi.waitFor(async () => expect(await redis.zcard(delayed)).toBe(1), { timeout: 10_000 });
   }, 30_000);
 });

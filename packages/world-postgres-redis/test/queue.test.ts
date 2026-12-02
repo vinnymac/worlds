@@ -4,7 +4,6 @@ import type { AddressInfo } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { RedisContainer } from '@testcontainers/redis';
-import type { ValidQueueName } from '@workflow/world';
 import { Redis } from 'ioredis';
 import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, test } from 'vitest';
@@ -51,7 +50,9 @@ describe('Adversarial audit (Redis queue integration)', () => {
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
         const body = Buffer.concat(chunks).toString('utf8');
-        const kind = (JSON.parse(body) as { kind: string }).kind;
+        const message: unknown = JSON.parse(body);
+        const kind =
+          message && typeof message === 'object' && 'runId' in message ? String(message.runId) : '';
         const attempt = String(req.headers['x-vqs-message-attempt'] ?? '');
         const messageId = String(req.headers['x-vqs-message-id'] ?? '');
         const priorForKind = deliveries.filter((d) => d.kind === kind).length;
@@ -89,7 +90,7 @@ describe('Adversarial audit (Redis queue integration)', () => {
 
   afterAll(async () => {
     await queue?.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
     redis?.disconnect();
     inspectRedis?.disconnect();
     await sql?.end({ timeout: 5 });
@@ -98,26 +99,34 @@ describe('Adversarial audit (Redis queue integration)', () => {
   }, 60_000);
 
   it('suspension requeues the identical envelope via the delayed zset; failures increment the attempt', async () => {
-    await queue.queue('__wkf_workflow_audit' as ValidQueueName, { kind: 'suspend' } as never, {
-      idempotencyKey: 'audit-suspend-1',
-    });
-    await queue.queue('__wkf_workflow_audit' as ValidQueueName, { kind: 'fail' } as never, {
-      idempotencyKey: 'audit-fail-1',
-    });
+    await queue.queue(
+      '__wkf_workflow_audit',
+      { runId: 'suspend' },
+      {
+        idempotencyKey: 'audit-suspend-1',
+      },
+    );
+    await queue.queue(
+      '__wkf_workflow_audit',
+      { runId: 'fail' },
+      {
+        idempotencyKey: 'audit-fail-1',
+      },
+    );
 
     // Catch the suspended message parked in the delayed sorted set: the
     // member must be the original envelope verbatim, attempt untouched.
     interface ParkedEnvelope {
       attempt: number;
       queueName: string;
-      message: { kind: string };
+      message: { runId: string };
     }
     const findParkedSuspend = async (): Promise<ParkedEnvelope | null> => {
       for (let i = 0; i < 60; i++) {
         const members = await inspectRedis.zrange('audit_flows:delayed', '0', '-1');
         for (const member of members) {
           const parsed = JSON.parse(member) as ParkedEnvelope;
-          if (parsed.message.kind === 'suspend') return parsed;
+          if (parsed.message.runId === 'suspend') return parsed;
         }
         await delay(100);
       }
