@@ -1,4 +1,10 @@
-import { SPEC_VERSION_CURRENT, type Storage, type World } from '@workflow/world';
+import { bulkCancel } from './bulk-cancel.js';
+import {
+  mintedSpecVersion,
+  SPEC_VERSION_RATE_LIMITS,
+  type Storage,
+  type World,
+} from '@workflow/world';
 import { connect, type NatsConnection } from '@nats-io/transport-node';
 import { jetstream, type JetStreamClient } from '@nats-io/jetstream';
 import type { NatsJetStreamWorldConfig } from './config.js';
@@ -9,6 +15,7 @@ import {
   createHooksStorage,
   createRunsStorage,
   createStepsStorage,
+  createSnapshotsStorage,
 } from './storage.js';
 import { createStreamer } from './streamer.js';
 
@@ -17,14 +24,20 @@ function createStorage(
   keyPrefix: string,
   terminalRunTTLMs?: number,
   maxEventsPerRun?: number,
+  purgeStreams?: (id: string) => Promise<void>,
 ): Storage {
-  const config = { getJetStream, keyPrefix, terminalRunTTLMs, maxEventsPerRun };
-  return {
+  const base = { getJetStream, keyPrefix, terminalRunTTLMs, maxEventsPerRun, purgeStreams };
+  const { recoverRun, recoverToken, ...events } = createEventsStorage(base);
+  const config = { ...base, recoverRun, recoverToken };
+  const storage: Storage = {
     runs: createRunsStorage(config),
-    events: createEventsStorage(config),
+    events,
     hooks: createHooksStorage(config),
     steps: createStepsStorage(config),
+    experimental_snapshots: createSnapshotsStorage(config),
   };
+  storage.runs.cancelMany = bulkCancel(storage);
+  return storage;
 }
 
 export function createWorld(
@@ -41,6 +54,11 @@ export function createWorld(
   getHealth(): WorkerHealth;
   compactTerminalRuns(): Promise<number>;
 } {
+  if (Number(process.env.WORKFLOW_SPEC_VERSION) > SPEC_VERSION_RATE_LIMITS) {
+    throw new Error(
+      `This world supports Workflow spec versions through ${SPEC_VERSION_RATE_LIMITS}`,
+    );
+  }
   let nc: NatsConnection | undefined;
   let js: JetStreamClient | undefined;
   let connectionPromise: Promise<NatsConnection> | undefined;
@@ -62,26 +80,38 @@ export function createWorld(
 
   const keyPrefix = config.keyPrefix || 'workflow_';
 
+  const streamer = createStreamer({ getJetStream, keyPrefix });
   const storage = createStorage(
     getJetStream,
     keyPrefix,
     config.terminalRunTTLMs,
     config.maxEventsPerRun,
+    streamer.purgeStreams,
   );
-  const streamer = createStreamer({ getJetStream, keyPrefix });
   const queue = createQueue(getJetStream, config);
 
   return {
-    // Declare the highest spec version this world supports. With spec
-    // version 3+, `start()` includes the run input in the queue message
-    // (CBOR queue transport), which enables the resilient-start path in
-    // `events.create('run_started')`. That path is required for
-    // correctness here: the runtime creates `run_created` and enqueues
-    // the workflow message in parallel, and JetStream delivers to the
-    // in-process worker fast enough that `run_started` can win the race.
-    specVersion: SPEC_VERSION_CURRENT,
+    // Event ids are slot-numbered and allocated by the KV create() that
+    // commits each event, so this World is current-spec compliant by
+    // construction (no pre-assigned positions, no noop sealing needed).
+    capabilities: {
+      dynamicWorkflowCode: true,
+      hookRetention: { active: true },
+      hookResumeDedup: true,
+      // maxConcurrency: The per-run queue gate is process-local across JetStream consumers.
+      // invoke: the queue has no exclusive active runner for request/response.
+      // experimental_queueHold: queue publication has no sender claim.
+      // resolvedHookResume: cached hook delivery has no endpoint capability check.
+      // deploymentAffinity: the queue does not route to deployment-specific workers.
+      // rateEventsInBatch: JetStream has no batch append API.
+      inBandFence: true,
+      rateLimits: true,
+      atomicStartHook: { active: true },
+      hookForceClaim: true,
+    },
+    specVersion: mintedSpecVersion(process.env, { inBandFence: true, rateLimits: true }),
     ...storage,
-    ...streamer,
+    streams: streamer.streams,
     ...queue,
     async start() {
       // Ensure connection is established

@@ -3,8 +3,8 @@ import { Firestore as FirestoreClass } from '@google-cloud/firestore';
 import type { CloudTasksClient } from '@google-cloud/tasks';
 import { CloudTasksClient as CloudTasksClientClass } from '@google-cloud/tasks';
 import type { World } from '@workflow/world';
-import { SPEC_VERSION_CURRENT } from '@workflow/world';
 import { createQueue } from './queue.js';
+import { resolveMintedSpecVersion } from './spec-version.js';
 import { createStorage } from './storage.js';
 import { createStreamer } from './streamer.js';
 export type { FirestoreStreamerConfig } from './streamer.js';
@@ -18,7 +18,7 @@ export interface FirestoreTasksWorldConfig {
   targetUrl?: string;
   deploymentId?: string;
   /**
-   * Streaming strategy for readFromStream:
+   * Streaming strategy for streams.get:
    * - 'listener' (default): Firestore real-time listeners (lowest latency, higher cost)
    * - 'polling': Periodic polling (higher latency, lower cost)
    */
@@ -27,9 +27,14 @@ export interface FirestoreTasksWorldConfig {
    * Polling interval (ms) when streamerMode is 'polling'. Default: 1000
    */
   streamerPollIntervalMs?: number;
+  /** Shared Cloud Tasks delivery key (32-byte base64url). Required with a
+   * Cloud Tasks client; defaults to `WORKFLOW_QUEUE_AUTH_KEY`. */
+  queueAuthKey?: string;
   /** Per-run event ceiling reported on `run_started`
    * (`EventResult.maxEvents`). Defaults to `WORKFLOW_MAX_EVENTS`, then 25,000. */
   maxEventsPerRun?: number;
+  /** Rate limit namespace for worlds sharing one Firestore. Defaults to `workflow`. */
+  rateLimitScope?: string;
   /**
    * How long Cloud Tasks waits for a task's response (ms) before failing the
    * attempt and retrying it while the first request may still run. Integer in
@@ -39,9 +44,12 @@ export interface FirestoreTasksWorldConfig {
   dispatchDeadlineMs?: number;
 }
 
-export function createFirestoreTasksWorld(
+export function createWorld(
   config: FirestoreTasksWorldConfig = {},
-): World & { start(): Promise<void> } {
+): World & { start(): Promise<void>; close(): Promise<void> } {
+  // Refuses a forced spec this world cannot honour before any client is built.
+  const specVersion = resolveMintedSpecVersion({ inBandFence: true, rateLimits: true });
+
   // Use provided config or fall back to environment variables
   const projectId =
     config.project || process.env.FIRESTORE_PROJECT_ID || process.env.GCP_PROJECT || 'test-project';
@@ -79,12 +87,6 @@ export function createFirestoreTasksWorld(
     });
   }
 
-  const storage = createStorage({
-    firestore: firestoreInstance,
-    deploymentId,
-    maxEventsPerRun: config.maxEventsPerRun,
-  });
-
   const queue = createQueue({
     client: tasksClientInstance,
     firestore: firestoreInstance,
@@ -93,6 +95,7 @@ export function createFirestoreTasksWorld(
     queueName: queueId,
     targetUrl: target,
     deploymentId,
+    queueAuthKey: config.queueAuthKey,
     dispatchDeadlineMs: config.dispatchDeadlineMs,
   });
 
@@ -102,23 +105,56 @@ export function createFirestoreTasksWorld(
     pollIntervalMs: config.streamerPollIntervalMs,
   });
 
+  const storage = createStorage({
+    firestore: firestoreInstance,
+    deploymentId,
+    maxEventsPerRun: config.maxEventsPerRun,
+    rateLimitScope: config.rateLimitScope,
+    purgeStreams: (runId) => streamer.purgeRun(runId),
+  });
+
+  const { resumePendingPurges, ...storageApi } = storage;
+  const { purgeRun: _purgeRun, ...streamerApi } = streamer;
+
   return {
-    ...storage,
+    ...storageApi,
     ...queue,
-    ...streamer,
-    // Declaring the current spec version enables resilient start: core
-    // attaches runInput to workflow queue messages so run_started can
-    // bootstrap the run when run_created lost the race. Requires the
-    // binary-safe (tagged-JSON) queue transport in queue.ts.
-    specVersion: SPEC_VERSION_CURRENT,
+    ...streamerApi,
+    // Event ids are slot-numbered and allocated inside the committing
+    // Firestore transaction, so this World is current-spec compliant by
+    // construction (no pre-assigned positions, no noop sealing needed).
+    specVersion,
+
+    // dynamicWorkflowCode is inline only, and every delivery is authenticated.
+    // Undeclared on purpose:
+    // maxConcurrency: Cloud Tasks limits dispatches per queue, never per run.
+    // invoke: the queue is asynchronous only, with no exclusive active runner.
+    // experimental_queueHold: a sender cannot claim a queued task for inline work.
+    // resolvedHookResume: no refusal path guarantees nothing was written for cached delivery.
+    // deploymentAffinity: deployment ids do not route deliveries to immutable builds.
+    capabilities: {
+      hookResumeDedup: true,
+      hookForceClaim: true,
+      hookRetention: { active: true },
+      inBandFence: true,
+      rateLimits: true,
+      rateEventsInBatch: true,
+      atomicStartHook: { active: true },
+      dynamicWorkflowCode: true,
+    },
+
     async start() {
+      // Finish any retention purge a crashed process left half-done.
+      await resumePendingPurges();
+
       // Explicitly call queue.start() to ensure embedded world starts in test mode
       if (queue.start) {
         await queue.start();
       }
     },
+
+    async close() {
+      await queue.close();
+    },
   };
 }
-
-// Export createWorld as an alias for compatibility with @workflow/world
-export { createFirestoreTasksWorld as createWorld };

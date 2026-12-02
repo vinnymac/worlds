@@ -1,17 +1,12 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { ServiceBusClient, ServiceBusSender } from '@azure/service-bus';
 import { ServiceBusAdministrationClient } from '@azure/service-bus';
-import { createWorkflowUrl } from '@workflow/utils';
-import type { Queue, QueueOptions } from '@workflow/world';
-import {
-  MessageId,
-  parseQueueName,
-  type QueueKind,
-  type QueuePayload,
-  type ValidQueueName,
-} from '@workflow/world';
+import { createWorkflowUrl, getQueueAuthKey, QUEUE_AUTH_HEADER } from '@workflow/utils';
+import type { Queue, QueueBatchResult, QueueOptions } from '@workflow/world';
+import { MessageId, type QueuePayload, type ValidQueueName } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
 import { parse, stringify } from '@fantasticfour/shared';
+import { refuseUnauthenticated, registerQueueAuthKey, resolveQueueAuthKey } from './queue-auth.js';
 
 interface ServiceBusConfig {
   client?: ServiceBusClient;
@@ -36,6 +31,11 @@ interface ServiceBusConfig {
   maxAttempts?: number;
   /** Base backoff delay (ms) for test pump retries. Default: 1000 */
   backoffDelayMs?: number;
+  /**
+   * Shared delivery key sent as a message application property and checked on
+   * receipt. Required in production; defaults to `WORKFLOW_QUEUE_AUTH_KEY`.
+   */
+  queueAuthKey?: string;
 }
 
 interface PumpEnvelope {
@@ -44,14 +44,9 @@ interface PumpEnvelope {
   queueName: ValidQueueName;
   attempt: number;
   message: QueuePayload;
+  /** First enqueue time, preserved across redeliveries. */
+  createdAt: Date;
 }
-
-type Pathname = 'flow' | 'step';
-
-const QUEUE_PATHNAMES = {
-  workflow: 'flow',
-  step: 'step',
-} as const satisfies Record<QueueKind, Pathname>;
 
 /** Dedup window for Service Bus duplicate detection (ISO 8601 duration). */
 const DUPLICATE_DETECTION_WINDOW = 'PT15M';
@@ -61,6 +56,13 @@ function resolveBaseUrl(config: ServiceBusConfig): string {
   if (process.env.WORKFLOW_BASE_URL) return process.env.WORKFLOW_BASE_URL;
   const port = process.env.PORT ?? '3000';
   return `http://localhost:${port}`;
+}
+
+/** `{ timeoutSeconds }` from a handler result, or undefined for any other result. */
+function timeoutSecondsOf(result: unknown): number | undefined {
+  if (typeof result !== 'object' || result === null) return undefined;
+  const { timeoutSeconds } = result as { timeoutSeconds?: unknown };
+  return typeof timeoutSeconds === 'number' ? timeoutSeconds : undefined;
 }
 
 /**
@@ -78,8 +80,9 @@ function extractRunId(message: unknown): string | undefined {
 
 /**
  * In-process test pump used when no Service Bus client is configured. Replaces
- * the previous `@workflow/world-local` fallback. Two in-memory FIFOs feed an
- * HTTP dispatcher that targets `${baseUrl}/.well-known/workflow/v1/{flow|step}`.
+ * the previous `@workflow/world-local` fallback. One in-memory FIFO feeds an
+ * HTTP dispatcher targeting `${baseUrl}/.well-known/workflow/v1/flow`; v5
+ * retired the step queue kind, so step executions ride the flow topic.
  *
  * Message bodies round-trip through the shared tagged-JSON codec so binary
  * payloads (e.g. the CBOR-transport `runInput.input` on workflow messages)
@@ -90,8 +93,8 @@ function createTestPump(config: ServiceBusConfig) {
   const maxAttempts = config.maxAttempts ?? 5;
   const baseBackoffMs = config.backoffDelayMs ?? 1000;
 
-  const queues: Record<Pathname, PumpEnvelope[]> = { flow: [], step: [] };
-  const wakers: Record<Pathname, Array<() => void>> = { flow: [], step: [] };
+  const queue: PumpEnvelope[] = [];
+  const wakers: Array<() => void> = [];
   /**
    * In-flight messages by idempotency key: enqueueing the same key while a
    * prior message is still being processed returns the original messageId
@@ -106,21 +109,21 @@ function createTestPump(config: ServiceBusConfig) {
     }
   }
 
-  function enqueue(pathname: Pathname, envelope: PumpEnvelope) {
-    queues[pathname].push(envelope);
-    wakers[pathname].shift()?.();
+  function enqueue(envelope: PumpEnvelope) {
+    queue.push(envelope);
+    wakers.shift()?.();
   }
 
-  async function take(pathname: Pathname): Promise<PumpEnvelope | null> {
-    const existing = queues[pathname].shift();
+  async function take(): Promise<PumpEnvelope | null> {
+    const existing = queue.shift();
     if (existing) return existing;
     return new Promise((resolve) => {
-      wakers[pathname].push(() => resolve(queues[pathname].shift() ?? null));
+      wakers.push(() => resolve(queue.shift() ?? null));
     });
   }
 
-  async function dispatch(envelope: PumpEnvelope, pathname: Pathname): Promise<void> {
-    const url = createWorkflowUrl(resolveBaseUrl(config), { type: pathname });
+  async function dispatch(envelope: PumpEnvelope): Promise<void> {
+    const url = createWorkflowUrl(resolveBaseUrl(config), { type: 'flow' });
     const response = await fetch(url, {
       method: 'POST',
       headers: {
@@ -128,6 +131,8 @@ function createTestPump(config: ServiceBusConfig) {
         'x-vqs-queue-name': envelope.queueName,
         'x-vqs-message-id': envelope.messageId,
         'x-vqs-message-attempt': String(envelope.attempt),
+        'x-vqs-message-created-at': envelope.createdAt.toISOString(),
+        [QUEUE_AUTH_HEADER]: getQueueAuthKey(),
       },
       body: stringify(envelope.message),
       signal: AbortSignal.timeout(httpTimeoutMs),
@@ -149,7 +154,7 @@ function createTestPump(config: ServiceBusConfig) {
       }
       const timeoutSeconds = (parsed as { timeoutSeconds?: number } | null)?.timeoutSeconds;
       if (typeof timeoutSeconds === 'number') {
-        void delay(timeoutSeconds * 1000).then(() => enqueue(pathname, envelope));
+        void delay(timeoutSeconds * 1000).then(() => enqueue(envelope));
         return;
       }
     }
@@ -157,7 +162,7 @@ function createTestPump(config: ServiceBusConfig) {
     if (envelope.attempt < maxAttempts) {
       const next: PumpEnvelope = { ...envelope, attempt: envelope.attempt + 1 };
       const backoff = baseBackoffMs * 2 ** (next.attempt - 1);
-      void delay(backoff).then(() => enqueue(pathname, next));
+      void delay(backoff).then(() => enqueue(next));
     } else {
       settle(envelope);
       console.error(
@@ -166,15 +171,15 @@ function createTestPump(config: ServiceBusConfig) {
     }
   }
 
-  async function loop(pathname: Pathname) {
+  async function loop() {
     while (running) {
-      const envelope = await take(pathname);
+      const envelope = await take();
       if (!envelope) continue;
       try {
-        await dispatch(envelope, pathname);
+        await dispatch(envelope);
       } catch (err) {
         settle(envelope);
-        console.error(`[world-azure test pump] dispatch error on ${pathname}:`, err);
+        console.error('[world-azure test pump] dispatch error:', err);
       }
     }
   }
@@ -184,31 +189,33 @@ function createTestPump(config: ServiceBusConfig) {
      * Register + enqueue a message. Returns the previously registered
      * messageId when the idempotency key is already in flight.
      */
-    push(pathname: Pathname, envelope: PumpEnvelope, delaySeconds?: number): string {
+    push(envelope: PumpEnvelope, delaySeconds?: number): string {
       if (envelope.idempotencyKey) {
         const existing = inflightKeys.get(envelope.idempotencyKey);
         if (existing) return existing;
         inflightKeys.set(envelope.idempotencyKey, envelope.messageId);
       }
       if (delaySeconds && delaySeconds > 0) {
-        void delay(delaySeconds * 1000).then(() => enqueue(pathname, envelope));
+        void delay(delaySeconds * 1000).then(() => enqueue(envelope));
       } else {
-        enqueue(pathname, envelope);
+        enqueue(envelope);
       }
       return envelope.messageId;
     },
     async start() {
       if (running) return;
       running = true;
-      void loop('flow');
-      void loop('step');
+      void loop();
     },
     stop() {
       running = false;
-      for (const list of Object.values(wakers)) for (const w of list) w();
+      for (const w of wakers) w();
     },
   };
 }
+
+/** Sends in flight at once during a batched fan-out. */
+const QUEUE_BATCH_CONCURRENCY = 10;
 
 export function createQueue(config: ServiceBusConfig): Queue & {
   start(): Promise<void>;
@@ -222,6 +229,11 @@ export function createQueue(config: ServiceBusConfig): Queue & {
   // Test mode is decided once at construction so that queue(), the handler
   // factory, and start() can never disagree about which transport is active.
   const isTest = process.env.VITEST === 'true' || process.env.NODE_ENV === 'test' || !client;
+
+  // Service Bus delivers from outside the process, so production shares one
+  // key through the environment instead of the per-process random key.
+  const productionAuthKey = isTest ? undefined : resolveQueueAuthKey(config.queueAuthKey);
+  const unregisterAuthKey = productionAuthKey ? registerQueueAuthKey(productionAuthKey) : undefined;
 
   let sender: ServiceBusSender | undefined;
   if (client && !isTest) {
@@ -260,6 +272,9 @@ export function createQueue(config: ServiceBusConfig): Queue & {
       applicationProperties: {
         queueName: name,
         deploymentId,
+        // The trigger glue forwards this property as the request header of
+        // the same name.
+        ...(productionAuthKey && { [QUEUE_AUTH_HEADER]: productionAuthKey }),
       },
     });
 
@@ -274,6 +289,7 @@ export function createQueue(config: ServiceBusConfig): Queue & {
         const reqQueueName = req.headers.get('x-vqs-queue-name') as ValidQueueName | null;
         const reqMessageId = req.headers.get('x-vqs-message-id') as MessageId | null;
         const attemptStr = req.headers.get('x-vqs-message-attempt');
+        const createdAtStr = req.headers.get('x-vqs-message-created-at');
 
         if (!reqQueueName || !reqMessageId || !attemptStr || !req.body) {
           return Response.json({ error: 'Missing required headers or body' }, { status: 400 });
@@ -282,15 +298,21 @@ export function createQueue(config: ServiceBusConfig): Queue & {
           return Response.json({ error: 'Unhandled queue' }, { status: 400 });
         }
         const attempt = Number.parseInt(attemptStr, 10);
+        const createdAt = createdAtStr ? new Date(createdAtStr) : undefined;
         try {
+          const invocationStartedAt = Date.now();
           const body = parse<unknown>(await req.text());
           const result = await handler(body, {
             attempt,
+            deliveryCount: attempt,
+            ...(createdAt && !Number.isNaN(createdAt.getTime()) ? { createdAt } : {}),
             queueName: reqQueueName,
             messageId: reqMessageId,
+            invocationStartedAt,
           });
-          if (result && typeof result.timeoutSeconds === 'number') {
-            return Response.json({ timeoutSeconds: result.timeoutSeconds }, { status: 503 });
+          const timeoutSeconds = timeoutSecondsOf(result);
+          if (timeoutSeconds !== undefined) {
+            return Response.json({ timeoutSeconds }, { status: 503 });
           }
           return Response.json({ ok: true });
         } catch (error) {
@@ -301,6 +323,10 @@ export function createQueue(config: ServiceBusConfig): Queue & {
 
     // Production: Service Bus delivery wire format.
     return async (req: Request) => {
+      if (productionAuthKey) {
+        const refusal = refuseUnauthenticated(req, productionAuthKey);
+        if (refusal) return refusal;
+      }
       try {
         const url = new URL(req.url);
         const receivedQueueName = url.pathname.split('/').pop() as ValidQueueName;
@@ -309,16 +335,22 @@ export function createQueue(config: ServiceBusConfig): Queue & {
           return new Response('Invalid queue', { status: 400 });
         }
 
+        const invocationStartedAt = Date.now();
         const message = parse<QueuePayload>(await req.text());
 
         const deliveryCount = req.headers.get('X-ServiceBus-DeliveryCount') || '0';
         const attempt = Number.parseInt(deliveryCount, 10) + 1;
         const messageId = req.headers.get('X-ServiceBus-MessageId') || generateMessageId();
 
+        const enqueuedAt = req.headers.get('X-ServiceBus-EnqueuedTimeUtc');
+        const createdAt = enqueuedAt ? new Date(enqueuedAt) : undefined;
         const result = await handler(message, {
           attempt,
+          deliveryCount: attempt,
+          ...(createdAt && !Number.isNaN(createdAt.getTime()) ? { createdAt } : {}),
           queueName: receivedQueueName,
           messageId: MessageId.parse(`msg_${messageId}`),
+          invocationStartedAt,
         });
 
         // { timeoutSeconds } is the runtime's suspension/deferral signal
@@ -326,10 +358,9 @@ export function createQueue(config: ServiceBusConfig): Queue & {
         // delivery time before acking, otherwise the run would never resume.
         // The re-enqueue uses a fresh messageId so duplicate detection does
         // not swallow the deliberate redelivery.
-        if (result && typeof result.timeoutSeconds === 'number') {
-          await sendToServiceBus(receivedQueueName, message, {
-            delaySeconds: result.timeoutSeconds,
-          });
+        const timeoutSeconds = timeoutSecondsOf(result);
+        if (timeoutSeconds !== undefined) {
+          await sendToServiceBus(receivedQueueName, message, { delaySeconds: timeoutSeconds });
         }
 
         return new Response('OK', { status: 200 });
@@ -339,28 +370,65 @@ export function createQueue(config: ServiceBusConfig): Queue & {
     };
   };
 
-  return {
-    async queue(name, message, opts) {
-      if (isTest) {
-        const { kind } = parseQueueName(name);
-        const messageId = MessageId.parse(`msg_${generateMessageId()}`);
-        const effectiveId = testPump.push(
-          QUEUE_PATHNAMES[kind],
-          {
-            messageId,
-            idempotencyKey: opts?.idempotencyKey,
-            queueName: name,
-            attempt: 1,
-            message,
-          },
-          opts?.delaySeconds,
-        );
-        return { messageId: MessageId.parse(effectiveId) };
-      }
+  const enqueue: Queue['queue'] = async (name, message, opts) => {
+    if (isTest) {
+      const messageId = MessageId.parse(`msg_${generateMessageId()}`);
+      const effectiveId = testPump.push(
+        {
+          messageId,
+          idempotencyKey: opts?.idempotencyKey,
+          queueName: name,
+          attempt: 1,
+          message,
+          createdAt: new Date(),
+        },
+        opts?.delaySeconds,
+      );
+      return { messageId: MessageId.parse(effectiveId) };
+    }
 
-      const messageId = await sendToServiceBus(name, message, opts);
-      return { messageId };
-    },
+    const messageId = await sendToServiceBus(name, message, opts);
+    return { messageId };
+  };
+
+  // Neither transport has a batch send, so the fan-out runs the single sends
+  // with bounded concurrency and reports each outcome in input order.
+  const queueBatch: NonNullable<Queue['queueBatch']> = async (name, messages) => {
+    const results: (QueueBatchResult | undefined)[] = Array.from({ length: messages.length });
+    let next = 0;
+    const worker = async () => {
+      for (let index = next++; index < messages.length; index = next++) {
+        const { message, opts } = messages[index]!;
+        try {
+          const { messageId } = await enqueue(name, message, opts);
+          results[index] = { messageId };
+        } catch (error) {
+          results[index] = {
+            messageId: null,
+            error: error instanceof Error ? error.message : String(error),
+            retryable: true,
+          };
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(QUEUE_BATCH_CONCURRENCY, messages.length) }, worker),
+    );
+    return results.map((result) => {
+      if (!result) throw new Error('queueBatch left a message without a result');
+      return result;
+    });
+  };
+
+  return {
+    // Test: the pump delivers over loopback with the process key. Production:
+    // every message carries the shared WORKFLOW_QUEUE_AUTH_KEY, which the
+    // runtime checks through the key source registered above.
+    queueAuthMode: 'loopback',
+
+    queue: enqueue,
+
+    queueBatch,
 
     createQueueHandler,
 
@@ -405,6 +473,7 @@ export function createQueue(config: ServiceBusConfig): Queue & {
 
     async close() {
       testPump.stop();
+      unregisterAuthKey?.();
       if (sender) {
         await sender.close();
       }

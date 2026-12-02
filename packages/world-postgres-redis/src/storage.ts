@@ -1,50 +1,132 @@
+import { decideRateWrite } from './rate-limits.js';
+import { capabilities } from './capabilities.js';
 import {
   EntityConflictError,
+  HookConflictError,
+  HookForceClaimedError,
   HookNotFoundError,
-  PreconditionFailedError,
+  InBandSupersededError,
   RunExpiredError,
+  RunNotSupportedError,
   TooEarlyError,
   WorkflowRunNotFoundError,
   WorkflowWorldError,
 } from '@workflow/errors';
 import type {
+  CreateEventParams,
+  BatchEventItemResult,
+  BatchEventRequest,
+  CreateEventRequest,
   Event,
   EventResult,
+  EventListResponse,
+  EventLogSnapshot,
+  EventsResolveData,
+  BulkCancelWorkflowRunResult,
+  DeleteRunDataResult,
+  GetWorkflowRunParams,
   Hook,
   ListEventsParams,
   ListHooksParams,
-  PaginatedResponse,
   ResolveData,
+  RunCreatedEventRequest,
   Step,
   StepWithoutData,
+  StartHook,
   Storage,
-  StructuredError,
+  Wait,
+  WaitForTerminalRunStatusParams,
   WorkflowRun,
   WorkflowRunWithoutData,
 } from '@workflow/world';
 import {
+  ATTRIBUTE_MAX_PER_RUN,
+  BulkCancelWorkflowRunsRequestSchema,
+  envNumber,
+  AttributeValidationError,
+  EVENT_ID_BODY_LENGTH,
+  EVENT_ID_PREFIX,
+  decodeSnapshotEnvelope,
+  DeleteRunsDataRequestSchema,
+  encodeSnapshotEnvelope,
+  entityResolveData,
+  mintedSpecVersion,
+  purgesUserDataOnFinish,
+  SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
+  validateAttributeEventDataSize,
   EventSchema,
+  CreateEventSchema,
+  eventIdToSlot,
+  FIRST_EVENT_SLOT,
   HookSchema,
-  SPEC_VERSION_CURRENT,
+  isChildEntityCreationEvent,
+  isChildEntityCreationEventType,
+  isHookEventRequiringExistence,
+  isLegacySpecVersion,
+  isStartHookId,
+  isTerminalRunEventType,
+  isTerminalStepStatus,
+  isTerminalWorkflowRunStatus,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  SPEC_VERSION_RATE_LIMITS,
+  IN_BAND_SEQ_AT_RUN_CREATION,
+  START_HOOK_ADMISSION_REJECTED_CODE,
+  START_HOOK_CANDIDATE_MAX_AGE_MS,
+  StartHookSchema,
+  startHookId,
+  ulidToDate,
+  slotToEventId,
   StepSchema,
   stripEventDataRefs,
+  TERMINAL_STEP_STATUSES,
+  TERMINAL_WORKFLOW_RUN_STATUSES,
+  validateAttributeChanges,
+  validateUlidTimestamp,
+  WaitSchema,
   WorkflowRunSchema,
 } from '@workflow/world';
-import { and, desc, eq, gt, lt, notInArray, sql } from 'drizzle-orm';
-import { decodeTime, monotonicFactory } from 'ulid';
+import {
+  and,
+  desc,
+  eq,
+  exists,
+  gt,
+  gte,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  notExists,
+  notInArray,
+  or,
+  type SQL,
+  sql,
+} from 'drizzle-orm';
+import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
+import { monotonicFactory } from 'ulid';
 import { type Drizzle, Schema } from './drizzle/index.js';
 import type { SerializedContent } from './drizzle/schema.js';
+import type { RunStatusWaiter } from './notify.js';
 import { compact } from './util.js';
 
-// A drizzle client or an open transaction on one; lets the state-marker
-// helpers run inside the guarded event-insert transaction as well as standalone.
-type DrizzleOrTx = Drizzle | Parameters<Parameters<Drizzle['transaction']>[0]>[0];
+// A drizzle client or an open transaction on one; lets the slot-allocating
+// event insert run inside entity-guarding transactions as well as standalone.
+type Transaction = Parameters<Parameters<Drizzle['transaction']>[0]>[0];
+type DrizzleOrTx = Drizzle | Transaction;
 
 /** Per-run event ceiling reported on `run_started`. The runtime fails the run
  * with `MAX_EVENTS_EXCEEDED` once the replay log reaches it. */
 const DEFAULT_MAX_EVENTS_PER_RUN = 25_000;
 
+/** Only for legacy (pre-slot) runs; see {@link allocateEventId}. */
+const legacyEventUlid = monotonicFactory();
+
+// Each append reads the log after acquiring the slot marker lock.
+const SLOT_INSERT_TRANSACTION = { isolationLevel: 'read committed' } as const;
+
 export interface EventsStorageOptions {
+  rateLimitScope?: string;
   /** Per-run event ceiling returned as `EventResult.maxEvents`. Defaults to
    * `WORKFLOW_MAX_EVENTS` when positive, else {@link DEFAULT_MAX_EVENTS_PER_RUN}. */
   maxEventsPerRun?: number;
@@ -66,152 +148,458 @@ function resolveMaxEventsPerRun(configured: number | undefined): number {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_EVENTS_PER_RUN;
 }
 
-/** Event types that advance the `state_updated_at` marker when created
- * without a `stateUpdatedAt`. Excludes `run_created` / `run_started` /
- * `run_failed`, which core also omits it on. */
-const EXTERNAL_STATE_EVENT_TYPES: readonly string[] = ['hook_received', 'step_completed'];
-
-/** Epoch ms encoded in a `wevt_<ulid>` id. The client strips at the last `_`. */
-function eventIdTime(eventId: string): number {
-  return decodeTime(eventId.slice(eventId.lastIndexOf('_') + 1));
+/** The pg error behind a drizzle wrapper, or an empty shape if there is none. */
+function pgErrorOf(err: unknown): { code?: string; constraint?: string; constraint_name?: string } {
+  const direct = err as { code?: string };
+  if (direct?.code) {
+    return direct;
+  }
+  return ((err as { cause?: { code?: string } })?.cause ?? {}) as {
+    code?: string;
+    constraint?: string;
+  };
 }
 
-/** Unlocked fail-fast marker check, ahead of the authoritative locked check
- * in {@link lockRunState}. Rejects only strictly-older snapshots; an absent
- * marker or `stateUpdatedAt` fails open. */
-async function assertStateNotStale(
+function pgConstraintOf(err: unknown): string | undefined {
+  const pgErr = pgErrorOf(err);
+  return pgErr.constraint_name ?? pgErr.constraint;
+}
+
+/**
+ * The position a slot-numbered insert takes: one above the highest the run
+ * already holds, read inside the INSERT that takes it. Nothing hands out a
+ * position ahead of the write that fills it, so a rolled-back writer leaves
+ * the numbering untouched and the log stays dense.
+ *
+ * The subquery is an index-only read of the composite primary key's last row
+ * for the run. Ordering is lexicographic, which equals positional order
+ * because every body is zero-padded to a fixed width.
+ *
+ * The substring start is cast via sql.raw of a constant: an untyped parameter
+ * would resolve `substring(text from $n)` to the regex overload, which
+ * silently returns NULL and hands every writer the first slot.
+ */
+function nextSlotId(runId: string): SQL<string> {
+  const bodyFrom = sql.raw(String(EVENT_ID_PREFIX.length + 1));
+  const width = sql.raw(String(EVENT_ID_BODY_LENGTH));
+  const noEvents = sql.raw(String(FIRST_EVENT_SLOT - 1));
+  return sql<string>`${EVENT_ID_PREFIX} || lpad((coalesce((select cast(substring(prev.id from ${bodyFrom}) as bigint) from ${Schema.events} prev where prev.run_id = ${runId} order by prev.id desc limit 1), ${noEvents}) + 1)::text, ${width}, '0')`;
+}
+
+/**
+ * The id an insert for `runId` should allocate with: a slot expression for a
+ * slot-numbered run, a fresh ULID for one that predates slots. A row in
+ * `workflow_event_slots` is the marker for the first case. A legacy run keeps
+ * the original `wevt_` prefix: a mid-life change would sort every new event
+ * before every old one, since `evnt_` < `wevt_`.
+ */
+async function allocateEventId(db: DrizzleOrTx, runId: string): Promise<string | SQL<string>> {
+  const [row] = await db
+    .select({ runId: Schema.eventSlots.runId })
+    .from(Schema.eventSlots)
+    .where(eq(Schema.eventSlots.runId, runId))
+    .limit(1);
+  return row ? nextSlotId(runId) : `wevt_${legacyEventUlid()}`;
+}
+
+interface EventInsertValues {
+  runId: string;
+  eventId: string | SQL<string>;
+  eventType: Event['eventType'];
+  correlationId?: string | null;
+  resumeId?: string;
+  resumePayloadDigest?: string;
+  eventData?: unknown;
+  occurredAt?: Date;
+  createdAt?: Date;
+  specVersion?: number;
+}
+
+interface InsertedEventRow {
+  eventId: string;
+  createdAt: Date;
+  occurredAt: Date | null;
+}
+
+async function lockSlotMarker(db: DrizzleOrTx, runId: string): Promise<void> {
+  const [marker] = await db
+    .select({ runId: Schema.eventSlots.runId })
+    .from(Schema.eventSlots)
+    .where(eq(Schema.eventSlots.runId, runId))
+    .for('update');
+  if (!marker) throw new Error(`Missing event slot marker for run "${runId}"`);
+}
+
+// The marker serializes appends. The log determines the next slot.
+async function insertEventRow(
+  db: DrizzleOrTx,
+  values: EventInsertValues,
+): Promise<InsertedEventRow | undefined> {
+  if (typeof values.eventId !== 'string') await lockSlotMarker(db, values.runId);
+  const [row] = await db
+    .insert(Schema.events)
+    .values(values)
+    .onConflictDoNothing({ target: [Schema.events.runId, Schema.events.eventId] })
+    .returning({
+      eventId: Schema.events.eventId,
+      createdAt: Schema.events.createdAt,
+      occurredAt: Schema.events.occurredAt,
+    });
+  if (!row && typeof values.eventId !== 'string') {
+    throw new Error(`Event slot conflict after locking run "${values.runId}"`);
+  }
+  return row;
+}
+
+/**
+ * Marks a run being created as slot-numbered and returns its first event id.
+ * `DO NOTHING` on conflict because the arbitration that matters is the event
+ * insert: two writers racing one run_created both take the first slot, and
+ * the composite events primary key rejects the loser.
+ */
+async function openEventSlots(db: DrizzleOrTx, runId: string): Promise<string> {
+  await db.insert(Schema.eventSlots).values({ runId }).onConflictDoNothing();
+  return slotToEventId(FIRST_EVENT_SLOT);
+}
+
+/**
+ * The report half of bump-and-report: the events sitting on the slots between
+ * the one the writer asked for and the one its write landed on. Returns
+ * `undefined` when there is nothing to report. The set can be short of the
+ * span it covers when a concurrent lower-slot writer has not committed yet;
+ * `hasMore` marks the report as a lower bound, and it is advisory either way.
+ */
+async function reportSkippedSlots(
   db: DrizzleOrTx,
   runId: string,
-  stateUpdatedAt: number | undefined,
-): Promise<void> {
-  if (stateUpdatedAt === undefined) return;
-  const [row] = await db
-    .select({ stateUpdatedAt: Schema.runs.stateUpdatedAt })
-    .from(Schema.runs)
-    .where(eq(Schema.runs.runId, runId))
-    .limit(1);
-  const marker = row?.stateUpdatedAt;
-  if (marker != null && stateUpdatedAt < marker) {
-    throw new PreconditionFailedError(
-      `Workflow run "${runId}" advanced past the caller's snapshot (stateUpdatedAt ${stateUpdatedAt} < ${marker})`,
-    );
+  committedEventId: string,
+  askedFor: number,
+  resolveData: EventsResolveData,
+): Promise<{ events: Event[]; hasMore: boolean } | undefined> {
+  // Deliberate divergence from world-local, which drops the report below
+  // FIRST_EVENT_SLOT: eventCount 0 is a legitimate empty-log snapshot and
+  // must still report the full skipped span. Negatives clamp to 0.
+  const asked = Math.max(0, askedFor);
+  const committedSlot = eventIdToSlot(committedEventId);
+  if (committedSlot === null || committedSlot <= asked + 1) {
+    return undefined;
+  }
+  const rows = await db
+    .select()
+    .from(Schema.events)
+    .where(
+      and(
+        eq(Schema.events.runId, runId),
+        gte(Schema.events.eventId, slotToEventId(asked + 1)),
+        lt(Schema.events.eventId, committedEventId),
+      ),
+    )
+    .orderBy(Schema.events.eventId);
+  const events = await parseStoredEvents(db, rows, resolveData);
+  return {
+    events,
+    hasMore: events.length < committedSlot - asked - 1,
+  };
+}
+
+const nullPayload = sql`NULL`;
+
+async function purgeRunData(drizzle: Drizzle, runId: string): Promise<DeleteRunDataResult> {
+  return drizzle.transaction(async (tx): Promise<DeleteRunDataResult> => {
+    const [run] = await tx
+      .select({
+        status: Schema.runs.status,
+        expiredAt: Schema.runs.expiredAt,
+      })
+      .from(Schema.runs)
+      .where(eq(Schema.runs.runId, runId))
+      .for('update');
+    if (!run) return { runId, outcome: 'not_found' };
+    if (!isTerminalWorkflowRunStatus(run.status)) {
+      return { runId, outcome: 'skipped', reason: 'run_not_terminal', status: run.status };
+    }
+    await tx
+      .update(Schema.runs)
+      .set({
+        expiredAt: run.expiredAt ?? new Date(),
+        input: nullPayload,
+        inputJson: nullPayload,
+        output: nullPayload,
+        outputJson: nullPayload,
+        error: nullPayload,
+        errorJson: nullPayload,
+        executionContext: nullPayload,
+        executionContextJson: nullPayload,
+        dynamicWorkflowCode: nullPayload,
+        startHook: nullPayload,
+      })
+      .where(eq(Schema.runs.runId, runId));
+    await tx
+      .update(Schema.steps)
+      .set({
+        input: nullPayload,
+        inputJson: nullPayload,
+        output: nullPayload,
+        outputJson: nullPayload,
+        error: nullPayload,
+        errorJson: nullPayload,
+      })
+      .where(eq(Schema.steps.runId, runId));
+    await tx
+      .update(Schema.events)
+      .set({
+        eventData: nullPayload,
+        eventDataJson: nullPayload,
+      })
+      .where(eq(Schema.events.runId, runId));
+    await tx
+      .update(Schema.hooks)
+      .set({
+        metadata: nullPayload,
+        metadataJson: nullPayload,
+      })
+      .where(eq(Schema.hooks.runId, runId));
+    await tx
+      .update(Schema.streams)
+      .set({ chunkData: Buffer.alloc(0) })
+      .where(eq(Schema.streams.runId, runId));
+    await tx.delete(Schema.snapshots).where(eq(Schema.snapshots.runId, runId));
+    await tx.delete(Schema.streamWriteLocks).where(eq(Schema.streamWriteLocks.runId, runId));
+    await tx.delete(Schema.pendingPurges).where(eq(Schema.pendingPurges.runId, runId));
+    return { runId, outcome: run.expiredAt ? 'already_deleted' : 'deleted' };
+  }, SLOT_INSERT_TRANSACTION);
+}
+
+async function purgeFinishedRun(drizzle: Drizzle, runId: string) {
+  try {
+    await purgeRunData(drizzle, runId);
+  } catch (error) {
+    console.error(`Could not purge data for run "${runId}"`, error);
   }
 }
 
-/** Locks the run row so the marker check and the event insert are one
- * serializable unit, before the event ULID is allocated so ids stay
- * commit-ordered. Returns whether the caller must advance the marker. */
-async function lockRunState(
+export function startPurgeBackstop(drizzle: Drizzle): () => Promise<void> {
+  let pending: Promise<void> | undefined;
+  function tick() {
+    if (pending) return;
+    pending = (async () => {
+      const jobs = await drizzle
+        .select({ runId: Schema.pendingPurges.runId })
+        .from(Schema.pendingPurges)
+        .limit(100);
+      for (const job of jobs) await purgeFinishedRun(drizzle, job.runId);
+    })()
+      .catch((error: unknown) => {
+        console.error('Could not load pending Workflow data purges', error);
+      })
+      .finally(() => {
+        pending = undefined;
+      });
+  }
+
+  const timer = setInterval(tick, 30_000);
+  timer.unref();
+  tick();
+  return async () => {
+    clearInterval(timer);
+    await pending;
+  };
+}
+
+async function parseStoredEvents(
+  drizzle: DrizzleOrTx,
+  rows: (typeof Schema.events.$inferSelect)[],
+  mode: EventsResolveData,
+): Promise<Event[]> {
+  const parsed = rows.map((row) =>
+    EventSchema.safeParse(
+      compact({
+        ...row,
+        eventData: row.eventData ?? row.eventDataJson,
+      }),
+    ),
+  );
+  const missing = rows.filter(
+    (row, i) => !parsed[i]?.success && row.eventData == null && row.eventDataJson == null,
+  );
+  const expired =
+    missing.length === 0
+      ? []
+      : await drizzle
+          .select({ runId: Schema.runs.runId })
+          .from(Schema.runs)
+          .where(
+            and(
+              inArray(Schema.runs.runId, [...new Set(missing.map((row) => row.runId))]),
+              isNotNull(Schema.runs.expiredAt),
+            ),
+          );
+  const expiredIds = new Set(expired.map((row) => row.runId));
+  return rows.map((row, i) => {
+    const result = parsed[i]!;
+    if (result.success) return resolveEventData(result.data, mode);
+    if (row.eventData != null || row.eventDataJson != null || !expiredIds.has(row.runId))
+      throw result.error;
+    const {
+      eventData: _payload,
+      eventDataJson: _legacy,
+      resumePayloadDigest: _digest,
+      ...metadata
+    } = row;
+    // Event reads permit payload-free events once a run expires.
+    return compact(metadata) as Event;
+  });
+}
+
+/** Read the canonical delivery while holding the run row lock. */
+async function readCommittedResume(
   tx: DrizzleOrTx,
   runId: string,
-  eventType: string,
-  stateUpdatedAt: number | undefined,
-): Promise<boolean> {
-  const guarded = stateUpdatedAt !== undefined;
-  const advances = !guarded && EXTERNAL_STATE_EVENT_TYPES.includes(eventType);
-  if (!guarded && !advances) return false;
-
+  hookId: string,
+  resumeId: string,
+  digest: string | undefined,
+): Promise<Event | undefined> {
+  const { events } = Schema;
   const [row] = await tx
-    .select({ stateUpdatedAt: Schema.runs.stateUpdatedAt })
-    .from(Schema.runs)
-    .where(eq(Schema.runs.runId, runId))
-    .limit(1)
-    .for('update');
-
-  if (guarded) {
-    const marker = row?.stateUpdatedAt;
-    if (marker != null && stateUpdatedAt < marker) {
-      throw new PreconditionFailedError(
-        `Workflow run "${runId}" advanced past the caller's snapshot (stateUpdatedAt ${stateUpdatedAt} < ${marker})`,
-      );
-    }
+    .select()
+    .from(events)
+    .where(and(eq(events.runId, runId), eq(events.resumeId, resumeId)))
+    .limit(1);
+  if (!row) return undefined;
+  if (row.correlationId !== hookId) {
+    throw new EntityConflictError(
+      `hook_received resumeId "${resumeId}" already recorded for a different hook`,
+    );
   }
-  return advances;
+  if (
+    digest !== undefined &&
+    row.resumePayloadDigest !== null &&
+    row.resumePayloadDigest !== digest
+  ) {
+    throw new EntityConflictError(
+      `hook_received resumeId "${resumeId}" already recorded with a different payload`,
+    );
+  }
+  const [event] = await parseStoredEvents(tx, [row], 'all');
+  return event;
 }
 
-/** Advance the run's state marker to the ULID time of the event just written.
- * `GREATEST` keeps it monotonic without a read-modify-write. */
-async function advanceStateMarker(db: DrizzleOrTx, runId: string, eventId: string): Promise<void> {
-  const marker = eventIdTime(eventId);
-  await db
-    .update(Schema.runs)
-    .set({ stateUpdatedAt: sql`GREATEST(COALESCE(${Schema.runs.stateUpdatedAt}, 0), ${marker})` })
-    .where(eq(Schema.runs.runId, runId));
+function resolveEventData(event: Event, mode: EventsResolveData): Event {
+  if (
+    mode === 'skip-step-inputs' &&
+    (event.eventType === 'step_created' || event.eventType === 'step_started') &&
+    event.eventData
+  ) {
+    // The 5.4.1 helper accepts this mode in its types but treats it as 'all'.
+    const { input: _input, ...eventData } = event.eventData;
+    return { ...event, eventData } as Event;
+  }
+  const resolved = stripEventDataRefs(event, mode);
+  if (
+    mode === 'none' &&
+    (resolved.eventType === 'run_created' || resolved.eventType === 'run_started') &&
+    resolved.eventData?.dynamicWorkflowCode !== undefined
+  ) {
+    const { dynamicWorkflowCode: _code, ...eventData } = resolved.eventData;
+    return { ...resolved, eventData } as Event;
+  }
+  return resolved;
 }
+
+type RunRow = typeof Schema.runs.$inferSelect;
+type StepRow = typeof Schema.steps.$inferSelect;
+type HookRow = typeof Schema.hooks.$inferSelect;
+type WaitRow = typeof Schema.waits.$inferSelect;
+
+function rowToRun(value: RunRow, resolveData: ResolveData = 'all'): WorkflowRun {
+  // Widened copy: CBOR columns fall back to the deprecated JSON columns for
+  // rows written before the CBOR migration.
+  const raw: Record<string, unknown> = { ...value };
+  raw.output ||= value.outputJson;
+  raw.input ||= value.inputJson;
+  raw.executionContext ||= value.executionContextJson;
+  if (resolveData === 'none') {
+    delete raw.input;
+    delete raw.output;
+    delete raw.dynamicWorkflowCode;
+  }
+  return WorkflowRunSchema.parse(compact(raw));
+}
+
+function rowToStep(value: StepRow): Step {
+  const raw: Record<string, unknown> = { ...value };
+  raw.output ||= value.outputJson;
+  raw.input ||= value.inputJson;
+  return StepSchema.parse(compact(raw));
+}
+
+function rowToHook(value: HookRow): Hook {
+  const raw: Record<string, unknown> = { ...value };
+  raw.metadata ||= value.metadataJson;
+  return HookSchema.parse(compact(raw));
+}
+
+function rowToWait(value: WaitRow): Wait {
+  return WaitSchema.parse(compact(value));
+}
+
+const RUN_STATUS_POLL_INTERVAL_MS = 1_000;
 
 /**
- * Parse error JSON string into a StructuredError object.
- * Used for backwards compatibility when reading from text error column.
+ * Backstop re-read interval for a terminal-status wait, in ms. Override with
+ * `WORKFLOW_POSTGRES_RUN_STATUS_POLL_INTERVAL_MS`. The NOTIFY wake is what
+ * makes the wait fast; this only bounds how long a lost notification can go
+ * unnoticed.
  */
-function parseErrorJson(errorJson: string | null): any {
-  if (!errorJson) return null;
-  try {
-    const parsed = JSON.parse(errorJson);
-    if (typeof parsed === 'object' && parsed.message !== undefined) {
-      return {
-        message: parsed.message,
-        stack: parsed.stack,
-        code: parsed.code,
-      };
-    }
-    // Not a structured error object, treat as plain string
-    return { message: String(parsed) };
-  } catch {
-    // Not JSON, treat as plain string error message
-    return { message: errorJson };
-  }
+function getRunStatusPollIntervalMs(): number {
+  return envNumber('WORKFLOW_POSTGRES_RUN_STATUS_POLL_INTERVAL_MS', RUN_STATUS_POLL_INTERVAL_MS, {
+    integer: true,
+    min: 1,
+  });
 }
 
-/**
- * Deserialize run data, handling legacy error fields.
- */
-function deserializeRunError(run: any): WorkflowRun {
-  // stateUpdatedAt is our internal optimistic-concurrency marker column, not a
-  // WorkflowRun field; drop it here so it never leaks onto a returned entity.
-  const { errorStack, errorCode, stateUpdatedAt: _stateUpdatedAt, ...rest } = run;
-
-  // If no legacy fields, return as-is
-  if (!errorStack && !errorCode) {
-    return rest as WorkflowRun;
-  }
-
-  // Very old legacy: separate errorStack/errorCode fields
-  const existingError = rest.error as StructuredError | undefined;
+export function createSnapshotsStorage(
+  drizzle: Drizzle,
+): NonNullable<Storage['experimental_snapshots']> {
+  const { runs, snapshots } = Schema;
   return {
-    ...rest,
-    error: {
-      message: existingError?.message || '',
-      stack: existingError?.stack || errorStack,
-      code: existingError?.code || errorCode,
+    async save(runId, data, metadata) {
+      const envelope = Buffer.from(encodeSnapshotEnvelope(metadata, data));
+      await drizzle.transaction(async (tx) => {
+        const [run] = await tx
+          .select({ status: runs.status })
+          .from(runs)
+          .where(eq(runs.runId, runId))
+          .for('share');
+        if (!run) throw new WorkflowRunNotFoundError(runId);
+        if (isTerminalWorkflowRunStatus(run.status)) return;
+        await tx
+          .insert(snapshots)
+          .values({ runId, data: envelope })
+          .onConflictDoUpdate({ target: snapshots.runId, set: { data: envelope } });
+      }, SLOT_INSERT_TRANSACTION);
     },
-  } as WorkflowRun;
+    async load(runId) {
+      const [snapshot] = await drizzle
+        .select({ data: snapshots.data })
+        .from(snapshots)
+        .where(eq(snapshots.runId, runId));
+      if (!snapshot) return null;
+      const { buffer, byteOffset, byteLength } = snapshot.data;
+      return decodeSnapshotEnvelope(new Uint8Array(buffer, byteOffset, byteLength));
+    },
+    async delete(runId) {
+      await drizzle.delete(snapshots).where(eq(snapshots.runId, runId));
+    },
+  };
 }
 
-/**
- * Deserialize step data, mapping DB columns to interface fields.
- */
-function deserializeStepError(step: any): Step {
-  const { startedAt, ...rest } = step;
-
-  return {
-    ...rest,
-    startedAt,
-  } as Step;
-}
-
-/**
- * Apply CBOR fallback logic for step data.
- * Prefers CBOR columns, falls back to JSON columns for backwards compatibility.
- * Returns `any` because the result is immediately parsed through a Zod schema.
- */
-function applyCborFallbackStep(value: any): any {
-  if (!value) return value;
-  value.output ||= value.outputJson;
-  value.input ||= value.inputJson;
-  return value;
-}
-
-export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
+export function createRunsStorage(
+  drizzle: Drizzle,
+  /** LISTEN-backed wake for `waitForTerminalStatus`. Omit it and the wait
+   * still works, purely on its backstop re-read. */
+  runStatusWaiter?: RunStatusWaiter,
+): Storage['runs'] {
   const { runs } = Schema;
   const get = drizzle
     .select()
@@ -220,21 +608,55 @@ export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
     .limit(1)
     .prepare('workflow_runs_get');
 
+  const getRun = (async (id, params) => {
+    const [value] = await get.execute({ id });
+    if (!value) {
+      throw new WorkflowRunNotFoundError(id);
+    }
+    const parsed = rowToRun(value);
+    const resolveData = params?.resolveData ?? 'all';
+    return filterRunData(parsed, resolveData);
+  }) as Storage['runs']['get'];
+
   return {
-    get: (async (id, params) => {
-      const [value] = await get.execute({ id });
-      if (!value) {
-        throw new WorkflowRunNotFoundError(id);
+    get: getRun,
+    /**
+     * Long poll for a terminal run status. Reads the run, and while it is
+     * non-terminal parks on the run-update NOTIFY (bounded by the backstop
+     * re-read interval) before reading again. Returns the latest snapshot
+     * once `timeoutMs` is up, whatever its status, and propagates
+     * WorkflowRunNotFoundError exactly as `get` does.
+     */
+    waitForTerminalStatus: (async (id: string, params?: WaitForTerminalRunStatusParams) => {
+      const deadline = Date.now() + (params?.timeoutMs ?? 0);
+      while (true) {
+        const run = await getRun(id, params);
+        if (isTerminalWorkflowRunStatus(run.status)) return run;
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0 || params?.signal?.aborted) return run;
+        const waitMs = Math.min(remainingMs, getRunStatusPollIntervalMs());
+        if (runStatusWaiter) {
+          await runStatusWaiter.wait(id, waitMs, params?.signal);
+        } else {
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
       }
-      value.output ||= value.outputJson;
-      value.input ||= value.inputJson;
-      value.executionContext ||= value.executionContextJson;
-      value.error = parseErrorJson(value.error);
-      const deserialized = deserializeRunError(compact(value));
-      const parsed = WorkflowRunSchema.parse(deserialized);
+    }) as NonNullable<Storage['runs']['waitForTerminalStatus']>,
+    getMany: (async (ids: readonly string[], params?: GetWorkflowRunParams) => {
+      const uniqueIds = [...new Set(ids)];
+      if (uniqueIds.length === 0) {
+        return [];
+      }
+      const values = await drizzle.select().from(runs).where(inArray(runs.runId, uniqueIds));
       const resolveData = params?.resolveData ?? 'all';
-      return filterRunData(parsed, resolveData);
-    }) as Storage['runs']['get'],
+      const runsById = new Map(
+        values.map((value) => {
+          const parsed = rowToRun(value);
+          return [parsed.runId, filterRunData(parsed, resolveData)];
+        }),
+      );
+      return ids.map((id) => runsById.get(id) ?? null);
+    }) as NonNullable<Storage['runs']['getMany']>,
     list: (async (params) => {
       const limit = params?.pagination?.limit ?? 20;
       const fromCursor = params?.pagination?.cursor;
@@ -246,7 +668,9 @@ export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
           and(
             map(fromCursor, (c) => lt(runs.runId, c)),
             map(params?.workflowName, (wf) => eq(runs.workflowName, wf)),
-            map(params?.status, (wf) => eq(runs.status, wf)),
+            map(params?.status, (status) =>
+              inArray(runs.status, Array.isArray(status) ? status : [status]),
+            ),
           ),
         )
         .orderBy(desc(runs.runId))
@@ -256,315 +680,744 @@ export function createRunsStorage(drizzle: Drizzle): Storage['runs'] {
 
       const resolveData = params?.resolveData ?? 'all';
       return {
-        data: values.map((v) => {
-          v.output ||= v.outputJson;
-          v.input ||= v.inputJson;
-          v.executionContext ||= v.executionContextJson;
-          v.error = parseErrorJson(v.error);
-          const deserialized = deserializeRunError(compact(v));
-          const parsed = WorkflowRunSchema.parse(deserialized);
-          return filterRunData(parsed, resolveData);
-        }),
+        data: values.map((v) => filterRunData(rowToRun(v), resolveData)),
         hasMore,
         cursor: values.at(-1)?.runId ?? null,
       };
     }) as Storage['runs']['list'],
+    async cancelMany(request) {
+      const { runIds, cancelReason } = BulkCancelWorkflowRunsRequestSchema.parse(request);
+      const events = createEventsStorage(drizzle);
+      const summary = {
+        requested: runIds.length,
+        cancelled: 0,
+        alreadyCancelled: 0,
+        notCancellable: 0,
+        notFound: 0,
+        failed: 0,
+      };
+
+      async function cancel(runId: string): Promise<BulkCancelWorkflowRunResult> {
+        try {
+          try {
+            const result = await events.create(
+              runId,
+              {
+                eventType: 'run_cancelled',
+                ...(cancelReason === undefined ? {} : { eventData: { cancelReason } }),
+              },
+              { resolveData: 'none' },
+            );
+            if (result.event) return { runId, outcome: 'cancelled' };
+          } catch (error) {
+            if (!EntityConflictError.is(error) && !RunExpiredError.is(error)) throw error;
+          }
+          const { status } = await getRun(runId, { resolveData: 'none' });
+          if (status === 'cancelled') return { runId, outcome: 'already_cancelled' };
+          if (isTerminalWorkflowRunStatus(status))
+            return { runId, outcome: 'not_cancellable', status };
+          return { runId, outcome: 'failed', code: 'run_not_cancelled', retryable: true };
+        } catch (error: unknown) {
+          if (WorkflowRunNotFoundError.is(error)) return { runId, outcome: 'not_found' };
+          if (WorkflowWorldError.is(error) && error.status !== undefined) {
+            return {
+              runId,
+              outcome: 'failed',
+              code: error.code ?? 'cancel_failed',
+              retryable: error.status >= 500 || error.status === 429,
+            };
+          }
+          return { runId, outcome: 'failed', code: 'cancel_failed', retryable: true };
+        }
+      }
+
+      const results: BulkCancelWorkflowRunResult[] = [];
+      for (const runId of runIds) {
+        const result = await cancel(runId);
+        results.push(result);
+        switch (result.outcome) {
+          case 'cancelled':
+            summary.cancelled++;
+            break;
+          case 'already_cancelled':
+            summary.alreadyCancelled++;
+            break;
+          case 'not_cancellable':
+            summary.notCancellable++;
+            break;
+          case 'not_found':
+            summary.notFound++;
+            break;
+          case 'failed':
+            summary.failed++;
+            break;
+        }
+      }
+      return { summary, results };
+    },
+    async deleteDataMany(request) {
+      const { runIds } = DeleteRunsDataRequestSchema.parse(request);
+      const results: DeleteRunDataResult[] = [];
+      for (const runId of runIds) {
+        try {
+          results.push(await purgeRunData(drizzle, runId));
+        } catch (error) {
+          console.error(`Could not purge data for run "${runId}"`, error);
+          results.push({ runId, outcome: 'failed', code: 'internal_error', retryable: true });
+        }
+      }
+      const count = (outcome: DeleteRunDataResult['outcome']) =>
+        results.filter((result) => result.outcome === outcome).length;
+      return {
+        results,
+        summary: {
+          requested: runIds.length,
+          deleted: count('deleted'),
+          alreadyDeleted: count('already_deleted'),
+          skipped: count('skipped'),
+          notCreated: 0,
+          notFound: count('not_found'),
+          failed: count('failed'),
+        },
+      };
+    },
+    experimentalSetAttributes: async (runId, changes, options) => {
+      // The read exists so the validator can produce a precise error (cap,
+      // duplicate keys, reserved prefix). The authoritative cap enforcement
+      // is the guarded UPDATE below, so the read-update race cannot push the
+      // row past the per-run cap.
+      const [existing] = await drizzle
+        .select({ attributes: runs.attributes, specVersion: runs.specVersion })
+        .from(runs)
+        .where(eq(runs.runId, runId))
+        .limit(1);
+      if (!existing) {
+        throw new WorkflowRunNotFoundError(runId);
+      }
+      // Same newer-spec refusal as the event path: a run stamped beyond this
+      // world's spec must not be mutated by an older build.
+      if (
+        typeof existing.specVersion === 'number' &&
+        existing.specVersion > SPEC_VERSION_SINGLE_ORCHESTRATOR
+      ) {
+        throw new RunNotSupportedError(existing.specVersion, SPEC_VERSION_SINGLE_ORCHESTRATOR);
+      }
+      validateAttributeChanges(changes, {
+        existingKeys: Object.keys(existing.attributes ?? {}),
+        allowReservedAttributes: options?.allowReservedAttributes,
+      });
+      const expr = attributeMergeExpr(changes);
+      const [updated] = await drizzle
+        .update(runs)
+        .set({ attributes: expr, updatedAt: new Date() })
+        .where(
+          and(
+            eq(runs.runId, runId),
+            sql`(SELECT COUNT(*) FROM jsonb_object_keys(${expr})) <= ${ATTRIBUTE_MAX_PER_RUN}`,
+          ),
+        )
+        .returning({ attributes: runs.attributes });
+      if (!updated) {
+        const [stillExists] = await drizzle
+          .select({ runId: runs.runId })
+          .from(runs)
+          .where(eq(runs.runId, runId))
+          .limit(1);
+        if (!stillExists) {
+          throw new WorkflowRunNotFoundError(runId);
+        }
+        throw new AttributeValidationError(
+          `Run attribute count would exceed limit ${ATTRIBUTE_MAX_PER_RUN} after concurrent write`,
+        );
+      }
+      return { attributes: updated.attributes ?? {} };
+    },
   };
+}
+
+/** Folds attribute changes into one SQL expression: sets nest `jsonb_set`
+ * calls, removes chain the jsonb `-` delete operator. */
+function attributeMergeExpr(changes: { key: string; value: string | null }[]): SQL {
+  let expr = sql`COALESCE(${Schema.runs.attributes}, '{}'::jsonb)`;
+  for (const { key, value } of changes) {
+    if (value === null) {
+      expr = sql`${expr} - ${key}`;
+    } else {
+      expr = sql`jsonb_set(${expr}, ARRAY[${key}]::text[], to_jsonb(${value}::text), true)`;
+    }
+  }
+  return expr;
 }
 
 function map<T, R>(obj: T | null | undefined, fn: (v: T) => R): undefined | R {
   return obj ? fn(obj) : undefined;
 }
 
+/**
+ * Handle events for legacy runs (pre-event-sourcing, specVersion < 2), which
+ * are ULID-numbered by definition and keep that scheme:
+ * - run_cancelled: skip event storage, directly update the run
+ * - wait_completed / hook_received: store event only (no entity mutation)
+ * - other events: not supported
+ */
+async function handleLegacyEvent(
+  drizzle: DrizzleOrTx,
+  runId: string,
+  eventId: string,
+  data: CreateEventRequest,
+  params: CreateEventParams | undefined,
+): Promise<EventResult> {
+  const resolveData = params?.resolveData ?? 'all';
+  switch (data.eventType) {
+    case 'run_cancelled': {
+      const now = new Date();
+      await drizzle
+        .update(Schema.runs)
+        .set({ status: 'cancelled', completedAt: now, updatedAt: now })
+        .where(eq(Schema.runs.runId, runId));
+      await Promise.all([
+        drizzle.delete(Schema.hooks).where(eq(Schema.hooks.runId, runId)),
+        drizzle.delete(Schema.waits).where(eq(Schema.waits.runId, runId)),
+      ]);
+      const [updatedRun] = await drizzle
+        .select()
+        .from(Schema.runs)
+        .where(eq(Schema.runs.runId, runId))
+        .limit(1);
+      // Legacy behavior skips event storage and returns without an event.
+      return {
+        run: updatedRun ? rowToRun(updatedRun, entityResolveData(resolveData)) : undefined,
+      };
+    }
+    case 'wait_completed':
+    case 'hook_received': {
+      return drizzle.transaction(async (tx) => {
+        const [runRow] = await tx
+          .select({ status: Schema.runs.status })
+          .from(Schema.runs)
+          .where(eq(Schema.runs.runId, runId))
+          .limit(1)
+          .for('update');
+        if (!runRow) throw new WorkflowRunNotFoundError(runId);
+        const resumeId = data.eventType === 'hook_received' ? params?.resumeId : undefined;
+        if (resumeId !== undefined) {
+          const committed = await readCommittedResume(
+            tx,
+            runId,
+            data.correlationId,
+            resumeId,
+            params?.resumePayloadDigest,
+          );
+          if (committed) return { event: resolveEventData(committed, resolveData) };
+        }
+        if (isTerminalWorkflowRunStatus(runRow.status)) {
+          if (data.eventType === 'wait_completed') {
+            throw new EntityConflictError(
+              `Cannot complete wait "${data.correlationId}" on run in terminal state "${runRow.status}"`,
+            );
+          }
+          throw new RunExpiredError(
+            `Workflow run "${runId}" is already in terminal state "${runRow.status}"`,
+          );
+        }
+        const inserted = await insertEventRow(tx, {
+          runId,
+          eventId,
+          correlationId: data.correlationId,
+          eventType: data.eventType,
+          eventData: 'eventData' in data ? data.eventData : undefined,
+          resumeId,
+          resumePayloadDigest: resumeId !== undefined ? params?.resumePayloadDigest : undefined,
+          specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+        });
+        if (!inserted) throw new EntityConflictError(`Event ${eventId} could not be created`);
+        const event = EventSchema.parse({
+          ...data,
+          ...compact(inserted),
+          runId,
+          eventId,
+          ...(resumeId !== undefined && {
+            resumeId,
+            specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+          }),
+        });
+        return { event: resolveEventData(event, resolveData) };
+      }, SLOT_INSERT_TRANSACTION);
+    }
+    default:
+      throw new WorkflowWorldError(
+        `Event type "${data.eventType}" is not supported for legacy workflow runs`,
+        { status: 400 },
+      );
+  }
+}
+
+async function lockHookToken(tx: DrizzleOrTx, token: string): Promise<void> {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${token}, 0))`);
+}
+
+type StartHookAdmission =
+  | { decision: 'accepted' }
+  | { decision: 'replayed' }
+  | { decision: 'rejected'; conflictingRunId: string };
+
+async function admitStartHook(
+  tx: DrizzleOrTx,
+  runId: string,
+  request: StartHook,
+  specVersion: number,
+): Promise<StartHookAdmission> {
+  const { startHookAdmissions: admissions, hooks, runs } = Schema;
+  await tx
+    .insert(admissions)
+    .values({ runId, token: request.token, decision: 'pending' })
+    .onConflictDoNothing({ target: admissions.runId });
+  const [record] = await tx
+    .select()
+    .from(admissions)
+    .where(eq(admissions.runId, runId))
+    .for('update');
+  if (!record) throw new Error(`Missing start Hook admission for run "${runId}"`);
+  if (record.token !== request.token) {
+    throw new WorkflowWorldError('Candidate was already decided for a different token', {
+      status: 400,
+      code: START_HOOK_ADMISSION_REJECTED_CODE,
+      reason: 'token_mismatch',
+    });
+  }
+  if (record.decision === 'rejected') {
+    if (!record.conflictingRunId) throw new Error(`Missing conflicting owner for run "${runId}"`);
+    return { decision: 'rejected', conflictingRunId: record.conflictingRunId };
+  }
+  if (record.decision === 'accepted') return { decision: 'replayed' };
+
+  const oldDecisions = await tx
+    .select({ runId: admissions.runId })
+    .from(admissions)
+    .where(
+      lt(admissions.createdAt, new Date(Date.now() - START_HOOK_CANDIDATE_MAX_AGE_MS - 3_600_000)),
+    )
+    .limit(100)
+    .for('update', { skipLocked: true });
+  if (oldDecisions.length) {
+    await tx.delete(admissions).where(
+      inArray(
+        admissions.runId,
+        oldDecisions.map((row) => row.runId),
+      ),
+    );
+  }
+
+  await lockHookToken(tx, request.token);
+  const [run] = await tx.select({ runId: runs.runId }).from(runs).where(eq(runs.runId, runId));
+  if (run) {
+    throw new WorkflowWorldError('Candidate already exists without a start Hook admission', {
+      status: 400,
+      code: START_HOOK_ADMISSION_REJECTED_CODE,
+      reason: 'ordinary_run',
+    });
+  }
+
+  const ownerIsTerminal = tx
+    .select({ id: runs.runId })
+    .from(runs)
+    .where(and(eq(runs.runId, hooks.runId), inArray(runs.status, TERMINAL_WORKFLOW_RUN_STATUSES)));
+  const [owner] = await tx
+    .select({ runId: hooks.runId })
+    .from(hooks)
+    .where(
+      and(
+        eq(hooks.token, request.token),
+        or(gt(hooks.tokenRetentionUntil, sql`clock_timestamp()`), notExists(ownerIsTerminal)),
+      ),
+    )
+    .orderBy(hooks.createdAt, hooks.hookId)
+    .limit(1);
+  if (owner) {
+    await tx
+      .update(admissions)
+      .set({
+        decision: 'rejected',
+        conflictingRunId: owner.runId,
+      })
+      .where(eq(admissions.runId, runId));
+    return { decision: 'rejected', conflictingRunId: owner.runId };
+  }
+  await tx
+    .delete(hooks)
+    .where(
+      and(
+        eq(hooks.token, request.token),
+        exists(ownerIsTerminal),
+        or(
+          isNull(hooks.tokenRetentionUntil),
+          lte(hooks.tokenRetentionUntil, sql`clock_timestamp()`),
+        ),
+      ),
+    );
+  await tx.insert(hooks).values({
+    hookId: startHookId(runId),
+    runId,
+    token: request.token,
+    metadata: request.metadata,
+    tokenRetentionUntil: request.tokenRetentionUntil,
+    specVersion,
+    ownerId: '',
+    projectId: '',
+    environment: '',
+    isWebhook: false,
+    isSystem: false,
+  });
+  await tx.update(admissions).set({ decision: 'accepted' }).where(eq(admissions.runId, runId));
+  return { decision: 'accepted' };
+}
+
 export function createEventsStorage(
   drizzle: Drizzle,
   options: EventsStorageOptions = {},
 ): Storage['events'] {
+  const hookRetentionLimitMs =
+    envNumber('WORKFLOW_POSTGRES_HOOK_RETENTION_LIMIT_DAYS', 30) * 86_400_000;
   const ulid = monotonicFactory();
+  const events = Schema.events;
   const maxEvents = resolveMaxEventsPerRun(options.maxEventsPerRun);
-  const { events } = Schema;
 
-  // Prepared statements for validation queries
-  const getRunForValidation = drizzle
-    .select({
-      status: Schema.runs.status,
-    })
-    .from(Schema.runs)
-    .where(eq(Schema.runs.runId, sql.placeholder('runId')))
-    .limit(1)
-    .prepare('events_get_run_for_validation');
+  const terminalStepStatuses = [...TERMINAL_STEP_STATUSES];
+  const hookRetentionEnded = or(
+    isNull(Schema.hooks.tokenRetentionUntil),
+    lte(Schema.hooks.tokenRetentionUntil, sql`NOW()`),
+  );
 
-  const getStepForValidation = drizzle
-    .select({
-      status: Schema.steps.status,
-      startedAt: Schema.steps.startedAt,
-      retryAfter: Schema.steps.retryAfter,
-    })
-    .from(Schema.steps)
-    .where(
-      and(
-        eq(Schema.steps.runId, sql.placeholder('runId')),
-        eq(Schema.steps.stepId, sql.placeholder('stepId')),
-      ),
-    )
-    .limit(1)
-    .prepare('events_get_step_for_validation');
+  async function fetchRun(
+    db: DrizzleOrTx,
+    runId: string,
+    resolveData: ResolveData = 'all',
+  ): Promise<WorkflowRun | undefined> {
+    const [value] = await db
+      .select()
+      .from(Schema.runs)
+      .where(eq(Schema.runs.runId, runId))
+      .limit(1);
+    if (!value) return undefined;
+    return rowToRun(value, resolveData);
+  }
 
-  const getHookByToken = drizzle
-    .select({ hookId: Schema.hooks.hookId, runId: Schema.hooks.runId })
-    .from(Schema.hooks)
-    .where(eq(Schema.hooks.token, sql.placeholder('token')))
-    .limit(1)
-    .prepare('events_get_hook_by_token');
+  async function fetchStep(
+    db: DrizzleOrTx,
+    runId: string,
+    stepId: string,
+    resolveData: ResolveData = 'all',
+  ): Promise<Step | undefined> {
+    const [value] = await db
+      .select()
+      .from(Schema.steps)
+      .where(and(eq(Schema.steps.runId, runId), eq(Schema.steps.stepId, stepId)))
+      .limit(1);
+    if (!value) return undefined;
+    return filterStepData(rowToStep(value), resolveData);
+  }
 
-  // Used to distinguish a real same-hook duplicate from an orphaned hook row
-  // left behind by an interruption between the hook INSERT and the events
-  // INSERT (see the recovery logic in the hook_created branch).
-  const getHookCreatedEvent = drizzle
-    .select({ eventId: events.eventId })
-    .from(events)
-    .where(
-      and(
-        eq(events.runId, sql.placeholder('runId')),
-        eq(events.correlationId, sql.placeholder('correlationId')),
-        eq(events.eventType, sql.placeholder('eventType')),
-      ),
-    )
-    .limit(1)
-    .prepare('events_get_hook_created_for_run_correlation');
+  /** Root-level event append: opens its own READ COMMITTED transaction so the
+   * allocation loop and its read-back share one pinned connection. */
+  const createInternal = async (
+    runId: string | null,
+    data: RunCreatedEventRequest | CreateEventRequest,
+    params?: CreateEventParams,
+    fence?: { tx: Transaction; allocated: number; purge: boolean },
+  ): Promise<EventResult> => {
+    // The id this call's event took, known only once its insert committed:
+    // on a slot-numbered run the position is chosen inside the INSERT.
+    const db = fence?.tx ?? drizzle;
+    const transact = <T>(write: (tx: Transaction) => Promise<T>) =>
+      fence ? write(fence.tx) : drizzle.transaction(write, SLOT_INSERT_TRANSACTION);
 
-  return {
-    async create(runId, data, params): Promise<EventResult> {
-      // The event id is allocated lazily so entity writes that insert their
-      // own preceding events (e.g. the run_started bootstrap's synthetic
-      // run_created) always sort before this event in ULID order.
-      let eventId: string | undefined;
-      const getEventId = () => (eventId ??= `wevt_${ulid()}`);
+    let eventId: string | undefined;
 
-      // For run_created events, generate runId server-side if null or empty
-      let effectiveRunId: string;
-      if (data.eventType === 'run_created' && (!runId || runId === '')) {
-        effectiveRunId = `wrun_${ulid()}`;
-      } else if (!runId) {
-        throw new Error('runId is required for non-run_created events');
-      } else {
-        effectiveRunId = runId;
-      }
+    // For run_created events, generate runId server-side if null or empty
+    let effectiveRunId: string;
+    if (data.eventType === 'run_created' && (!runId || runId === '')) {
+      effectiveRunId = `wrun_${ulid()}`;
+    } else if (!runId) {
+      throw new Error('runId is required for non-run_created events');
+    } else {
+      effectiveRunId = runId;
+    }
 
-      // specVersion is always sent by the runtime, but we provide a fallback for safety
-      const effectiveSpecVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
+    async function append(tx: DrizzleOrTx, row: EventInsertValues) {
+      const forThisRun = fence && row.runId === effectiveRunId;
+      const inserted = await insertEventRow(tx, {
+        ...row,
+        createdAt: forThisRun ? params?.occurredAt : undefined,
+      });
+      if (inserted && forThisRun) fence.allocated++;
+      return inserted;
+    }
 
-      // Guard pass 1 of 2. Unlocked, so purely fail-fast: rejects a stale
-      // replay-origin create before any entity write. Pass 2 is authoritative.
-      await assertStateNotStale(drizzle, effectiveRunId, params?.stateUpdatedAt);
+    function appendEvent(values: EventInsertValues) {
+      return transact((tx) => append(tx, values));
+    }
 
-      // Track entity created/updated for EventResult
-      let run: WorkflowRun | undefined;
-      let step: Step | undefined;
-      let hook: Hook | undefined;
-      const now = new Date();
+    // Lazy: a legacy run mints a ULID, a slot run gets the slot expression.
+    const getEventId = async (conn: DrizzleOrTx = db): Promise<string | SQL<string>> =>
+      eventId ?? (await allocateEventId(conn, effectiveRunId));
 
-      // Helper to check if run is in terminal state
-      const isRunTerminal = (status: string) =>
-        ['completed', 'failed', 'cancelled'].includes(status);
+    // specVersion is always sent by the runtime; the fallback is the same
+    // minted value the world declares, so an env-pinned world (see
+    // WORKFLOW_SEALED_LOG) never stamps a run above what it advertises.
+    let effectiveSpecVersion: number =
+      data.specVersion ?? mintedSpecVersion(process.env, capabilities);
+    if (effectiveSpecVersion > SPEC_VERSION_RATE_LIMITS) {
+      throw new RunNotSupportedError(effectiveSpecVersion, SPEC_VERSION_RATE_LIMITS);
+    }
+    if (
+      (data.eventType === 'run_created' || data.eventType === 'run_started') &&
+      data.eventData?.dynamicWorkflowCodeRef !== undefined
+    ) {
+      throw new WorkflowWorldError('This World cannot resolve external workflow code', {
+        status: 400,
+      });
+    }
+    const resolveData = params?.resolveData ?? 'all';
+    const now = new Date();
 
-      // Helper to check if step is in terminal state
-      const isStepTerminal = (status: string) =>
-        ['completed', 'failed', 'cancelled'].includes(status);
-
-      // Terminal statuses for use in SQL WHERE clauses (atomic TOCTOU guards)
-      const terminalRunStatuses: ('completed' | 'failed' | 'cancelled')[] = [
-        'completed',
-        'failed',
-        'cancelled',
-      ];
-      const terminalStepStatuses: ('completed' | 'failed' | 'cancelled')[] = [
-        'completed',
-        'failed',
-        'cancelled',
-      ];
-
-      // ============================================================
-      // VALIDATION: Terminal state checks
-      // ============================================================
-
-      // Get current run state for validation (if not creating a new run)
-      // Skip run validation for step_completed and step_retrying
-      let currentRun: { status: string } | null = null;
-      const skipRunValidationEvents = ['step_completed', 'step_retrying'];
-      if (data.eventType !== 'run_created' && !skipRunValidationEvents.includes(data.eventType)) {
-        const [runValue] = await getRunForValidation.execute({
-          runId: effectiveRunId,
-        });
-        currentRun = runValue ?? null;
-      }
-
-      // ============================================================
-      // RESILIENT START: Bootstrap run from run_started eventData
-      // ============================================================
-      if (
-        data.eventType === 'run_started' &&
-        !currentRun &&
-        'eventData' in data &&
-        data.eventData
-      ) {
-        const runInputData = (data as any).eventData as {
-          deploymentId?: string;
-          workflowName?: string;
-          input?: any;
-          executionContext?: any;
-        };
-        const { deploymentId, workflowName } = runInputData;
-        if (deploymentId && workflowName && runInputData.input !== undefined) {
-          // Create run + synthetic run_created event atomically so we never
-          // leave an orphaned run without its run_created event. The event id
-          // is allocated here (before getEventId()) so run_created sorts
-          // before the run_started event in ULID order.
-          const runValue = await drizzle.transaction(async (tx) => {
-            const [inserted] = await tx
-              .insert(Schema.runs)
-              .values({
-                runId: effectiveRunId,
-                deploymentId,
-                workflowName,
-                input: runInputData.input as SerializedContent,
-                executionContext: runInputData.executionContext as SerializedContent | undefined,
-                status: 'pending',
-                specVersion: effectiveSpecVersion,
-              })
-              .onConflictDoNothing()
-              .returning();
-            if (inserted) {
-              const runCreatedEventId = `wevt_${ulid()}`;
-              await tx.insert(events).values({
-                runId: effectiveRunId,
-                eventId: runCreatedEventId,
-                eventType: 'run_created',
-                eventData: {
-                  deploymentId: runInputData.deploymentId,
-                  workflowName: runInputData.workflowName,
-                  input: runInputData.input,
-                  executionContext: runInputData.executionContext,
-                },
-                specVersion: effectiveSpecVersion,
-              });
-            }
-            return inserted;
+    if (
+      data.eventType === 'hook_created' &&
+      data.correlationId &&
+      isStartHookId(effectiveRunId, data.correlationId)
+    ) {
+      throw new WorkflowWorldError('The start Hook id is reserved', { status: 400 });
+    }
+    let admittedHook: StartHook | undefined;
+    if (data.eventType === 'run_created' || data.eventType === 'run_started') {
+      const request = data.eventData?.startHook;
+      if (request !== undefined) {
+        const parsed = StartHookSchema.safeParse(request);
+        if (
+          !parsed.success ||
+          !parsed.data.token ||
+          (parsed.data.tokenRetentionUntil?.getTime() ?? 0) > Date.now() + hookRetentionLimitMs
+        ) {
+          throw new WorkflowWorldError('Invalid start Hook or retention beyond the limit', {
+            status: 400,
+            code: START_HOOK_ADMISSION_REJECTED_CODE,
+            reason: 'invalid',
           });
-          if (runValue) {
-            currentRun = { status: 'pending' };
-          } else {
-            // Run already exists (concurrent run_created won the race):
-            // re-read so downstream logic sees the real state.
-            const [existingRun] = await getRunForValidation.execute({ runId: effectiveRunId });
-            currentRun = existingRun ?? null;
+        }
+        const candidateTime = ulidToDate(effectiveRunId.replace(/^wrun_/, ''));
+        const candidateExpired =
+          candidateTime && Date.now() - candidateTime.getTime() > START_HOOK_CANDIDATE_MAX_AGE_MS;
+        if (
+          candidateExpired &&
+          (data.eventType === 'run_created' || !(await fetchRun(db, effectiveRunId, 'none')))
+        ) {
+          throw new WorkflowWorldError('Start Hook candidate is too old', {
+            status: 400,
+            code: START_HOOK_ADMISSION_REJECTED_CODE,
+            reason: 'expired',
+          });
+        }
+        admittedHook = parsed.data;
+        if (data.eventType === 'run_started' && (candidateExpired || fence)) {
+          const admitted = await fetchRun(db, effectiveRunId);
+          if (admitted?.startHook?.token !== parsed.data.token) {
+            throw new WorkflowWorldError('No matching start Hook admission', {
+              status: 400,
+              code: START_HOOK_ADMISSION_REJECTED_CODE,
+              reason: candidateExpired ? 'expired' : 'token_mismatch',
+            });
           }
         }
+        if (data.eventType === 'run_started' && !candidateExpired && !fence) {
+          const input = data.eventData;
+          if (!input?.deploymentId || !input.workflowName || input.input === undefined) {
+            throw new WorkflowWorldError('Start Hook admission requires complete run input', {
+              status: 400,
+              code: START_HOOK_ADMISSION_REJECTED_CODE,
+              reason: 'invalid',
+            });
+          }
+          await create(effectiveRunId, {
+            eventType: 'run_created',
+            specVersion: effectiveSpecVersion,
+            eventData: {
+              ...input,
+              deploymentId: input.deploymentId,
+              workflowName: input.workflowName,
+              input: input.input,
+            },
+          });
+        }
       }
+    }
 
-      // Run terminal state validation
-      if (currentRun && isRunTerminal(currentRun.status)) {
-        const runTerminalEvents = ['run_started', 'run_completed', 'run_failed'];
+    if (data.eventType === 'run_created' && runId && runId !== '') {
+      const validationError = validateUlidTimestamp(effectiveRunId, 'wrun_');
+      if (validationError) {
+        throw new WorkflowWorldError(validationError);
+      }
+    }
 
-        // Idempotent operation: run_cancelled on already cancelled run is allowed
-        if (data.eventType === 'run_cancelled' && currentRun.status === 'cancelled') {
-          // Get full run for return value
-          const [fullRun] = await drizzle
-            .select()
+    let run: WorkflowRun | undefined;
+    let step: Step | undefined;
+    let hook: Hook | undefined;
+    let wait: Wait | undefined;
+    // Lazy step start: true when this step_started atomically created the
+    // step. Surfaced as EventResult.stepCreated, the runtime's exactly-once
+    // inline-ownership signal.
+    let stepCreatedLazily = false;
+
+    // ============================================================
+    // VALIDATION: Terminal state and event ordering checks
+    // ============================================================
+
+    const [currentRun] =
+      data.eventType === 'run_created'
+        ? []
+        : await db
+            .select({
+              status: Schema.runs.status,
+              specVersion: Schema.runs.specVersion,
+              attributes: Schema.runs.attributes,
+              expiredAt: Schema.runs.expiredAt,
+            })
             .from(Schema.runs)
             .where(eq(Schema.runs.runId, effectiveRunId))
             .limit(1);
 
-          // Create the event (still record it)
-          const [value] = await drizzle
-            .insert(Schema.events)
-            .values({
-              runId: effectiveRunId,
-              eventId: getEventId(),
-              correlationId: data.correlationId,
-              eventType: data.eventType,
-              eventData: 'eventData' in data ? data.eventData : undefined,
-              occurredAt: params?.occurredAt,
-              specVersion: effectiveSpecVersion,
-            })
-            .returning({
-              createdAt: Schema.events.createdAt,
-              occurredAt: Schema.events.occurredAt,
-            });
+    // ============================================================
+    // VERSION COMPATIBILITY
+    // ============================================================
+    const rateRequest = data.eventType === 'rate_created' || data.eventType === 'rate_acquired';
+    if (
+      rateRequest &&
+      (!params?.inBand || !fence || (currentRun?.specVersion ?? 0) < SPEC_VERSION_RATE_LIMITS)
+    ) {
+      throw new WorkflowWorldError('Rate events require an in-band write on a spec 10 run', {
+        status: 400,
+      });
+    }
+    if (currentRun) {
+      const runSpecVersion = currentRun.specVersion;
+      if (runSpecVersion !== null && runSpecVersion > SPEC_VERSION_RATE_LIMITS) {
+        throw new RunNotSupportedError(runSpecVersion, SPEC_VERSION_RATE_LIMITS);
+      }
+      if (isLegacySpecVersion(currentRun.specVersion ?? undefined)) {
+        return handleLegacyEvent(
+          db,
+          effectiveRunId,
+          `wevt_${legacyEventUlid()}`,
+          data as CreateEventRequest,
+          params,
+        );
+      }
+    }
 
-          const result = {
-            ...data,
-            ...compact(value),
-            runId: effectiveRunId,
-            eventId: getEventId(),
-          };
-          const parsed = EventSchema.parse(result);
-          const resolveData = params?.resolveData ?? 'all';
-          return {
-            event: stripEventDataRefs(parsed, resolveData),
-            run: fullRun
-              ? (() => {
-                  fullRun.output ||= fullRun.outputJson;
-                  fullRun.input ||= fullRun.inputJson;
-                  fullRun.executionContext ||= fullRun.executionContextJson;
-                  fullRun.error = parseErrorJson(fullRun.error);
-                  return deserializeRunError(compact(fullRun));
-                })()
-              : undefined,
-            ...(fullRun ? { maxEvents } : {}),
-          };
-        }
+    if (!currentRun && data.eventType === 'attr_set') {
+      throw new WorkflowRunNotFoundError(effectiveRunId);
+    }
 
-        // For run_started on terminal runs, use RunExpiredError so the
-        // runtime knows to exit without retrying.
-        if (data.eventType === 'run_started') {
-          throw new RunExpiredError(
-            `Workflow run "${effectiveRunId}" is already in terminal state "${currentRun.status}"`,
-          );
-        }
+    // Lazy step start: a step_started carrying step-creation data may arrive
+    // with no prior step_created; it creates the step on the fly.
+    if (data.specVersion === undefined && currentRun?.specVersion != null) {
+      effectiveSpecVersion = currentRun.specVersion;
+    }
+    const runSpecVersion = currentRun?.specVersion ?? effectiveSpecVersion;
+    if (
+      data.eventType === 'wait_completed' &&
+      runSpecVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR &&
+      params?.inBand !== true
+    ) {
+      throw new WorkflowWorldError('Only the run orchestrator can complete this wait', {
+        status: 409,
+        code: 'wait-completion-in-band-only',
+      });
+    }
 
-        // Other run state transitions are not allowed on terminal runs
-        if (runTerminalEvents.includes(data.eventType) || data.eventType === 'run_cancelled') {
-          throw new EntityConflictError(
-            `Cannot transition run from terminal state "${currentRun.status}"`,
-          );
-        }
+    const createsChildEntity = isChildEntityCreationEvent(data);
+    const lazyStepStart = createsChildEntity && data.eventType === 'step_started';
+    const creationOnStart = lazyStepStart && runSpecVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR;
 
-        // Creating new entities on terminal runs is not allowed
-        if (data.eventType === 'step_created' || data.eventType === 'hook_created') {
-          throw new EntityConflictError(
-            `Cannot create new entities on run in terminal state "${currentRun.status}"`,
-          );
-        }
+    // Run terminal state validation
+    if (currentRun && isTerminalWorkflowRunStatus(currentRun.status)) {
+      if (
+        isTerminalRunEventType(data.eventType) &&
+        purgesUserDataOnFinish(currentRun.attributes) &&
+        !currentRun.expiredAt
+      ) {
+        if (fence) fence.purge = true;
+        else await purgeFinishedRun(drizzle, effectiveRunId);
+      }
+      if (data.eventType === 'run_cancelled' && currentRun.status === 'cancelled') {
+        return { run: await fetchRun(db, effectiveRunId, entityResolveData(resolveData)) };
       }
 
-      // Step-related event validation
-      let validatedStep: {
-        status: string;
-        startedAt: Date | null;
-        retryAfter: Date | null;
-      } | null = null;
-      const stepEventsNeedingValidation = ['step_started', 'step_retrying'];
-      if (stepEventsNeedingValidation.includes(data.eventType) && data.correlationId) {
-        const [existingStep] = await getStepForValidation.execute({
-          runId: effectiveRunId,
-          stepId: data.correlationId,
-        });
+      // For run_started on terminal runs, RunExpiredError tells the runtime
+      // to exit without retrying.
+      if (data.eventType === 'run_started' || data.eventType === 'step_started') {
+        throw new RunExpiredError(
+          `Workflow run "${effectiveRunId}" is already in terminal state "${currentRun.status}"`,
+        );
+      }
+      if (isTerminalRunEventType(data.eventType)) {
+        throw new EntityConflictError(
+          `Cannot transition run from terminal state "${currentRun.status}"`,
+        );
+      }
+      // Creating new entities on terminal runs is not allowed. A lazy
+      // step_started creates a step, so it is rejected here too; a bare
+      // step_started falls through to the step-validation block below.
+      if (createsChildEntity) {
+        throw new EntityConflictError(
+          `Cannot create new entities on run in terminal state "${currentRun.status}"`,
+        );
+      }
+      if (data.eventType === 'attr_set') {
+        throw new EntityConflictError(
+          `Cannot set attributes on run in terminal state "${currentRun.status}"`,
+        );
+      }
+    }
 
-        validatedStep = existingStep ?? null;
+    // Step-related event validation (ordering and terminal state)
+    let validatedStep: {
+      status: string;
+      startedAt: Date | null;
+      retryAfter: Date | null;
+    } | null = null;
+    const stepEventsNeedingValidation = ['step_started', 'step_retrying'];
+    if (stepEventsNeedingValidation.includes(data.eventType) && data.correlationId) {
+      const [existingStep] = await db
+        .select({
+          status: Schema.steps.status,
+          startedAt: Schema.steps.startedAt,
+          retryAfter: Schema.steps.retryAfter,
+        })
+        .from(Schema.steps)
+        .where(
+          and(eq(Schema.steps.runId, effectiveRunId), eq(Schema.steps.stepId, data.correlationId)),
+        )
+        .limit(1);
 
-        if (!validatedStep) {
-          throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, { status: 404 });
-        }
+      validatedStep = existingStep ?? null;
 
-        if (isStepTerminal(validatedStep.status)) {
+      if (!validatedStep && !lazyStepStart) {
+        throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, { status: 404 });
+      }
+      // Lazy start exactly-once gate: a lazy step_started always CREATES the
+      // step. If it already exists, a concurrent handler won the create; the
+      // loser must not start or run the step (the start UPDATE below permits
+      // re-starting a non-terminal step, which retries rely on).
+      if (lazyStepStart && validatedStep) {
+        throw new EntityConflictError(`Step "${data.correlationId}" already created`);
+      }
+      if (validatedStep) {
+        if (isTerminalStepStatus(validatedStep.status as Step['status'])) {
           throw new EntityConflictError(
             `Cannot modify step in terminal state "${validatedStep.status}"`,
           );
         }
-
         // On terminal runs: only allow completing/failing in-progress steps
-        if (currentRun && isRunTerminal(currentRun.status)) {
+        if (currentRun && isTerminalWorkflowRunStatus(currentRun.status)) {
           if (validatedStep.status !== 'running') {
             throw new RunExpiredError(
               `Cannot modify non-running step on run in terminal state "${currentRun.status}"`,
@@ -572,282 +1425,475 @@ export function createEventsStorage(
           }
         }
       }
+    }
 
-      // Hook-related event validation (ordering)
-      const hookEventsRequiringExistence = ['hook_disposed', 'hook_received'];
-      if (hookEventsRequiringExistence.includes(data.eventType) && data.correlationId) {
-        const [existingHook] = await drizzle
-          .select({ hookId: Schema.hooks.hookId })
-          .from(Schema.hooks)
-          .where(eq(Schema.hooks.hookId, data.correlationId))
+    async function missingHook(db: DrizzleOrTx, hookId: string): Promise<never> {
+      if (data.eventType === 'hook_received') {
+        const [row] = await db
+          .select()
+          .from(events)
+          .where(
+            and(
+              eq(events.runId, effectiveRunId),
+              eq(events.correlationId, hookId),
+              eq(events.eventType, 'hook_disposed'),
+            ),
+          )
+          .orderBy(desc(events.eventId))
           .limit(1);
-
-        if (!existingHook) {
-          throw new HookNotFoundError(data.correlationId);
+        if (row) {
+          const [disposal] = await parseStoredEvents(db, [row], 'all');
+          if (disposal?.eventType === 'hook_disposed' && disposal.eventData?.forceClaimedBy) {
+            const { forceClaimedBy, token } = disposal.eventData;
+            const [successor] = token
+              ? await db
+                  .select({ runId: Schema.hooks.runId, hookId: Schema.hooks.hookId })
+                  .from(Schema.hooks)
+                  .where(eq(Schema.hooks.token, token))
+                  .limit(1)
+              : [];
+            throw new HookForceClaimedError(
+              token ?? '',
+              successor?.runId ?? forceClaimedBy.runId,
+              successor?.hookId ?? forceClaimedBy.hookId,
+            );
+          }
         }
       }
+      throw new HookNotFoundError(hookId);
+    }
 
-      // ============================================================
-      // Entity creation/updates based on event type
-      // ============================================================
+    // Hook existence pre-check. Unlocked, so it settles only the case where
+    // the hook was already gone; ordering against a concurrent disposal is
+    // the row locks' job in the hook_disposed / hook_received branches.
+    const resumeId = data.eventType === 'hook_received' ? params?.resumeId : undefined;
+    if (
+      resumeId === undefined &&
+      isHookEventRequiringExistence(data.eventType) &&
+      data.correlationId
+    ) {
+      const [existingHook] = await db
+        .select({ hookId: Schema.hooks.hookId })
+        .from(Schema.hooks)
+        .where(
+          and(eq(Schema.hooks.runId, effectiveRunId), eq(Schema.hooks.hookId, data.correlationId)),
+        )
+        .limit(1);
+      if (!existingHook) {
+        await missingHook(db, data.correlationId);
+      }
+    }
 
-      // Handle run_created event: create the run entity atomically
-      if (data.eventType === 'run_created') {
-        const eventData = (data as any).eventData as {
-          deploymentId: string;
-          workflowName: string;
-          input: any[];
-          executionContext?: Record<string, any>;
-        };
-        const [runValue] = await drizzle
+    // ============================================================
+    // Entity creation/updates based on event type
+    // ============================================================
+
+    async function lockRun(
+      tx: DrizzleOrTx,
+      {
+        allowTerminal = false,
+        required = true,
+        lock = 'update',
+      }: {
+        allowTerminal?: boolean;
+        required?: boolean;
+        lock?: 'update' | 'share';
+      } = {},
+    ) {
+      const [row] = await tx
+        .select({
+          status: Schema.runs.status,
+          attributes: Schema.runs.attributes,
+          expiredAt: Schema.runs.expiredAt,
+        })
+        .from(Schema.runs)
+        .where(eq(Schema.runs.runId, effectiveRunId))
+        .for(lock);
+      if (!row && required) throw new WorkflowRunNotFoundError(effectiveRunId);
+      if (row && !allowTerminal && isTerminalWorkflowRunStatus(row.status)) {
+        throw new RunExpiredError(
+          `Workflow run "${effectiveRunId}" is already in terminal state "${row.status}"`,
+        );
+      }
+      return row;
+    }
+
+    let value: { createdAt: Date; occurredAt?: Date | null } | undefined;
+    let committedResume: Event | undefined;
+
+    // Handle run_created: create the run entity, open the slot counter and
+    // append the first event in ONE transaction, so a crash cannot leave a
+    // run without its run_created event or slot marker.
+    if (data.eventType === 'run_created') {
+      const request = admittedHook;
+      const { metadata: _metadata, ...hookWithoutMetadata } = request ?? {};
+      const startHook = request
+        ? { ...hookWithoutMetadata, token: request.token, hookId: startHookId(effectiveRunId) }
+        : undefined;
+      const eventData = { ...data.eventData, startHook };
+      let conflictingRunId: string | undefined;
+      validateAttributeChanges(
+        Object.entries(eventData.attributes ?? {}).map(([key, value]) => ({ key, value })),
+        { allowReservedAttributes: eventData.allowReservedAttributes === true },
+      );
+      value = await transact(async (tx) => {
+        if (request) {
+          const admission = await admitStartHook(tx, effectiveRunId, request, effectiveSpecVersion);
+          if (admission.decision === 'rejected') {
+            conflictingRunId = admission.conflictingRunId;
+            return undefined;
+          }
+          if (admission.decision === 'replayed') {
+            run = await fetchRun(tx, effectiveRunId, entityResolveData(resolveData));
+            if (!run) throw new Error(`Accepted start Hook run "${effectiveRunId}" is missing`);
+            return undefined;
+          }
+        }
+        const [created] = await tx
           .insert(Schema.runs)
           .values({
             runId: effectiveRunId,
             deploymentId: eventData.deploymentId,
             workflowName: eventData.workflowName,
-            input: eventData.input as SerializedContent,
+            input: eventData.input,
             executionContext: eventData.executionContext as SerializedContent | undefined,
+            attributes: eventData.attributes ?? {},
+            dynamicWorkflowCode: eventData.dynamicWorkflowCode,
+            startHook: eventData.startHook,
+            encryptionPublicKey: eventData.encryptionPublicKey,
             status: 'pending',
             specVersion: effectiveSpecVersion,
           })
           .onConflictDoNothing()
-          .returning();
-        if (!runValue) {
-          // Duplicate run_created: onConflictDoNothing().returning() yields
-          // no row when the run already exists. Reject with the runtime's
-          // dedup signal instead of returning the existing run and appending
-          // a second run_created row via the shared event insert below. Core
-          // treats this 409 as benign ("the run already exists").
+          .returning({ runId: Schema.runs.runId });
+        if (!created) {
           throw new EntityConflictError(`Workflow run "${effectiveRunId}" already exists`);
         }
-        runValue.output ||= runValue.outputJson;
-        runValue.input ||= runValue.inputJson;
-        runValue.executionContext ||= runValue.executionContextJson;
-        runValue.error = parseErrorJson(runValue.error);
-        run = deserializeRunError(compact(runValue));
-      }
-
-      // Handle run_started event: update run status
-      if (data.eventType === 'run_started') {
-        // Idempotency: if run is already past pending, this is a replay.
-        // Return existing run state without creating a duplicate event.
-        if (currentRun?.status === 'running') {
-          const [existingRun] = await drizzle
-            .select()
-            .from(Schema.runs)
-            .where(eq(Schema.runs.runId, effectiveRunId))
-            .limit(1);
-          if (existingRun) {
-            existingRun.output ||= existingRun.outputJson;
-            existingRun.input ||= existingRun.inputJson;
-            existingRun.executionContext ||= existingRun.executionContextJson;
-            existingRun.error = parseErrorJson(existingRun.error);
-            run = deserializeRunError(compact(existingRun));
-          }
-          const resolveData = params?.resolveData ?? 'all';
-          // Core reads maxEvents only off the run_started response, so the
-          // idempotent replay path must carry it too or the ceiling silently
-          // disappears on every replay after the first.
-          return {
-            run: run ? (filterRunData(run, resolveData) as WorkflowRun) : undefined,
-            ...(run ? { maxEvents } : {}),
-          };
+        // Opening the counter here, not lazily, is what makes "no marker"
+        // mean "created before slots existed" for the run's whole life.
+        eventId = await openEventSlots(tx, effectiveRunId);
+        const inserted = await append(tx, {
+          runId: effectiveRunId,
+          eventId,
+          correlationId: data.correlationId,
+          eventType: data.eventType,
+          eventData,
+          occurredAt: params?.occurredAt,
+          specVersion: effectiveSpecVersion,
+        });
+        if (!inserted) {
+          throw new EntityConflictError(
+            `run_created for run "${effectiveRunId}" could not be created`,
+          );
         }
+        run = await fetchRun(tx, effectiveRunId, entityResolveData(resolveData));
+        return compact(inserted);
+      });
+      if (request && conflictingRunId !== undefined) {
+        throw new HookConflictError(request.token, conflictingRunId);
+      }
+      if (!value) return { run };
+      if (startHook) data = { ...data, eventData };
+    }
 
-        const [runValue] = await drizzle
+    let eventType: Event['eventType'] = data.eventType;
+    let storedEventData: unknown = 'eventData' in data ? data.eventData : undefined;
+    if (data.eventType === 'step_started' && data.eventData && !creationOnStart) {
+      const { input: _input, ...metadata } = data.eventData;
+      storedEventData = metadata;
+    }
+
+    async function appendInTransaction(tx: DrizzleOrTx, payload = storedEventData) {
+      const inserted = await append(tx, {
+        runId: effectiveRunId,
+        eventId: await getEventId(tx),
+        correlationId: data.correlationId,
+        eventType,
+        eventData: payload,
+        occurredAt: params?.occurredAt,
+        specVersion: effectiveSpecVersion,
+      });
+      if (!inserted) {
+        throw new EntityConflictError(
+          `${data.eventType} for run "${effectiveRunId}" could not be created`,
+        );
+      }
+      eventId = inserted.eventId;
+      return compact(inserted);
+    }
+
+    if (data.eventType === 'rate_created' || data.eventType === 'rate_acquired') {
+      const request = data;
+      value = await transact(async (tx) => {
+        await lockRun(tx);
+        const committed = await decideRateWrite(
+          tx,
+          options.rateLimitScope ?? 'workflow',
+          effectiveRunId,
+          request,
+          params?.occurredAt ?? now,
+        );
+        eventType = committed.eventType;
+        storedEventData = committed.eventData;
+        return appendInTransaction(tx);
+      });
+    }
+
+    if (data.eventType === 'run_started') {
+      const start = data.eventData;
+      value = await transact(async (tx) => {
+        if (!currentRun && start?.deploymentId && start.workflowName && start.input !== undefined) {
+          validateAttributeChanges(
+            Object.entries(start.attributes ?? {}).map(([key, value]) => ({ key, value })),
+            { allowReservedAttributes: start.allowReservedAttributes === true },
+          );
+          const [created] = await tx
+            .insert(Schema.runs)
+            .values({
+              runId: effectiveRunId,
+              deploymentId: start.deploymentId,
+              workflowName: start.workflowName,
+              input: start.input as SerializedContent,
+              executionContext: start.executionContext,
+              attributes: start.attributes ?? {},
+              dynamicWorkflowCode: start.dynamicWorkflowCode,
+              startHook: start.startHook,
+              encryptionPublicKey: start.encryptionPublicKey,
+              status: 'running',
+              startedAt: now,
+              specVersion: effectiveSpecVersion,
+            })
+            .onConflictDoNothing()
+            .returning({ runId: Schema.runs.runId });
+          if (created) {
+            eventId = await openEventSlots(tx, effectiveRunId);
+            const inserted = await appendInTransaction(tx);
+            run = await fetchRun(tx, effectiveRunId, entityResolveData(resolveData));
+            return inserted;
+          }
+        }
+        const existing = await lockRun(tx);
+        if (existing?.status === 'running') {
+          run = await fetchRun(tx, effectiveRunId, entityResolveData(resolveData));
+          return undefined;
+        }
+        await tx
           .update(Schema.runs)
           .set({
             status: 'running',
             startedAt: now,
-            updatedAt: now,
+            dynamicWorkflowCode: start?.dynamicWorkflowCode,
           })
-          .where(eq(Schema.runs.runId, effectiveRunId))
-          .returning();
-        if (runValue) {
-          runValue.output ||= runValue.outputJson;
-          runValue.input ||= runValue.inputJson;
-          runValue.executionContext ||= runValue.executionContextJson;
-          runValue.error = parseErrorJson(runValue.error);
-          run = deserializeRunError(compact(runValue));
-        }
-      }
-
-      // Handle run_completed event: update run status and cleanup hooks
-      // Uses conditional UPDATE to prevent completing an already-terminal run.
-      if (data.eventType === 'run_completed') {
-        const eventData = (data as any).eventData as { output?: any };
-        const [runValue] = await drizzle
-          .update(Schema.runs)
-          .set({
-            status: 'completed',
-            output: eventData.output as SerializedContent | undefined,
-            completedAt: now,
-            updatedAt: now,
-          })
-          .where(
-            and(
-              eq(Schema.runs.runId, effectiveRunId),
-              notInArray(Schema.runs.status, terminalRunStatuses),
-            ),
-          )
-          .returning();
-        if (runValue) {
-          runValue.output ||= runValue.outputJson;
-          runValue.input ||= runValue.inputJson;
-          runValue.executionContext ||= runValue.executionContextJson;
-          runValue.error = parseErrorJson(runValue.error);
-          run = deserializeRunError(compact(runValue));
-        } else {
-          const [existing] = await getRunForValidation.execute({ runId: effectiveRunId });
-          if (!existing) {
-            throw new WorkflowRunNotFoundError(effectiveRunId);
-          }
-          if (isRunTerminal(existing.status)) {
-            throw new EntityConflictError(
-              `Cannot transition run from terminal state "${existing.status}"`,
-            );
-          }
-        }
-        // Delete all hooks for this run to allow token reuse
-        await drizzle.delete(Schema.hooks).where(eq(Schema.hooks.runId, effectiveRunId));
-      }
-
-      // Handle run_failed event: update run status and cleanup hooks
-      if (data.eventType === 'run_failed') {
-        const eventData = (data as any).eventData as {
-          error: any;
-          errorCode?: string;
-        };
-        const errorMessage =
-          typeof eventData.error === 'string'
-            ? eventData.error
-            : (eventData.error?.message ?? 'Unknown error');
-        const errorObj: StructuredError = {
-          message: errorMessage,
-          stack: eventData.error?.stack,
-          code: eventData.errorCode,
-        };
-        const [runValue] = await drizzle
-          .update(Schema.runs)
-          .set({
-            status: 'failed',
-            error: JSON.stringify(errorObj),
-            completedAt: now,
-            updatedAt: now,
-          })
-          .where(
-            and(
-              eq(Schema.runs.runId, effectiveRunId),
-              notInArray(Schema.runs.status, terminalRunStatuses),
-            ),
-          )
-          .returning();
-        if (runValue) {
-          runValue.output ||= runValue.outputJson;
-          runValue.input ||= runValue.inputJson;
-          runValue.executionContext ||= runValue.executionContextJson;
-          runValue.error = parseErrorJson(runValue.error);
-          run = deserializeRunError(compact(runValue));
-        } else {
-          const [existing] = await getRunForValidation.execute({ runId: effectiveRunId });
-          if (!existing) {
-            throw new WorkflowRunNotFoundError(effectiveRunId);
-          }
-          if (isRunTerminal(existing.status)) {
-            throw new EntityConflictError(
-              `Cannot transition run from terminal state "${existing.status}"`,
-            );
-          }
-        }
-        // Delete all hooks for this run to allow token reuse
-        await drizzle.delete(Schema.hooks).where(eq(Schema.hooks.runId, effectiveRunId));
-      }
-
-      // Handle run_cancelled event: update run status and cleanup hooks.
-      // Uses conditional UPDATE to prevent cancelling an already-terminal run
-      // (idempotent cancel on an already-cancelled run returns earlier).
-      // output/error are explicitly cleared so the WorkflowRunSchema
-      // discriminated union ('cancelled' carries neither) always parses,
-      // even if a racing terminal write landed first under an older build.
-      if (data.eventType === 'run_cancelled') {
-        const [runValue] = await drizzle
-          .update(Schema.runs)
-          .set({
-            status: 'cancelled',
-            output: null,
-            outputJson: null,
-            error: null,
-            completedAt: now,
-            updatedAt: now,
-          })
-          .where(
-            and(
-              eq(Schema.runs.runId, effectiveRunId),
-              notInArray(Schema.runs.status, terminalRunStatuses),
-            ),
-          )
-          .returning();
-        if (runValue) {
-          runValue.output ||= runValue.outputJson;
-          runValue.input ||= runValue.inputJson;
-          runValue.executionContext ||= runValue.executionContextJson;
-          runValue.error = parseErrorJson(runValue.error);
-          run = deserializeRunError(compact(runValue));
-        } else {
-          const [existing] = await getRunForValidation.execute({ runId: effectiveRunId });
-          if (!existing) {
-            throw new WorkflowRunNotFoundError(effectiveRunId);
-          }
-          if (isRunTerminal(existing.status)) {
-            throw new EntityConflictError(
-              `Cannot transition run from terminal state "${existing.status}"`,
-            );
-          }
-        }
-        // Delete all hooks for this run to allow token reuse
-        await drizzle.delete(Schema.hooks).where(eq(Schema.hooks.runId, effectiveRunId));
-      }
-
-      // Strip eventData from run_started; it belongs on run_created only.
-      const storedEventData =
-        data.eventType === 'run_started'
-          ? undefined
-          : 'eventData' in data
-            ? data.eventData
+          .where(eq(Schema.runs.runId, effectiveRunId));
+        storedEventData =
+          start?.dynamicWorkflowCode !== undefined
+            ? { dynamicWorkflowCode: start.dynamicWorkflowCode }
             : undefined;
+        const inserted = await appendInTransaction(tx);
+        run = await fetchRun(tx, effectiveRunId, entityResolveData(resolveData));
+        return inserted;
+      });
+      if (!value) return { run, maxEvents };
+    }
 
-      // Populated by the step_started transaction below (which writes its own
-      // event log entry in the same transaction as the guarded step UPDATE);
-      // the shared insert further down is skipped when this is already set.
-      let value: { createdAt: Date; occurredAt: Date | null } | undefined;
+    if (
+      data.eventType === 'run_completed' ||
+      data.eventType === 'run_failed' ||
+      data.eventType === 'run_cancelled'
+    ) {
+      const terminal = data;
+      let purge = false;
+      value = await transact(async (tx) => {
+        const existing = await lockRun(tx, { allowTerminal: true });
+        if (existing && isTerminalWorkflowRunStatus(existing.status)) {
+          throw new EntityConflictError(
+            `Cannot transition run from terminal state "${existing.status}"`,
+          );
+        }
+        purge = purgesUserDataOnFinish(existing?.attributes);
+        const outcome: PgUpdateSetSource<typeof Schema.runs> =
+          terminal.eventType === 'run_completed'
+            ? { status: 'completed', output: terminal.eventData.output as SerializedContent }
+            : terminal.eventType === 'run_failed'
+              ? {
+                  status: 'failed',
+                  error: terminal.eventData.error,
+                  errorCode: terminal.eventData.errorCode,
+                }
+              : { status: 'cancelled' };
+        await tx
+          .update(Schema.runs)
+          .set({ ...outcome, completedAt: now })
+          .where(eq(Schema.runs.runId, effectiveRunId));
+        await tx
+          .delete(Schema.hooks)
+          .where(and(eq(Schema.hooks.runId, effectiveRunId), hookRetentionEnded));
+        await tx.delete(Schema.snapshots).where(eq(Schema.snapshots.runId, effectiveRunId));
+        await tx.delete(Schema.waits).where(eq(Schema.waits.runId, effectiveRunId));
+        if (purge) {
+          await tx.insert(Schema.pendingPurges).values({ runId: effectiveRunId });
+        }
+        const inserted = await appendInTransaction(tx);
+        run = await fetchRun(tx, effectiveRunId, entityResolveData(resolveData));
+        return inserted;
+      });
+      if (purge) {
+        if (fence) fence.purge = true;
+        else await purgeFinishedRun(drizzle, effectiveRunId);
+      }
+    }
 
-      // Handle step_created event: create step entity
-      if (data.eventType === 'step_created') {
-        const eventData = (data as any).eventData as {
-          stepName: string;
-          input: any;
-        };
-        const [stepValue] = await drizzle
-          .insert(Schema.steps)
-          .values({
-            runId: effectiveRunId,
-            stepId: data.correlationId!,
-            stepName: eventData.stepName,
-            input: eventData.input as SerializedContent,
-            status: 'pending',
-            attempt: 0,
-            specVersion: effectiveSpecVersion,
+    if (data.eventType === 'attr_set') {
+      validateAttributeEventDataSize(data.eventData);
+      const { changes, allowReservedAttributes, writer } = data.eventData;
+      value = await transact(async (tx) => {
+        const existing = await lockRun(tx);
+        // Dedup pre-check for correlated workflow writes: a redelivered
+        // duplicate must be rejected BEFORE materializing onto the run, or a
+        // pathological duplicate would mutate attributes and then fail the
+        // event insert, desyncing snapshot and log.
+        if (data.correlationId && writer.type === 'workflow') {
+          const [duplicate] = await tx
+            .select({ eventId: events.eventId })
+            .from(events)
+            .where(
+              and(
+                eq(events.runId, effectiveRunId),
+                eq(events.correlationId, data.correlationId),
+                eq(events.eventType, 'attr_set'),
+              ),
+            )
+            .limit(1);
+          if (duplicate) {
+            throw new EntityConflictError(
+              `attr_set for correlationId "${data.correlationId}" already exists in run "${effectiveRunId}"`,
+            );
+          }
+        }
+        if (!existing) {
+          throw new WorkflowRunNotFoundError(effectiveRunId);
+        }
+        validateAttributeChanges(changes, {
+          existingKeys: Object.keys(existing.attributes ?? {}),
+          allowReservedAttributes: allowReservedAttributes === true,
+        });
+        const expr = attributeMergeExpr(changes);
+        const [updated] = await tx
+          .update(Schema.runs)
+          .set({ attributes: expr, updatedAt: now })
+          .where(
+            and(
+              eq(Schema.runs.runId, effectiveRunId),
+              sql`(SELECT COUNT(*) FROM jsonb_object_keys(${expr})) <= ${ATTRIBUTE_MAX_PER_RUN}`,
+            ),
+          )
+          .returning({ id: Schema.runs.runId });
+        if (!updated) {
+          const [stillExists] = await tx
+            .select({ runId: Schema.runs.runId })
+            .from(Schema.runs)
+            .where(eq(Schema.runs.runId, effectiveRunId))
+            .limit(1);
+          if (!stillExists) {
+            throw new WorkflowRunNotFoundError(effectiveRunId);
+          }
+          throw new AttributeValidationError(
+            `Run attribute count would exceed limit ${ATTRIBUTE_MAX_PER_RUN}`,
+          );
+        }
+        run = await fetchRun(tx, effectiveRunId, entityResolveData(resolveData));
+        return appendInTransaction(tx);
+      });
+    }
+
+    // Handle step_started: increment attempt and set the step running, then
+    // write the matching event in the SAME transaction. The guarded UPDATE
+    // takes the step row lock; keeping the event INSERT behind it prevents a
+    // late step_started from being ordered after a concurrent terminal event.
+    if (data.eventType === 'step_started') {
+      const started = data.eventData;
+      value = await transact(async (tx) => {
+        await lockRun(tx, { lock: 'share' });
+        if (lazyStepStart && typeof started?.stepName === 'string') {
+          // The step INSERT is the ownership claim: only the caller that
+          // inserts the row gets to run the step body inline.
+          const [inserted] = await tx
+            .insert(Schema.steps)
+            .values({
+              runId: effectiveRunId,
+              stepId: data.correlationId!,
+              stepName: started.stepName,
+              input: started.input as SerializedContent,
+              status: 'pending',
+              attempt: 0,
+              specVersion: effectiveSpecVersion,
+            })
+            .onConflictDoNothing()
+            .returning({ id: Schema.steps.stepId });
+          if (!inserted)
+            throw new EntityConflictError(`Step "${data.correlationId}" already created`);
+          // Replay must observe step_created before step_started; both ride
+          // this transaction so neither side of the materialization can be
+          // left behind alone.
+          if (!creationOnStart) {
+            await append(tx, {
+              runId: effectiveRunId,
+              eventId: await allocateEventId(tx, effectiveRunId),
+              correlationId: data.correlationId,
+              eventType: 'step_created',
+              eventData: {
+                stepName: started.stepName,
+                input: started.input,
+                inline: started.inline,
+              },
+              specVersion: effectiveSpecVersion,
+            });
+          }
+          stepCreatedLazily = true;
+        }
+
+        const [lockedStep] = await tx
+          .select({ retryAfter: Schema.steps.retryAfter })
+          .from(Schema.steps)
+          .where(
+            and(
+              eq(Schema.steps.runId, effectiveRunId),
+              eq(Schema.steps.stepId, data.correlationId),
+            ),
+          )
+          .for('update');
+        // Retried steps may be scheduled for later; the runtime converts
+        // TooEarlyError into a delayed re-enqueue.
+        if (lockedStep?.retryAfter && lockedStep.retryAfter.getTime() > Date.now()) {
+          throw new TooEarlyError(
+            `Cannot start step "${data.correlationId}": retryAfter timestamp has not been reached yet`,
+            { retryAfter: Math.ceil((lockedStep.retryAfter.getTime() - Date.now()) / 1000) },
+          );
+        }
+
+        // The UPDATE repeats the terminal-state guard; that closes the race
+        // where another writer completes/fails the step between validation
+        // and start.
+        const [updated] = await tx
+          .update(Schema.steps)
+          .set({
+            status: 'running',
+            attempt: sql`${Schema.steps.attempt} + 1`,
+            // COALESCE preserves the first-start timestamp across retries.
+            startedAt: sql`COALESCE(${Schema.steps.startedAt}, ${now.toISOString()}::timestamp)`,
+            retryAfter: null,
           })
-          .onConflictDoNothing()
-          .returning();
-        if (stepValue) {
-          applyCborFallbackStep(stepValue);
-          stepValue.error = parseErrorJson(stepValue.error);
-          step = deserializeStepError(compact(stepValue));
-        } else {
-          // Event replay: fetch existing step
-          const [existingStep] = await drizzle
-            .select()
+          .where(
+            and(
+              eq(Schema.steps.runId, effectiveRunId),
+              eq(Schema.steps.stepId, data.correlationId!),
+              notInArray(Schema.steps.status, terminalStepStatuses),
+            ),
+          )
+          .returning({ id: Schema.steps.stepId });
+        if (!updated) {
+          const [existing] = await tx
+            .select({ status: Schema.steps.status })
             .from(Schema.steps)
             .where(
               and(
@@ -856,477 +1902,964 @@ export function createEventsStorage(
               ),
             )
             .limit(1);
-          if (existingStep) {
-            applyCborFallbackStep(existingStep);
-            existingStep.error = parseErrorJson(existingStep.error);
-            step = deserializeStepError(compact(existingStep));
+          if (!existing) {
+            throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, {
+              status: 404,
+            });
           }
+          throw new EntityConflictError(
+            `Cannot modify step in terminal state "${existing.status}"`,
+          );
         }
-      }
+        step = await fetchStep(
+          tx,
+          effectiveRunId,
+          data.correlationId!,
+          entityResolveData(resolveData),
+        );
 
-      // Handle step_started event: increment attempt and set the step to
-      // running, then write the matching event log entry in the same
-      // transaction. The guarded UPDATE takes the step row lock; keeping the
-      // event INSERT behind that lock prevents a late step_started from being
-      // ordered after a concurrent terminal event that already won the row.
-      if (data.eventType === 'step_started') {
-        value = await drizzle.transaction(async (tx) => {
-          // Guard pass 2 of 2 for this insert path. Taken before the step row lock so
-          // every guarded transaction acquires the run row first. step_started is never
-          // externally originated, so it never advances the marker.
-          await lockRunState(tx, effectiveRunId, data.eventType, params?.stateUpdatedAt);
+        // Allocate the step_started position only after the guarded UPDATE
+        // holds the row lock, so a blocked writer cannot carry an earlier
+        // position into a later insert.
+        const inserted = await append(tx, {
+          runId: effectiveRunId,
+          eventId: await allocateEventId(tx, effectiveRunId),
+          correlationId: data.correlationId,
+          eventType: data.eventType,
+          eventData: storedEventData,
+          occurredAt: params?.occurredAt,
+          specVersion: effectiveSpecVersion,
+        });
+        if (!inserted) {
+          throw new EntityConflictError(
+            `Event for step "${data.correlationId}" could not be created`,
+          );
+        }
+        eventId = inserted.eventId;
+        return compact(inserted);
+      });
+    }
 
-          // Retried steps may be scheduled for later. Keep this check inside
-          // the transaction so the step_started write cannot slip past it.
-          if (validatedStep?.retryAfter && validatedStep.retryAfter.getTime() > Date.now()) {
-            throw new TooEarlyError(
-              `Cannot start step "${data.correlationId}": retryAfter timestamp has not been reached yet`,
-              {
-                retryAfter: Math.ceil((validatedStep.retryAfter.getTime() - Date.now()) / 1000),
-              },
-            );
-          }
+    if (
+      data.eventType === 'step_completed' ||
+      data.eventType === 'step_failed' ||
+      data.eventType === 'step_retrying'
+    ) {
+      const termination = data;
+      value = await transact(async (tx) => {
+        const owner = await lockRun(tx, { allowTerminal: true, required: false, lock: 'share' });
+        const expired = !!owner?.expiredAt;
+        const stepId = termination.correlationId;
+        const outcome: PgUpdateSetSource<typeof Schema.steps> =
+          termination.eventType === 'step_completed'
+            ? {
+                status: 'completed',
+                output: expired ? sql`NULL` : (termination.eventData.result as SerializedContent),
+                completedAt: now,
+              }
+            : termination.eventType === 'step_failed'
+              ? {
+                  status: 'failed',
+                  error: expired ? sql`NULL` : termination.eventData.error,
+                  completedAt: now,
+                }
+              : {
+                  status: 'pending',
+                  error: expired ? sql`NULL` : termination.eventData.error,
+                  retryAfter: termination.eventData.retryAfter,
+                };
+        const [updated] = await tx
+          .update(Schema.steps)
+          .set(outcome)
+          .where(
+            and(
+              eq(Schema.steps.runId, effectiveRunId),
+              eq(Schema.steps.stepId, stepId),
+              notInArray(Schema.steps.status, terminalStepStatuses),
+            ),
+          )
+          .returning({ id: Schema.steps.stepId });
+        if (!updated) {
+          const existing = await fetchStep(tx, effectiveRunId, stepId, 'none');
+          if (!existing)
+            throw new WorkflowWorldError(`Step "${stepId}" not found`, { status: 404 });
+          throw new EntityConflictError(
+            `Cannot modify step in terminal state "${existing.status}"`,
+          );
+        }
+        step = await fetchStep(tx, effectiveRunId, stepId, entityResolveData(resolveData));
+        return appendInTransaction(tx, expired ? null : storedEventData);
+      });
+    }
 
-          // The terminal-state guard is part of the UPDATE, not just the
-          // earlier validation read. That closes the race where another
-          // writer completes/fails the step between validation and start.
-          const [stepValue] = await tx
-            .update(Schema.steps)
-            .set({
-              status: 'running',
-              attempt: sql`${Schema.steps.attempt} + 1`,
-              // Only set startedAt on first start; use COALESCE so concurrent
-              // step_started calls can't clobber the original timestamp.
-              startedAt: sql`COALESCE(${Schema.steps.startedAt}, ${now.toISOString()})`,
-              // Always clear retryAfter now that the step has started
-              retryAfter: null,
-            })
+    if (data.eventType === 'hook_created') {
+      const { correlationId: hookId, eventData: request } = data;
+      value = await transact(async (tx) => {
+        await lockHookToken(tx, request.token);
+        const [candidate] = await tx
+          .select({ runId: Schema.hooks.runId })
+          .from(Schema.hooks)
+          .where(eq(Schema.hooks.token, request.token))
+          .orderBy(Schema.hooks.createdAt, Schema.hooks.hookId)
+          .limit(1);
+        const owners = [...new Set([effectiveRunId, candidate?.runId ?? effectiveRunId])].sort();
+        const lockedRuns = new Map<string, typeof Schema.runs.$inferSelect>();
+        for (const id of owners) {
+          const [row] = await tx
+            .select()
+            .from(Schema.runs)
+            .where(eq(Schema.runs.runId, id))
+            .for('update');
+          if (row) lockedRuns.set(id, row);
+        }
+        const owner = lockedRuns.get(effectiveRunId);
+        if (owner && isTerminalWorkflowRunStatus(owner.status)) {
+          throw new EntityConflictError(`Cannot create a hook on terminal run "${effectiveRunId}"`);
+        }
+        const [tokenOwner] = await tx
+          .select()
+          .from(Schema.hooks)
+          .where(eq(Schema.hooks.token, request.token))
+          .orderBy(Schema.hooks.createdAt, Schema.hooks.hookId)
+          .limit(1)
+          .for('update');
+        let existing: typeof Schema.hooks.$inferSelect | undefined = tokenOwner;
+        const victim = existing && lockedRuns.get(existing.runId);
+        const victimTerminal = victim && isTerminalWorkflowRunStatus(victim.status);
+        if (
+          existing &&
+          victimTerminal &&
+          (existing.tokenRetentionUntil?.getTime() ?? 0) <= now.getTime()
+        ) {
+          await tx.delete(Schema.hooks).where(eq(Schema.hooks.hookId, existing.hookId));
+          existing = undefined;
+        }
+
+        let claimedFrom: Hook['claimedFrom'];
+        if (existing?.runId === effectiveRunId && existing.hookId === hookId) {
+          const [record] = await tx
+            .select({ eventId: events.eventId })
+            .from(events)
             .where(
               and(
-                eq(Schema.steps.runId, effectiveRunId),
-                eq(Schema.steps.stepId, data.correlationId!),
-                notInArray(Schema.steps.status, terminalStepStatuses),
+                eq(events.runId, effectiveRunId),
+                eq(events.correlationId, hookId),
+                eq(events.eventType, 'hook_created'),
               ),
-            )
-            .returning();
-          if (stepValue) {
-            applyCborFallbackStep(stepValue);
-            stepValue.error = parseErrorJson(stepValue.error);
-            step = deserializeStepError(compact(stepValue));
+            );
+          if (record) throw new EntityConflictError(`Hook "${hookId}" already created`);
+          hook = HookSchema.parse(
+            compact({ ...existing, metadata: existing.metadata ?? existing.metadataJson }),
+          );
+        } else if (existing) {
+          const refused =
+            request.force === true &&
+            !victimTerminal &&
+            (victim?.specVersion ?? 0) < SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM;
+          if (request.force !== true || refused) {
+            eventType = 'hook_conflict';
+            storedEventData = {
+              token: request.token,
+              conflictingRunId: existing.runId,
+              ...(refused ? { forceRefusedReason: 'victim-spec-version' } : {}),
+            };
           } else {
-            // Step not updated: check if it exists and why
-            const [existing] = await tx
-              .select({ status: Schema.steps.status })
-              .from(Schema.steps)
-              .where(
-                and(
-                  eq(Schema.steps.runId, effectiveRunId),
-                  eq(Schema.steps.stepId, data.correlationId!),
-                ),
-              )
-              .limit(1);
-            if (!existing) {
-              throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, {
-                status: 404,
+            claimedFrom = {
+              runId: existing.runId,
+              hookId: existing.hookId,
+              workflowName: victim?.workflowName,
+              deploymentId: victim?.deploymentId,
+            };
+            if (!victimTerminal) {
+              const disposal = await append(tx, {
+                runId: existing.runId,
+                eventId: await allocateEventId(tx, existing.runId),
+                eventType: 'hook_disposed',
+                correlationId: existing.hookId,
+                specVersion: victim?.specVersion ?? effectiveSpecVersion,
+                eventData: {
+                  token: request.token,
+                  forceClaimedBy: { runId: effectiveRunId, hookId },
+                },
               });
+              if (!disposal)
+                throw new EntityConflictError(`Hook "${existing.hookId}" already disposed`);
             }
-            if (isStepTerminal(existing.status)) {
-              throw new EntityConflictError(
-                `Cannot modify step in terminal state "${existing.status}"`,
-              );
-            }
+            await tx.delete(Schema.hooks).where(eq(Schema.hooks.hookId, existing.hookId));
+            storedEventData = { ...request, forceClaimedFrom: claimedFrom };
           }
-
-          // Allocate the step_started ULID only after the guarded step UPDATE
-          // has acquired and passed the row lock, so a writer blocked on the
-          // step row cannot carry an older event id into a later insert.
-          const [eventValue] = await tx
-            .insert(events)
+        }
+        if (eventType === 'hook_created' && !hook) {
+          const [row] = await tx
+            .insert(Schema.hooks)
             .values({
               runId: effectiveRunId,
-              eventId: getEventId(),
+              hookId,
+              token: request.token,
+              metadata: request.metadata as SerializedContent,
+              ownerId: '',
+              projectId: '',
+              environment: '',
+              tokenRetentionUntil: request.tokenRetentionUntil,
+              specVersion: effectiveSpecVersion,
+              isWebhook: request.isWebhook,
+              isSystem: request.isSystem ?? false,
+              claimedFrom,
+            })
+            .onConflictDoNothing()
+            .returning();
+          if (!row) throw new EntityConflictError(`Hook "${hookId}" already created`);
+          hook = filterHookData(HookSchema.parse(compact(row)), entityResolveData(resolveData));
+        }
+        return appendInTransaction(tx);
+      });
+    }
+
+    // Handle hook_disposed: delete the hook and append the disposal in ONE
+    // transaction. The delete takes the hook row's lock and the transaction
+    // holds it until the hook_disposed row exists, so a concurrent resume
+    // cannot land its hook_received after the disposal.
+    if (data.eventType === 'hook_disposed' && data.correlationId) {
+      const disposedHookId = data.correlationId;
+      value = await transact(async (tx) => {
+        await lockRun(tx, { allowTerminal: true, required: false, lock: 'share' });
+        const [deleted] = await tx
+          .delete(Schema.hooks)
+          .where(
+            and(eq(Schema.hooks.runId, effectiveRunId), eq(Schema.hooks.hookId, disposedHookId)),
+          )
+          .returning({ id: Schema.hooks.hookId });
+        if (!deleted) {
+          throw new EntityConflictError(`Hook "${disposedHookId}" already disposed`);
+        }
+        // Allocated only after the lock is held: a writer that had to wait
+        // must not carry an earlier position into a later insert.
+        const inserted = await append(tx, {
+          runId: effectiveRunId,
+          eventId: await allocateEventId(tx, effectiveRunId),
+          correlationId: disposedHookId,
+          eventType: data.eventType,
+          eventData: storedEventData,
+          occurredAt: params?.occurredAt,
+          specVersion: effectiveSpecVersion,
+        });
+        if (!inserted) {
+          throw new EntityConflictError(`Event for hook "${disposedHookId}" could not be created`);
+        }
+        eventId = inserted.eventId;
+        return compact(inserted);
+      });
+    }
+
+    // Handle hook_received: append only if the run is not terminal. The run
+    // row lock linearizes this insert against a concurrent terminal
+    // transition; the hook row lock linearizes it against a disposal.
+    if (data.eventType === 'hook_received') {
+      value = await transact(async (tx) => {
+        const [runRow] = await tx
+          .select({ status: Schema.runs.status })
+          .from(Schema.runs)
+          .where(eq(Schema.runs.runId, effectiveRunId))
+          .limit(1)
+          .for('update');
+        if (!runRow) {
+          throw new WorkflowRunNotFoundError(effectiveRunId);
+        }
+        if (resumeId !== undefined) {
+          committedResume = await readCommittedResume(
+            tx,
+            effectiveRunId,
+            data.correlationId,
+            resumeId,
+            params?.resumePayloadDigest,
+          );
+          if (committedResume) {
+            eventId = committedResume.eventId;
+            return committedResume;
+          }
+        }
+        if (isTerminalWorkflowRunStatus(runRow.status)) {
+          throw new RunExpiredError(
+            `Workflow run "${effectiveRunId}" is already in terminal state "${runRow.status}"`,
+          );
+        }
+        // Re-check the hook under its own row lock: blocks on a disposer's
+        // DELETE until its hook_disposed commit, then re-evaluates. The one
+        // unreachable order is the corrupting one: a hook_received
+        // journaled behind its hook's hook_disposed.
+        if (data.correlationId) {
+          const [liveHook] = await tx
+            .select({ hookId: Schema.hooks.hookId })
+            .from(Schema.hooks)
+            .where(
+              and(
+                eq(Schema.hooks.runId, effectiveRunId),
+                eq(Schema.hooks.hookId, data.correlationId),
+              ),
+            )
+            .limit(1)
+            .for('update');
+          if (!liveHook) {
+            await missingHook(tx, data.correlationId);
+          }
+        }
+        const inserted = await append(tx, {
+          runId: effectiveRunId,
+          eventId: await allocateEventId(tx, effectiveRunId),
+          correlationId: data.correlationId,
+          eventType: data.eventType,
+          eventData: storedEventData,
+          resumeId,
+          resumePayloadDigest: resumeId !== undefined ? params?.resumePayloadDigest : undefined,
+          occurredAt: params?.occurredAt,
+          specVersion: effectiveSpecVersion,
+        });
+        if (!inserted) {
+          throw new EntityConflictError(
+            `Event for hook "${data.correlationId}" could not be created`,
+          );
+        }
+        eventId = inserted.eventId;
+        return compact(inserted);
+      });
+    }
+
+    // Handle wait_created event: create wait entity
+    if (data.eventType === 'wait_created') {
+      const waitId = `${effectiveRunId}-${data.correlationId}`;
+      value = await transact(async (tx) => {
+        const owner = await lockRun(tx, {
+          allowTerminal: runSpecVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR,
+          required: false,
+          lock: 'share',
+        });
+        if (owner && isTerminalWorkflowRunStatus(owner.status)) {
+          throw new EntityConflictError(
+            `Cannot create new entities on run in terminal state "${owner.status}"`,
+          );
+        }
+        const [inserted] = await tx
+          .insert(Schema.waits)
+          .values({
+            waitId,
+            runId: effectiveRunId,
+            status: 'waiting',
+            resumeAt: data.eventData?.resumeAt,
+            specVersion: effectiveSpecVersion,
+          })
+          .onConflictDoNothing()
+          .returning({ id: Schema.waits.waitId });
+        if (!inserted) throw new EntityConflictError(`Wait "${data.correlationId}" already exists`);
+        wait = await fetchWait(waitId, tx);
+        return appendInTransaction(tx);
+      });
+    }
+
+    if (data.eventType === 'wait_completed') {
+      const waitId = `${effectiveRunId}-${data.correlationId}`;
+      value = await transact(async (tx) => {
+        const runRow = await lockRun(tx, { allowTerminal: true });
+        if (!runRow) throw new WorkflowRunNotFoundError(effectiveRunId);
+        if (isTerminalWorkflowRunStatus(runRow.status)) {
+          if (runSpecVersion < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+            throw new EntityConflictError(
+              `Cannot complete wait "${data.correlationId}" on run in terminal state "${runRow.status}"`,
+            );
+          }
+          // Terminal transitions delete wait rows, so validate against the log.
+          const history = await tx
+            .select({ eventType: events.eventType })
+            .from(events)
+            .where(
+              and(
+                eq(events.runId, effectiveRunId),
+                eq(events.correlationId, data.correlationId),
+                inArray(events.eventType, ['wait_created', 'wait_completed']),
+              ),
+            );
+          if (history.some(({ eventType }) => eventType === 'wait_completed')) {
+            throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
+          }
+          if (history.length === 0) {
+            throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, { status: 404 });
+          }
+          return appendInTransaction(tx);
+        }
+        const [updated] = await tx
+          .update(Schema.waits)
+          .set({ status: 'completed', completedAt: now })
+          .where(and(eq(Schema.waits.waitId, waitId), eq(Schema.waits.status, 'waiting')))
+          .returning({ id: Schema.waits.waitId });
+        if (!updated) {
+          const [existing] = await tx
+            .select({ status: Schema.waits.status })
+            .from(Schema.waits)
+            .where(eq(Schema.waits.waitId, waitId))
+            .limit(1);
+          if (!existing) {
+            throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, { status: 404 });
+          }
+          if (existing.status === 'completed') {
+            throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
+          }
+        } else {
+          wait = await fetchWait(waitId, tx);
+        }
+        return appendInTransaction(tx);
+      });
+    }
+
+    async function fetchWait(waitId: string, conn: DrizzleOrTx = db): Promise<Wait | undefined> {
+      const [row] = await conn.select().from(Schema.waits).where(eq(Schema.waits.waitId, waitId));
+      return row ? rowToWait(row) : undefined;
+    }
+
+    try {
+      if (!value) {
+        let inserted: InsertedEventRow | undefined;
+        if (data.eventType === 'step_created') {
+          // Step + event commit atomically; a crash cannot leave a mutated
+          // entity without the corresponding event.
+          const created = await transact(async (tx) => {
+            await lockRun(tx, { required: false, lock: 'share' });
+            let stepValue: Step | undefined;
+            const [newStep] = await tx
+              .insert(Schema.steps)
+              .values({
+                runId: effectiveRunId,
+                stepId: data.correlationId!,
+                stepName: data.eventData.stepName,
+                input: data.eventData.input as SerializedContent,
+                status: 'pending',
+                attempt: 0,
+                specVersion: effectiveSpecVersion,
+              })
+              .onConflictDoNothing()
+              .returning({ id: Schema.steps.stepId });
+            if (!newStep) {
+              const [existingEvent] = await tx
+                .select({ eventId: events.eventId })
+                .from(events)
+                .where(
+                  and(
+                    eq(events.runId, effectiveRunId),
+                    eq(events.correlationId, data.correlationId!),
+                    eq(events.eventType, 'step_created'),
+                  ),
+                )
+                .limit(1);
+              if (existingEvent) {
+                throw new EntityConflictError(
+                  `step_created for correlationId "${data.correlationId}" already exists in run "${effectiveRunId}"`,
+                );
+              }
+              // Orphaned row from a crashed partial write: keep the row and
+              // complete the missing event inside this transaction.
+            }
+            stepValue = await fetchStep(
+              tx,
+              effectiveRunId,
+              data.correlationId!,
+              entityResolveData(resolveData),
+            );
+            if (!stepValue) {
+              throw new EntityConflictError(
+                `step_created for correlationId "${data.correlationId}" already exists in run "${effectiveRunId}"`,
+              );
+            }
+            const eventValue = await append(tx, {
+              runId: effectiveRunId,
+              eventId: await getEventId(tx),
               correlationId: data.correlationId,
               eventType: data.eventType,
               eventData: storedEventData,
               occurredAt: params?.occurredAt,
               specVersion: effectiveSpecVersion,
-            })
-            .returning({ createdAt: events.createdAt, occurredAt: events.occurredAt });
-          if (!eventValue) {
-            throw new EntityConflictError(`Event ${getEventId()} could not be created`);
-          }
-          return eventValue;
-        });
-      }
-
-      // Handle step_completed event: update step status
-      if (data.eventType === 'step_completed') {
-        const eventData = (data as any).eventData as { result?: any };
-        const [stepValue] = await drizzle
-          .update(Schema.steps)
-          .set({
-            status: 'completed',
-            output: eventData.result as SerializedContent | undefined,
-            completedAt: now,
-          })
-          .where(
-            and(
-              eq(Schema.steps.runId, effectiveRunId),
-              eq(Schema.steps.stepId, data.correlationId!),
-              notInArray(Schema.steps.status, terminalStepStatuses),
-            ),
-          )
-          .returning();
-        if (stepValue) {
-          applyCborFallbackStep(stepValue);
-          stepValue.error = parseErrorJson(stepValue.error);
-          step = deserializeStepError(compact(stepValue));
-        } else {
-          const [existing] = await getStepForValidation.execute({
-            runId: effectiveRunId,
-            stepId: data.correlationId!,
-          });
-          if (!existing) {
-            throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, { status: 404 });
-          }
-          if (isStepTerminal(existing.status)) {
-            throw new EntityConflictError(
-              `Cannot modify step in terminal state "${existing.status}"`,
-            );
-          }
-        }
-      }
-
-      // Handle step_failed event: terminal state with error
-      if (data.eventType === 'step_failed') {
-        const eventData = (data as any).eventData as {
-          error?: any;
-          stack?: string;
-        };
-        const errorMessage =
-          typeof eventData.error === 'string'
-            ? eventData.error
-            : (eventData.error?.message ?? 'Unknown error');
-
-        const [stepValue] = await drizzle
-          .update(Schema.steps)
-          .set({
-            status: 'failed',
-            error: JSON.stringify({
-              message: errorMessage,
-              stack: eventData.stack,
-            }),
-            completedAt: now,
-          })
-          .where(
-            and(
-              eq(Schema.steps.runId, effectiveRunId),
-              eq(Schema.steps.stepId, data.correlationId!),
-              notInArray(Schema.steps.status, terminalStepStatuses),
-            ),
-          )
-          .returning();
-        if (stepValue) {
-          applyCborFallbackStep(stepValue);
-          stepValue.error = parseErrorJson(stepValue.error);
-          step = deserializeStepError(compact(stepValue));
-        } else {
-          const [existing] = await getStepForValidation.execute({
-            runId: effectiveRunId,
-            stepId: data.correlationId!,
-          });
-          if (!existing) {
-            throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, { status: 404 });
-          }
-          if (isStepTerminal(existing.status)) {
-            throw new EntityConflictError(
-              `Cannot modify step in terminal state "${existing.status}"`,
-            );
-          }
-        }
-      }
-
-      // Handle step_retrying event: sets status back to 'pending', records error
-      if (data.eventType === 'step_retrying') {
-        const eventData = (data as any).eventData as {
-          error?: any;
-          stack?: string;
-          retryAfter?: Date;
-        };
-        const errorMessage =
-          typeof eventData.error === 'string'
-            ? eventData.error
-            : (eventData.error?.message ?? 'Unknown error');
-
-        const [stepValue] = await drizzle
-          .update(Schema.steps)
-          .set({
-            status: 'pending',
-            error: JSON.stringify({
-              message: errorMessage,
-              stack: eventData.stack,
-            }),
-            retryAfter: eventData.retryAfter,
-          })
-          .where(
-            and(
-              eq(Schema.steps.runId, effectiveRunId),
-              eq(Schema.steps.stepId, data.correlationId!),
-              notInArray(Schema.steps.status, terminalStepStatuses),
-            ),
-          )
-          .returning();
-        if (stepValue) {
-          applyCborFallbackStep(stepValue);
-          stepValue.error = parseErrorJson(stepValue.error);
-          step = deserializeStepError(compact(stepValue));
-        } else {
-          const [existing] = await getStepForValidation.execute({
-            runId: effectiveRunId,
-            stepId: data.correlationId!,
-          });
-          if (!existing) {
-            throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, { status: 404 });
-          }
-          if (isStepTerminal(existing.status)) {
-            throw new EntityConflictError(
-              `Cannot modify step in terminal state "${existing.status}"`,
-            );
-          }
-        }
-      }
-
-      // Handle hook_created event: create hook entity
-      if (data.eventType === 'hook_created') {
-        const eventData = (data as any).eventData as {
-          token: string;
-          metadata?: any;
-          isWebhook?: boolean;
-        };
-
-        // Emits a hook_conflict event (instead of throwing 409) so the
-        // workflow continues and fails gracefully when the hook is awaited.
-        const emitHookConflict = async (conflictingRunId: string): Promise<EventResult> => {
-          const conflictEventData = { token: eventData.token, conflictingRunId };
-
-          const [conflictValue] = await drizzle
-            .insert(events)
-            .values({
-              runId: effectiveRunId,
-              eventId: getEventId(),
-              correlationId: data.correlationId,
-              eventType: 'hook_conflict',
-              eventData: conflictEventData,
-              occurredAt: params?.occurredAt,
-              specVersion: effectiveSpecVersion,
-            })
-            .returning({ createdAt: events.createdAt, occurredAt: events.occurredAt });
-
-          if (!conflictValue) {
-            throw new EntityConflictError(`Event ${getEventId()} could not be created`);
-          }
-
-          const conflictResult = {
-            eventType: 'hook_conflict' as const,
-            correlationId: data.correlationId,
-            eventData: conflictEventData,
-            ...compact(conflictValue),
-            runId: effectiveRunId,
-            eventId: getEventId(),
-          };
-          const parsedConflict = EventSchema.parse(conflictResult);
-          const resolveData = params?.resolveData ?? 'all';
-          return {
-            event: stripEventDataRefs(parsedConflict, resolveData),
-            run,
-            step,
-            hook: undefined,
-            ...(run ? { maxEvents } : {}),
-          };
-        };
-
-        // Recovers an orphaned hook row (hook INSERT landed but the events
-        // INSERT didn't) so the EventResult carries the persisted entity.
-        const recoverOrphanedHook = async (): Promise<void> => {
-          const [recoveredHookValue] = await drizzle
-            .select()
-            .from(Schema.hooks)
-            .where(eq(Schema.hooks.hookId, data.correlationId!))
-            .limit(1);
-          if (recoveredHookValue) {
-            recoveredHookValue.metadata ||= recoveredHookValue.metadataJson;
-            hook = HookSchema.parse(compact(recoveredHookValue));
-          }
-        };
-
-        // Check for duplicate token
-        const [existingHook] = await getHookByToken.execute({ token: eventData.token });
-
-        if (existingHook) {
-          // Idempotency: if the existing hook is the *same* (runId, hookId) we
-          // are trying to create, this is either a duplicate / replayed
-          // delivery of the same hook_created (not a real conflict), or an
-          // orphaned hook row from a prior crashed attempt. Distinguish by
-          // checking whether the hook_created event exists in the log:
-          //   - exists -> real duplicate: throw EntityConflictError so the
-          //     runtime's concurrent-replay catch path swallows it, instead of
-          //     producing a self-conflict that would later replay as
-          //     HookTokenConflictError (vercel/workflow#2283).
-          //   - missing -> orphaned hook row: skip the insert and fall through
-          //     to the events INSERT below, completing the partial write.
-          if (existingHook.runId === effectiveRunId && existingHook.hookId === data.correlationId) {
-            const [existingEvent] = await getHookCreatedEvent.execute({
-              runId: effectiveRunId,
-              correlationId: data.correlationId,
-              eventType: 'hook_created',
             });
-            if (existingEvent) {
-              throw new EntityConflictError(`Hook "${data.correlationId}" already created`);
+            if (!eventValue) {
+              throw new EntityConflictError(
+                `step_created for run "${effectiveRunId}" could not be created`,
+              );
             }
-            await recoverOrphanedHook();
-          } else {
-            // Cross-run conflict: a different (runId, hookId) holds this token.
-            return emitHookConflict(existingHook.runId);
-          }
-        } else {
-          const [hookValue] = await drizzle
-            .insert(Schema.hooks)
-            .values({
-              runId: effectiveRunId,
-              hookId: data.correlationId!,
-              token: eventData.token,
-              metadata: eventData.metadata as SerializedContent,
-              // Multi-tenancy fields - not yet implemented, using empty strings as placeholders
-              ownerId: '',
-              projectId: '',
-              environment: '',
-              specVersion: effectiveSpecVersion,
-              isWebhook: eventData.isWebhook,
-            })
-            .onConflictDoNothing()
-            .returning();
-          if (hookValue) {
-            hookValue.metadata ||= hookValue.metadataJson;
-            hook = HookSchema.parse(compact(hookValue));
-          } else {
-            // Lost a race: a concurrent hook_created inserted between our
-            // token check and this INSERT (unique token index or hookId PK).
-            // Re-read by token and route to the same paths as above.
-            const [racedHook] = await getHookByToken.execute({ token: eventData.token });
-            if (
-              racedHook &&
-              !(racedHook.runId === effectiveRunId && racedHook.hookId === data.correlationId)
-            ) {
-              return emitHookConflict(racedHook.runId);
-            }
-            await recoverOrphanedHook();
-          }
-        }
-      }
-
-      // Handle hook_disposed event: delete hook entity atomically.
-      // Uses DELETE ... RETURNING so only one concurrent caller succeeds;
-      // if no rows are returned, the hook was already disposed.
-      if (data.eventType === 'hook_disposed' && data.correlationId) {
-        const [deleted] = await drizzle
-          .delete(Schema.hooks)
-          .where(eq(Schema.hooks.hookId, data.correlationId))
-          .returning({ hookId: Schema.hooks.hookId });
-        if (!deleted) {
-          throw new EntityConflictError(`Hook "${data.correlationId}" already disposed`);
-        }
-      }
-
-      if (!value) {
-        // Guard pass 2 of 2, plus the marker advance for externally-originated
-        // events. Both contend on the run row, so check and write are atomic.
-        try {
-          value = await drizzle.transaction(async (tx) => {
-            const advancesStateMarker = await lockRunState(
-              tx,
-              effectiveRunId,
-              data.eventType,
-              params?.stateUpdatedAt,
-            );
-
-            const [inserted] = await tx
-              .insert(events)
-              .values({
-                runId: effectiveRunId,
-                eventId: getEventId(),
-                correlationId: data.correlationId,
-                eventType: data.eventType,
-                eventData: storedEventData,
-                occurredAt: params?.occurredAt,
-                specVersion: effectiveSpecVersion,
-              })
-              .returning({ createdAt: events.createdAt, occurredAt: events.occurredAt });
-
-            if (advancesStateMarker) {
-              await advanceStateMarker(tx, effectiveRunId, getEventId());
-            }
-
-            return inserted;
+            return { eventValue, stepValue };
           });
-        } catch (err) {
-          // Translate a unique violation on the entity-creation index into
-          // EntityConflictError so the runtime's dedup path handles a redelivered
-          // create. Gated on the constraint name so other 23505s propagate raw.
-          const isEntityCreatingEvent =
-            data.eventType === 'step_created' ||
-            data.eventType === 'hook_created' ||
-            data.eventType === 'wait_created';
-          const pgErr = (err as { code?: string }).code
-            ? (err as { code?: string; constraint_name?: string })
-            : ((err as { cause?: { code?: string; constraint_name?: string } }).cause ?? {});
-          const pgConstraint =
-            (pgErr as { constraint_name?: string; constraint?: string }).constraint_name ??
-            (pgErr as { constraint?: string }).constraint;
-          if (
-            isEntityCreatingEvent &&
-            pgErr.code === '23505' &&
-            pgConstraint === 'workflow_events_entity_creation_unique'
-          ) {
-            throw new EntityConflictError(
-              `${data.eventType} for correlationId "${data.correlationId}" already exists in run "${effectiveRunId}"`,
-            );
-          }
-          throw err;
+          step = created.stepValue;
+          inserted = created.eventValue;
+        } else {
+          inserted = await appendEvent({
+            runId: effectiveRunId,
+            eventId: await getEventId(),
+            correlationId: data.correlationId,
+            eventType: data.eventType,
+            eventData: storedEventData,
+            occurredAt: params?.occurredAt,
+            specVersion: effectiveSpecVersion,
+          });
+        }
+        if (inserted) {
+          eventId = inserted.eventId;
+          value = compact(inserted);
         }
       }
-      if (!value) {
-        throw new EntityConflictError(`Event ${getEventId()} could not be created`);
+    } catch (error: unknown) {
+      // Translate the unique violation on the correlated-event functional
+      // index into EntityConflictError, the dedup signal the runtime's
+      // catch path expects. Gated on the index name so other duplicate-key
+      // violations still propagate raw.
+      const isDeduplicatedCorrelatedEvent =
+        isChildEntityCreationEventType(data.eventType) ||
+        (data.eventType === 'attr_set' && data.eventData.writer.type === 'workflow');
+      if (
+        isDeduplicatedCorrelatedEvent &&
+        pgErrorOf(error).code === '23505' &&
+        pgConstraintOf(error) === 'workflow_events_entity_creation_unique'
+      ) {
+        throw new EntityConflictError(
+          `${data.eventType} for correlationId "${data.correlationId}" already exists in run "${effectiveRunId}"`,
+        );
       }
-      const result = { ...data, ...compact(value), runId: effectiveRunId, eventId: getEventId() };
-      if (data.eventType === 'run_started') {
-        delete (result as any).eventData;
-      }
-      const parsed = EventSchema.parse(result);
-      const resolveData = params?.resolveData ?? 'all';
+      throw error;
+    }
 
-      // Preload all events for run_started to reduce TTFB
-      let allEvents: Event[] | undefined;
-      if (data.eventType === 'run_started' && run) {
-        const eventRows = await drizzle
-          .select()
-          .from(events)
-          .where(eq(events.runId, effectiveRunId))
-          .orderBy(events.eventId);
-        allEvents = eventRows.map((e) => {
-          e.eventData ||= e.eventDataJson;
-          const p = EventSchema.parse(compact(e));
-          return stripEventDataRefs(p, resolveData);
+    if (!value || !eventId) {
+      throw new EntityConflictError(
+        `${data.eventType} for run "${effectiveRunId}" could not be created`,
+      );
+    }
+
+    const result = {
+      eventType,
+      correlationId: data.correlationId,
+      specVersion: effectiveSpecVersion,
+      ...value,
+      runId: effectiveRunId,
+      eventId,
+      eventData: storedEventData,
+      ...(resumeId !== undefined && { resumeId }),
+    };
+    const parsed = committedResume ?? EventSchema.parse(result);
+
+    // The skipped-slot report and the inline delta share events/cursor/
+    // hasMore. The delta wins: the skipped slots all sit above the cursor,
+    // so it is a strict superset and the only one that advances cursor.
+    let eventPage: { data: Event[]; cursor: string | null; hasMore: boolean } | undefined;
+    if (params?.eventCount !== undefined && typeof params.sinceCursor !== 'string') {
+      const report = await reportSkippedSlots(
+        db,
+        effectiveRunId,
+        parsed.eventId,
+        params.eventCount,
+        resolveData,
+      );
+      if (report) {
+        eventPage = {
+          data: report.events,
+          // A lower bound on the skipped span, not a page read to its end.
+          cursor: null,
+          hasMore: report.hasMore,
+        };
+      }
+    }
+
+    // Preload all events for run_started to reduce TTFB (skippable).
+    if (data.eventType === 'run_started' && run && !params?.skipPreload) {
+      const eventRows = await db
+        .select()
+        .from(events)
+        .where(eq(events.runId, effectiveRunId))
+        .orderBy(events.eventId);
+      const preload = await parseStoredEvents(db, eventRows, resolveData);
+      eventPage = { data: preload, cursor: preload.at(-1)?.eventId ?? null, hasMore: false };
+    }
+
+    // Inline delta: the page events.list({ cursor: sinceCursor }) would
+    // return right now, saving the caller the round-trip.
+    if (typeof params?.sinceCursor === 'string') {
+      eventPage = await readEventsAfterCursor(
+        effectiveRunId,
+        params.sinceCursor,
+        resolveData,
+        db,
+      ).then((delta) => ({ data: delta.events, cursor: delta.cursor, hasMore: delta.hasMore }));
+    }
+
+    const eventResult: EventResult = {
+      event: resolveEventData(parsed, resolveData),
+      run,
+      step,
+      hook,
+      wait,
+      ...(stepCreatedLazily ? { stepCreated: true as const } : {}),
+      ...(data.eventType === 'run_started' && run ? { maxEvents } : {}),
+    };
+    if (!eventPage) {
+      return eventResult;
+    }
+    return {
+      ...eventResult,
+      events: eventPage.data,
+      cursor: eventPage.cursor,
+      hasMore: eventPage.hasMore,
+    };
+  };
+
+  /** One `events.list` page strictly after `cursor`, for sinceCursor deltas. */
+  async function readSnapshot(
+    db: DrizzleOrTx,
+    runId: string,
+  ): Promise<EventLogSnapshot | undefined> {
+    const { eventSlots, inBandFences } = Schema;
+    const latest = db
+      .select({ eventId: events.eventId })
+      .from(events)
+      .where(eq(events.runId, runId))
+      .orderBy(desc(events.eventId))
+      .limit(1);
+    const [row] = await db
+      .select({ eventId: sql<string | null>`(${latest})`, seqInBand: inBandFences.seqInBand })
+      .from(eventSlots)
+      .leftJoin(inBandFences, eq(inBandFences.runId, eventSlots.runId))
+      .where(eq(eventSlots.runId, runId));
+    if (!row) return undefined;
+    const seq = row.eventId === null ? null : eventIdToSlot(row.eventId);
+    if (seq === null) throw new Error(`Missing slot-numbered event for run "${runId}"`);
+    return { seq, seqInBand: row.seqInBand ?? IN_BAND_SEQ_AT_RUN_CREATION };
+  }
+
+  async function lockFence(tx: Transaction, runId: string, expected: number) {
+    const fences = Schema.inBandFences;
+    // The fence precedes entity locks. Out-of-band writes never take it.
+    await tx
+      .insert(fences)
+      .values({ runId, seqInBand: IN_BAND_SEQ_AT_RUN_CREATION })
+      .onConflictDoNothing({ target: fences.runId });
+    const [row] = await tx
+      .select({ seqInBand: fences.seqInBand })
+      .from(fences)
+      .where(eq(fences.runId, runId))
+      .for('update');
+    if (!row) throw new Error(`Missing fence for run "${runId}"`);
+    const snapshot = await readSnapshot(tx, runId);
+    if (row.seqInBand !== expected) {
+      throw new InBandSupersededError(
+        `The in-band writer for run "${runId}" was superseded`,
+        snapshot,
+      );
+    }
+    return snapshot;
+  }
+
+  const create = async (
+    runId: string | null,
+    data: RunCreatedEventRequest | CreateEventRequest,
+    params?: CreateEventParams,
+  ): Promise<EventResult> => {
+    if (String(data.eventType) === 'rate_failed') {
+      throw new WorkflowWorldError('Only the World can write rate_failed', { status: 400 });
+    }
+    if (!params?.inBand || data.eventType === 'run_created')
+      return createInternal(runId, data, params);
+    const expected = params.expectedSeqInBand;
+    if (!runId || expected === undefined || !Number.isSafeInteger(expected) || expected < 0) {
+      throw new WorkflowWorldError(
+        'In-band writes require a run and a nonnegative expected sequence',
+        {
+          status: 400,
+        },
+      );
+    }
+
+    // Keep the admission decision durable even when the queued start is refused.
+    if (
+      data.eventType === 'run_started' &&
+      data.eventData?.startHook &&
+      expected === IN_BAND_SEQ_AT_RUN_CREATION &&
+      !(await fetchRun(drizzle, runId))
+    ) {
+      const start = data.eventData;
+      if (!start.deploymentId || !start.workflowName || start.input === undefined) {
+        throw new WorkflowWorldError('Start Hook admission requires complete run input', {
+          status: 400,
+          code: START_HOOK_ADMISSION_REJECTED_CODE,
+          reason: 'invalid',
         });
       }
+      await createInternal(runId, {
+        eventType: 'run_created',
+        specVersion: data.specVersion,
+        eventData: {
+          ...start,
+          deploymentId: start.deploymentId,
+          workflowName: start.workflowName,
+          input: start.input,
+        },
+      });
+    }
 
-      return {
-        event: stripEventDataRefs(parsed, resolveData),
-        run,
-        step,
-        hook,
-        events: allEvents,
-        ...(run ? { maxEvents } : {}),
-      };
+    const fences = Schema.inBandFences;
+    let purge = false;
+    const result = await drizzle.transaction(async (tx) => {
+      const snapshot = await lockFence(tx, runId, expected);
+      if (!snapshot && data.eventType !== 'run_started') throw new WorkflowRunNotFoundError(runId);
+      const state = { tx, allocated: 0, purge: false };
+      const response = await createInternal(runId, data, params, state);
+      purge = state.purge;
+      if (state.allocated > 0) {
+        await tx
+          .update(fences)
+          .set({ seqInBand: expected + state.allocated })
+          .where(eq(fences.runId, runId));
+      }
+      return { ...response, allocated: state.allocated };
+    }, SLOT_INSERT_TRANSACTION);
+    if (purge) await purgeFinishedRun(drizzle, runId);
+    return result;
+  };
+
+  const createBatch: NonNullable<Storage['events']['createBatch']> = async (
+    runId,
+    requests,
+    params,
+  ) => {
+    const expected = params?.expectedSeqInBand;
+    const eventCount = params?.eventCount;
+    if (
+      params?.inBand &&
+      (expected === undefined ||
+        !Number.isSafeInteger(expected) ||
+        expected < 0 ||
+        eventCount === undefined ||
+        !Number.isSafeInteger(eventCount) ||
+        eventCount < 0)
+    ) {
+      throw new WorkflowWorldError(
+        'An in-band batch requires the expected sequence and event count',
+        { status: 400 },
+      );
+    }
+    if (requests.length > 100)
+      throw new WorkflowWorldError('Event batches support up to 100 items', { status: 400 });
+    const groups: BatchEventRequest[][] = [];
+    const seen = new Set<string>();
+    let startedRates = false;
+    for (const request of requests) {
+      const { event } = request;
+      if (
+        !CreateEventSchema.safeParse(event).success ||
+        [
+          'run_created',
+          'run_started',
+          'run_cancelled',
+          'hook_created',
+          'hook_disposed',
+          'attr_set',
+        ].includes(event.eventType)
+      ) {
+        throw new WorkflowWorldError(`Unsupported batch event "${event.eventType}"`, {
+          status: 400,
+        });
+      }
+      if (
+        !params?.inBand &&
+        event.eventType === 'step_started' &&
+        event.eventData?.input !== undefined
+      ) {
+        throw new WorkflowWorldError('A batch step start cannot carry step input', { status: 400 });
+      }
+      const isRate = event.eventType === 'rate_created' || event.eventType === 'rate_acquired';
+      if (startedRates && !isRate)
+        throw new WorkflowWorldError('Rate events must end the batch', { status: 400 });
+      startedRates ||= isRate;
+
+      const key = event.correlationId ?? '';
+      if (seen.has(key)) {
+        const prior = groups.at(-1);
+        const first = prior?.[0].event;
+        if (
+          prior?.length === 1 &&
+          first?.eventType === 'step_created' &&
+          event.eventType === 'step_started' &&
+          first.correlationId === event.correlationId
+        ) {
+          if (event.eventData?.input !== undefined) {
+            throw new WorkflowWorldError('A paired step start cannot carry step input', {
+              status: 400,
+            });
+          }
+          prior.push(request);
+          continue;
+        }
+        if (!params?.inBand) {
+          throw new WorkflowWorldError('A batch cannot update one entity twice', { status: 400 });
+        }
+      }
+      seen.add(key);
+      groups.push([request]);
+    }
+
+    let purge = false;
+    const result = await drizzle.transaction(async (tx) => {
+      if (params?.inBand && expected !== undefined) await lockFence(tx, runId, expected);
+      const [run] = await tx
+        .select({ runId: Schema.runs.runId })
+        .from(Schema.runs)
+        .where(eq(Schema.runs.runId, runId))
+        .for('update');
+      if (!run) throw new WorkflowRunNotFoundError(runId);
+      await lockSlotMarker(tx, runId);
+      const results: BatchEventItemResult[] = [];
+      let allocated = 0;
+      const refused = new Set<string>();
+      for (const group of groups) {
+        const key = group[0].event.correlationId ?? '';
+        if (refused.has(key)) {
+          for (const _ of group) {
+            results.push({
+              status: 409,
+              error: 'batch-earlier-position-failed',
+              message: 'An earlier write for this entity was refused',
+            });
+          }
+          continue;
+        }
+        try {
+          const committed = await tx.transaction(async (savepoint) => {
+            const state = { tx: savepoint, allocated: 0, purge: false };
+            const entries: BatchEventItemResult[] = [];
+            for (const { event, occurredAt, stepCreatedAt, computeInstanceId } of group) {
+              const response = await createInternal(
+                runId,
+                event,
+                {
+                  resolveData: params?.resolveData,
+                  inBand: params?.inBand,
+                  requestId: params?.requestId,
+                  occurredAt,
+                  stepCreatedAt,
+                  computeInstanceId,
+                },
+                state,
+              );
+              if (!response.event) throw new EntityConflictError('Batch event did not append');
+              entries.push({
+                status: 200,
+                event: response.event,
+                step: response.step,
+                run: response.run,
+                wait: response.wait,
+              });
+            }
+            return { entries, allocated: state.allocated, purge: state.purge };
+          });
+          results.push(...committed.entries);
+          allocated += committed.allocated;
+          purge ||= committed.purge;
+        } catch (error: unknown) {
+          if (!(error instanceof Error)) throw error;
+          const defaults: Readonly<Record<string, number>> = {
+            AttributeValidationError: 400,
+            EntityConflictError: 409,
+            HookNotFoundError: 404,
+            RunNotSupportedError: 400,
+            TooEarlyError: 425,
+            WorkflowRunNotFoundError: 404,
+          };
+          const worldError = WorkflowWorldError.is(error) ? error : undefined;
+          const status = worldError?.status ?? defaults[error.name];
+          if (status === undefined || status >= 500) throw error;
+          refused.add(key);
+          const code =
+            worldError?.code ?? (error.name === 'EntityConflictError' ? 'conflict' : error.name);
+          for (const _ of group) results.push({ status, message: error.message, error: code });
+        }
+      }
+      if (params?.inBand && expected !== undefined && allocated > 0) {
+        const fences = Schema.inBandFences;
+        await tx
+          .update(fences)
+          .set({ seqInBand: expected + allocated })
+          .where(eq(fences.runId, runId));
+      }
+      const first = results.find(({ event }) => event)?.event;
+      const report =
+        params?.inBand && eventCount !== undefined && first
+          ? await reportSkippedSlots(
+              tx,
+              runId,
+              first.eventId,
+              eventCount,
+              params.resolveData ?? 'all',
+            )
+          : undefined;
+      return { results, allocated, ...report };
+    }, SLOT_INSERT_TRANSACTION);
+    if (purge) await purgeFinishedRun(drizzle, runId);
+    return result;
+  };
+
+  async function readEventsAfterCursor(
+    runId: string,
+    cursor: string,
+    resolveData: EventsResolveData,
+    db: DrizzleOrTx = drizzle,
+  ): Promise<{ events: Event[]; cursor: string | null; hasMore: boolean }> {
+    const limit = 100;
+    const rows = await db
+      .select()
+      .from(events)
+      .where(and(eq(events.runId, runId), gt(events.eventId, cursor)))
+      .orderBy(events.eventId)
+      .limit(limit + 1);
+    const page = rows.slice(0, limit);
+    const data = await parseStoredEvents(db, page, resolveData);
+    return { events: data, cursor: data.at(-1)?.eventId ?? null, hasMore: rows.length > limit };
+  }
+
+  return {
+    create: create as Storage['events']['create'],
+    createBatch,
+    subscribe(runId, afterSlot, onEvent, options) {
+      let active = true;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let slot = afterSlot;
+
+      function unsubscribe() {
+        active = false;
+        clearTimeout(timer);
+      }
+
+      async function read() {
+        try {
+          let hasMore: boolean;
+          do {
+            const cursor = slot === 0 ? '' : slotToEventId(slot);
+            const page = await readEventsAfterCursor(runId, cursor, 'all');
+            for (const event of page.events) {
+              if (!active) return;
+              if (eventIdToSlot(event.eventId) !== slot + 1) {
+                throw new Error(`Nonconsecutive slot in event subscription for run "${runId}"`);
+              }
+              slot++;
+              onEvent(event);
+            }
+            hasMore = page.hasMore;
+          } while (active && hasMore);
+          if (active) {
+            timer = setTimeout(() => void read(), 150);
+            timer.unref();
+          }
+        } catch (error) {
+          if (!active) return;
+          unsubscribe();
+          options?.onError?.(error);
+        }
+      }
+
+      // Read committed slots to include writers in other processes.
+      queueMicrotask(() => {
+        if (active) void read();
+      });
+      return unsubscribe;
     },
     async get(runId, eventId, params) {
       const [value] = await drizzle
@@ -1339,41 +2872,50 @@ export function createEventsStorage(
           status: 404,
         });
       }
-      value.eventData ||= value.eventDataJson;
-      const parsed = EventSchema.parse(compact(value));
-      const resolveData = params?.resolveData ?? 'all';
-      return stripEventDataRefs(parsed, resolveData);
+      const [event] = await parseStoredEvents(drizzle, [value], params?.resolveData ?? 'all');
+      return event!;
     },
-    async list(params: ListEventsParams): Promise<PaginatedResponse<Event>> {
-      const limit = params?.pagination?.limit ?? 100;
-      const sortOrder = params.pagination?.sortOrder || 'asc';
+    async list(params: ListEventsParams): Promise<EventListResponse> {
+      // No explicit limit means "every remaining event": page internally so
+      // a full-log read is not truncated at one page.
+      const limit = params.pagination?.limit;
+      const sortOrder = params.pagination?.sortOrder ?? 'asc';
       const order =
         sortOrder === 'desc'
           ? { by: desc(events.eventId), compare: lt }
           : { by: events.eventId, compare: gt };
-      const all = await drizzle
-        .select()
-        .from(events)
-        .where(
-          and(
-            eq(events.runId, params.runId),
-            map(params.pagination?.cursor, (c) => order.compare(events.eventId, c)),
-          ),
-        )
-        .orderBy(order.by)
-        .limit(limit + 1);
-
-      const values = all.slice(0, limit);
-
-      const resolveData = params?.resolveData ?? 'all';
+      const resolveData = params.resolveData ?? 'all';
+      params.signal?.throwIfAborted();
+      const snapshot = await readSnapshot(drizzle, params.runId);
+      const data: Event[] = [];
+      let cursor = params.pagination?.cursor;
+      let hasMore = false;
+      do {
+        params.signal?.throwIfAborted();
+        const pageLimit = limit ?? 500;
+        const rows = await drizzle
+          .select()
+          .from(events)
+          .where(
+            and(
+              eq(events.runId, params.runId),
+              map(cursor, (c: string) => order.compare(events.eventId, c)),
+            ),
+          )
+          .orderBy(order.by)
+          .limit(pageLimit + 1);
+        const page = rows.slice(0, pageLimit);
+        data.push(...(await parseStoredEvents(drizzle, page, resolveData)));
+        cursor = page.at(-1)?.eventId;
+        hasMore = rows.length > pageLimit;
+      } while (limit === undefined && hasMore);
+      params.signal?.throwIfAborted();
       return {
-        data: values.map((v) => {
-          v.eventData ||= v.eventDataJson;
-          const parsed = EventSchema.parse(compact(v));
-          return stripEventDataRefs(parsed, resolveData);
-        }),
-        cursor: values.at(-1)?.eventId ?? null,
-        hasMore: all.length > limit,
+        data,
+        cursor: data.at(-1)?.eventId ?? null,
+        hasMore,
+        maxEvents,
+        ...(snapshot ? { snapshot } : {}),
       };
     },
     async listByCorrelationId(params) {
@@ -1383,19 +2925,17 @@ export function createEventsStorage(
         sortOrder === 'desc'
           ? { by: desc(events.eventId), compare: lt }
           : { by: events.eventId, compare: gt };
-      // A correlation id is only unique within its run, so an unscoped lookup
-      // can return another run's events. Scope to the run when the caller
-      // supplies one; older callers omit it and keep the previous behavior.
-      // The predicate lives in the WHERE clause so it applies before the
-      // limit + 1 window, otherwise the cursor and hasMore would be wrong.
       const all = await drizzle
         .select()
         .from(events)
         .where(
           and(
             eq(events.correlationId, params.correlationId),
-            params.runId !== undefined ? eq(events.runId, params.runId) : undefined,
-            map(params.pagination?.cursor, (c) => order.compare(events.eventId, c)),
+            // A correlation id names a step, hook or wait within its run,
+            // not across runs; scoping is also what makes the event-id
+            // cursor unambiguous, since (run_id, id) is the primary key.
+            eq(events.runId, params.runId),
+            map(params.pagination?.cursor, (c: string) => order.compare(events.eventId, c)),
           ),
         )
         .orderBy(order.by)
@@ -1405,11 +2945,7 @@ export function createEventsStorage(
 
       const resolveData = params?.resolveData ?? 'all';
       return {
-        data: values.map((v) => {
-          v.eventData ||= v.eventDataJson;
-          const parsed = EventSchema.parse(compact(v));
-          return stripEventDataRefs(parsed, resolveData);
-        }),
+        data: await parseStoredEvents(drizzle, values, resolveData),
         cursor: values.at(-1)?.eventId ?? null,
         hasMore: all.length > limit,
       };
@@ -1418,22 +2954,32 @@ export function createEventsStorage(
 }
 
 export function createHooksStorage(drizzle: Drizzle): Storage['hooks'] {
-  const { hooks } = Schema;
+  const { hooks, runs } = Schema;
+  const ownerIsTerminal = drizzle
+    .select({ runId: runs.runId })
+    .from(runs)
+    .where(
+      and(eq(runs.runId, hooks.runId), inArray(runs.status, [...TERMINAL_WORKFLOW_RUN_STATUSES])),
+    );
+  const available = or(gt(hooks.tokenRetentionUntil, sql`NOW()`), notExists(ownerIsTerminal));
   const getByToken = drizzle
     .select()
     .from(hooks)
-    .where(eq(hooks.token, sql.placeholder('token')))
+    .where(and(eq(hooks.token, sql.placeholder('token')), available))
     .limit(1)
     .prepare('workflow_hooks_get_by_token');
 
   return {
     async get(hookId, params) {
-      const [value] = await drizzle.select().from(hooks).where(eq(hooks.hookId, hookId)).limit(1);
+      const [value] = await drizzle
+        .select()
+        .from(hooks)
+        .where(and(eq(hooks.hookId, hookId), available))
+        .limit(1);
       if (!value) {
-        throw new WorkflowWorldError(`Hook not found: ${hookId}`, { status: 404 });
+        throw new HookNotFoundError(hookId);
       }
-      value.metadata ||= value.metadataJson;
-      const parsed = HookSchema.parse(compact(value));
+      const parsed = rowToHook(value);
       const resolveData = params?.resolveData ?? 'all';
       return filterHookData(parsed, resolveData);
     },
@@ -1442,8 +2988,7 @@ export function createHooksStorage(drizzle: Drizzle): Storage['hooks'] {
       if (!value) {
         throw new HookNotFoundError(token);
       }
-      value.metadata ||= value.metadataJson;
-      const parsed = HookSchema.parse(compact(value));
+      const parsed = rowToHook(value);
       const resolveData = params?.resolveData ?? 'all';
       return filterHookData(parsed, resolveData);
     },
@@ -1455,6 +3000,7 @@ export function createHooksStorage(drizzle: Drizzle): Storage['hooks'] {
         .from(hooks)
         .where(
           and(
+            available,
             map(params.runId, (id) => eq(hooks.runId, id)),
             map(fromCursor, (c) => lt(hooks.hookId, c)),
           ),
@@ -1466,11 +3012,7 @@ export function createHooksStorage(drizzle: Drizzle): Storage['hooks'] {
 
       const resolveData = params?.resolveData ?? 'all';
       return {
-        data: values.map((v) => {
-          v.metadata ||= v.metadataJson;
-          const parsed = HookSchema.parse(compact(v));
-          return filterHookData(parsed, resolveData);
-        }),
+        data: values.map((v) => filterHookData(rowToHook(v), resolveData)),
         cursor: values.at(-1)?.hookId ?? null,
         hasMore,
       };
@@ -1483,22 +3025,18 @@ export function createStepsStorage(drizzle: Drizzle): Storage['steps'] {
 
   return {
     get: (async (runId, stepId, params) => {
-      // If runId is not provided, query only by stepId
-      const whereClause = runId
-        ? and(eq(steps.stepId, stepId), eq(steps.runId, runId))
-        : eq(steps.stepId, stepId);
-
-      const [value] = await drizzle.select().from(steps).where(whereClause).limit(1);
+      const [value] = await drizzle
+        .select()
+        .from(steps)
+        .where(and(eq(steps.runId, runId), eq(steps.stepId, stepId)))
+        .limit(1);
 
       if (!value) {
         throw new WorkflowWorldError(`Step not found: ${stepId}`, {
           status: 404,
         });
       }
-      applyCborFallbackStep(value);
-      value.error = parseErrorJson(value.error);
-      const deserialized = deserializeStepError(compact(value));
-      const parsed = StepSchema.parse(deserialized);
+      const parsed = rowToStep(value);
       const resolveData = params?.resolveData ?? 'all';
       return filterStepData(parsed, resolveData);
     }) as Storage['steps']['get'],
@@ -1522,13 +3060,7 @@ export function createStepsStorage(drizzle: Drizzle): Storage['steps'] {
 
       const resolveData = params?.resolveData ?? 'all';
       return {
-        data: values.map((v) => {
-          applyCborFallbackStep(v);
-          v.error = parseErrorJson(v.error);
-          const deserialized = deserializeStepError(compact(v));
-          const parsed = StepSchema.parse(deserialized);
-          return filterStepData(parsed, resolveData);
-        }),
+        data: values.map((v) => filterStepData(rowToStep(v), resolveData)),
         hasMore,
         cursor: values.at(-1)?.stepId ?? null,
       };
@@ -1559,7 +3091,7 @@ function filterRunData(
   resolveData: ResolveData,
 ): WorkflowRun | WorkflowRunWithoutData {
   if (resolveData === 'none') {
-    const { input: _, output: __, ...rest } = run;
+    const { input: _, output: __, dynamicWorkflowCode: _code, ...rest } = run;
 
     return { input: undefined, output: undefined, ...rest };
   }

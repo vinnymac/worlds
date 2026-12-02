@@ -1,23 +1,33 @@
 import type { Storage, World } from '@workflow/world';
-import { SPEC_VERSION_CURRENT } from '@workflow/world';
+import { capabilities } from './capabilities.js';
+import { mintedSpecVersion } from '@workflow/world';
 import { Redis } from 'ioredis';
 import type { RedisWorldConfig } from './config.js';
+import { createEventFeed, type EventFeed } from './event-feed.js';
 import { createQueue, type QueueStats } from './queue.js';
 import {
   createEventsStorage,
   createHooksStorage,
   createRunsStorage,
+  createSnapshotsStorage,
   createStepsStorage,
 } from './storage.js';
 import { createStreamer, type StreamStats } from './streamer.js';
 
-function createStorage(redis: Redis, keyPrefix: string, maxEventsPerRun?: number): Storage {
-  const config = { redis, keyPrefix, maxEventsPerRun };
+function createStorage(
+  redis: Redis,
+  keyPrefix: string,
+  specVersion: number,
+  maxEventsPerRun: number | undefined,
+  feed: EventFeed,
+): Storage {
+  const config = { redis, keyPrefix, maxEventsPerRun, specVersion, feed };
   return {
     runs: createRunsStorage(config),
     events: createEventsStorage(config),
     hooks: createHooksStorage(config),
     steps: createStepsStorage(config),
+    experimental_snapshots: createSnapshotsStorage(config),
   };
 }
 
@@ -51,9 +61,11 @@ export function createWorld(
       ? new Redis(config.redis, { enableAutoPipelining: autoPipelining })
       : new Redis({ enableAutoPipelining: autoPipelining, ...config.redis });
 
+  const specVersion = mintedSpecVersion(process.env, capabilities);
   const keyPrefix = config.keyPrefix || 'workflow:';
 
-  const storage = createStorage(redis, keyPrefix, config.maxEventsPerRun);
+  const feed = createEventFeed(redis);
+  const storage = createStorage(redis, keyPrefix, specVersion, config.maxEventsPerRun, feed);
   const streamer = createStreamer({ redis, keyPrefix });
 
   const queue = createQueue(redis, config);
@@ -62,18 +74,17 @@ export function createWorld(
     ...storage,
     ...streamer,
     ...queue,
-    // Declaring the current spec version enables resilient start: core
-    // includes runInput on the first queue delivery, and run_started
-    // bootstraps the run when it wins the race against run_created. The
-    // queue transport is binary-safe (Uint8Array round-trips), which this
-    // spec version requires.
-    specVersion: SPEC_VERSION_CURRENT,
+    // Event ids are slot-numbered and allocated at the commit inside the Lua
+    // scripts, so no position is ever abandoned and no noop sealing is needed.
+    specVersion,
+    capabilities,
     async start() {
       await queue.start();
     },
     async close() {
       await queue.stop();
       await streamer.closeStreamer();
+      await feed.close();
       try {
         await redis.quit();
       } catch {

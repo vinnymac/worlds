@@ -8,7 +8,10 @@
 // production code calls through.
 declare namespace Cloudflare {
   interface Env {
-    WORKFLOW_DB: import('../src/storage.js').WorkflowRunDONamespace;
+    WORKFLOW_DB: import('../src/storage.js').WorkflowRunDONamespace &
+      import('../src/queue.js').InflightClaimNamespace;
+    WORKFLOW_INDEX: import('../src/storage.js').CloudflareStorageConfig['env']['WORKFLOW_INDEX'];
+    WORKFLOW_QUEUE: import('../src/queue.js').CloudflareQueueConfig['env']['WORKFLOW_QUEUE'];
     WORKFLOW_STREAMS: import('../src/streamer.js').StreamDONamespace;
   }
 }

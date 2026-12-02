@@ -81,7 +81,7 @@ function fakeJetStream(options: FakeOptions = {}) {
   });
   const pending = options.messages ? [...options.messages] : [];
   const next = vi.fn(async (stream: string) => {
-    if (!stream.endsWith('steps')) return await new Promise<JsMsg>(() => {});
+    if (!stream.endsWith('flows')) return await new Promise<JsMsg>(() => {});
     const pull = pending.shift();
     if (pull instanceof Error) throw pull;
     if (typeof pull === 'function') return await pull();
@@ -95,18 +95,18 @@ function fakeJetStream(options: FakeOptions = {}) {
     jetstreamManager: async () => jsm,
     consumers: { get: async (stream: string) => ({ next: () => next(stream) }) },
   };
-  /** Calls a mock received for the steps stream, the only one given messages. */
-  const forSteps = (mock: { mock: { calls: [string, ...unknown[]][] } }) =>
-    mock.mock.calls.filter(([stream]) => stream.endsWith('steps')).length;
+  /** Calls a mock received for the flow stream. */
+  const forFlows = (mock: { mock: { calls: [string, ...unknown[]][] } }) =>
+    mock.mock.calls.filter(([stream]) => stream.endsWith('flows')).length;
   return {
     add,
     update,
     next,
     server,
     consumerInfo,
-    stepAdds: () => forSteps(add),
-    stepPulls: () => forSteps(next),
-    stepInfos: () => forSteps(consumerInfo),
+    flowAdds: () => forFlows(add),
+    flowPulls: () => forFlows(next),
+    flowInfos: () => forFlows(consumerInfo),
     getJetStream: async () => client as unknown as JetStreamClient,
   };
 }
@@ -132,9 +132,10 @@ function fakeMsg(messageId: string, seq = 1) {
   const nak = vi.fn();
   const msg = {
     data: new TextEncoder().encode(
-      stringify({ messageId, queueName: '__wkf_step_demo', message: { runId: messageId } }),
+      stringify({ messageId, queueName: '__wkf_workflow_demo', message: { runId: messageId } }),
     ),
     info: { deliveryCount: 1, streamSequence: seq },
+    time: new Date(),
     working,
     ack,
     nak,
@@ -224,7 +225,7 @@ describe('createQueue ackWaitMs', () => {
   ])('creates consumers with ack_wait $nanos', async ({ ackWaitMs, nanos }) => {
     const { add, update, getJetStream } = fakeJetStream();
     await startQueue(getJetStream, { ...baseConfig, ackWaitMs });
-    await vi.waitFor(() => expect(add).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(add).toHaveBeenCalledTimes(1));
     for (const [, cfg] of add.mock.calls) expect(cfg.ack_wait).toBe(nanos);
     expect(update).not.toHaveBeenCalled();
   });
@@ -233,7 +234,7 @@ describe('createQueue ackWaitMs', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { update, getJetStream } = fakeJetStream({ existing: true, existingAckWait: 30e9 });
     await startQueue(getJetStream, { ...baseConfig, ackWaitMs: 120_000 });
-    await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(1));
     for (const [, , cfg] of update.mock.calls) expect(cfg.ack_wait).toBe(120_000_000_000);
     // The warning names both the value it replaces and the one it writes.
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('ack_wait is 30000000000ns'));
@@ -248,7 +249,7 @@ describe('createQueue ackWaitMs', () => {
       existingMaxDeliver: MAX_DELIVER,
     });
     await startQueue(getJetStream, { ...baseConfig, ackWaitMs: 120_000 });
-    await until(() => next.mock.calls.length === 2);
+    await until(() => next.mock.calls.length === 1);
     expect(update).not.toHaveBeenCalled();
     expect(warn).not.toHaveBeenCalled();
   });
@@ -260,11 +261,11 @@ describe('createQueue ackWaitMs', () => {
       existingAckWait: 30e9,
     });
     await startQueue(getJetStream, { ...baseConfig, queueConcurrency: 5, ackWaitMs: 120_000 });
-    await until(() => next.mock.calls.length === 10);
-    // Two streams: one add, one update and one warning each, not one per worker.
-    expect(add).toHaveBeenCalledTimes(2);
-    expect(update).toHaveBeenCalledTimes(2);
-    expect(warn).toHaveBeenCalledTimes(2);
+    await until(() => next.mock.calls.length === 5);
+    // All workers share one durable and reconcile its configuration once.
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledTimes(1);
   });
 
   test('leaves an existing ack_wait alone when ackWaitMs is unset', async () => {
@@ -274,7 +275,7 @@ describe('createQueue ackWaitMs', () => {
       existingMaxDeliver: MAX_DELIVER,
     });
     await startQueue(getJetStream);
-    await until(() => next.mock.calls.length === 2);
+    await until(() => next.mock.calls.length === 1);
     expect(update).not.toHaveBeenCalled();
   });
 
@@ -285,7 +286,7 @@ describe('createQueue ackWaitMs', () => {
       existingMaxDeliver: 3,
     });
     await startQueue(getJetStream);
-    await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(1));
     for (const [, , cfg] of update.mock.calls) {
       expect(cfg.max_deliver).toBe(MAX_DELIVER);
       expect(cfg.ack_wait).toBeUndefined();
@@ -332,7 +333,7 @@ describe('createQueue ackWaitMs', () => {
     const responses = stubFetch();
     const { msg, working } = fakeMsg('msg_1');
     // 90 days: a third of it overflows setTimeout, which would then fire after 1ms.
-    const { getJetStream, stepAdds } = fakeJetStream({
+    const { getJetStream, flowAdds } = fakeJetStream({
       messages: [msg],
       serverAckWait: 90 * 86_400e9,
     });
@@ -345,7 +346,7 @@ describe('createQueue ackWaitMs', () => {
     expect(working).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
     expect(working).toHaveBeenCalledTimes(1);
-    expect(stepAdds()).toBe(1);
+    expect(flowAdds()).toBe(1);
     expect(error).not.toHaveBeenCalled();
     responses[0]?.(Response.json({ ok: true }));
   });
@@ -394,8 +395,8 @@ describe('createQueue ackWaitMs', () => {
     await until(() => first.ack.mock.calls.length > 0 && responses.length === 2);
     // A pull that worked starts the next outage's backoff from the bottom.
     expect(backoffs.delays).toEqual([200, 400, 200]);
-    // Two streams, one consumer each: no restart re-ran the setup.
-    expect(add).toHaveBeenCalledTimes(2);
+    // Retrying the pull reused the existing consumer.
+    expect(add).toHaveBeenCalledTimes(1);
     responses[1]?.(Response.json({ ok: true }));
     await until(() => second.ack.mock.calls.length > 0);
   });
@@ -410,7 +411,7 @@ describe('createQueue ackWaitMs', () => {
     });
     await startQueue(getJetStream);
     await until(() => responses.length === 1);
-    expect(add).toHaveBeenCalledTimes(2);
+    expect(add).toHaveBeenCalledTimes(1);
     expect(error).not.toHaveBeenCalled();
     responses[0]?.(Response.json({ ok: true }));
     await until(() => ack.mock.calls.length > 0);
@@ -421,12 +422,12 @@ describe('createQueue ackWaitMs', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const responses = stubFetch();
     const { msg, ack } = fakeMsg('msg_1');
-    const { stepAdds, getJetStream } = fakeJetStream({
+    const { flowAdds, getJetStream } = fakeJetStream({
       messages: [statusError(409, 'Consumer Deleted'), statusError(409, 'Consumer Deleted'), msg],
     });
     const queue = await startQueue(getJetStream);
     await until(() => responses.length === 1);
-    expect(stepAdds()).toBe(3);
+    expect(flowAdds()).toBe(3);
     expect(error).toHaveBeenCalledTimes(2);
     // Restarts must not reset the counter, or the backoff never escalates.
     expect(backoffs.delays).toEqual([200, 400]);
@@ -441,14 +442,14 @@ describe('createQueue ackWaitMs', () => {
   test('rebuilds a consumer deleted between pulls, which only ever reports 503', async () => {
     backoffs.instant = true;
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const { stepAdds, stepInfos, getJetStream } = fakeJetStream({
+    const { flowAdds, flowInfos, getJetStream } = fakeJetStream({
       messages: Array.from({ length: 5 }, () => statusError(503, 'no responders')),
       consumerMissing: { value: true },
     });
     await startQueue(getJetStream);
-    await until(() => stepAdds() === 2);
+    await until(() => flowAdds() === 2);
     // Checked once, at the fifth failure, not on every 503.
-    expect(stepInfos()).toBe(1);
+    expect(flowInfos()).toBe(1);
     expect(error).toHaveBeenCalledWith(
       expect.stringContaining('Error in worker'),
       expect.any(JetStreamApiError),
@@ -463,14 +464,14 @@ describe('createQueue ackWaitMs', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const responses = stubFetch();
     const { msg, ack } = fakeMsg('msg_1');
-    const { stepAdds, stepInfos, getJetStream } = fakeJetStream({
+    const { flowAdds, flowInfos, getJetStream } = fakeJetStream({
       messages: [...Array.from({ length: 6 }, () => statusError(503, 'no responders')), msg],
       infoFails: { value: infoFails },
     });
     await startQueue(getJetStream);
     await until(() => responses.length === 1);
-    expect(stepInfos()).toBe(2);
-    expect(stepAdds()).toBe(1);
+    expect(flowInfos()).toBe(2);
+    expect(flowAdds()).toBe(1);
     responses[0]?.(Response.json({ ok: true }));
     await until(() => ack.mock.calls.length > 0);
   });
@@ -481,14 +482,14 @@ describe('createQueue ackWaitMs', () => {
     const responses = stubFetch();
     const infoFails = { value: true };
     const { msg, working } = fakeMsg('msg_1');
-    const { stepInfos, server, getJetStream } = fakeJetStream({
+    const { flowInfos, server, getJetStream } = fakeJetStream({
       infoFails,
       messages: [msg],
       serverAckWait: 900e9,
     });
     const refreshErrors = () =>
       error.mock.calls.filter(([message]) =>
-        String(message).includes('could not refresh ack_wait for workflow_steps_worker'),
+        String(message).includes('could not refresh ack_wait for workflow_flows_worker'),
       ).length;
     // A 300s heartbeat interval, so no beat is due before the refresh recovers.
     await startQueue(getJetStream, { ...baseConfig, ackWaitMs: 900_000 });
@@ -500,14 +501,14 @@ describe('createQueue ackWaitMs', () => {
       await flush();
     }
     await until(() => refreshErrors() === 1);
-    const afterFailures = stepInfos();
+    const afterFailures = flowInfos();
     vi.advanceTimersByTime(5_000);
     await flush();
-    expect(stepInfos()).toBe(afterFailures);
+    expect(flowInfos()).toBe(afterFailures);
 
     // A slow retry that fails too stays quiet.
     vi.advanceTimersByTime(SLOW_REFRESH_MS);
-    await until(() => stepInfos() === afterFailures + 1);
+    await until(() => flowInfos() === afterFailures + 1);
     await flush();
     expect(refreshErrors()).toBe(1);
 
@@ -541,15 +542,15 @@ describe('createQueue ackWaitMs', () => {
     const responses = stubFetch();
     const first = fakeMsg('msg_1', 1);
     const second = fakeMsg('msg_2', 2);
-    const { getJetStream, stepPulls } = fakeJetStream({ messages: [first.msg, second.msg] });
+    const { getJetStream, flowPulls } = fakeJetStream({ messages: [first.msg, second.msg] });
     await startQueue(getJetStream, { ...baseConfig, ackWaitMs: 3_000 });
     await until(() => responses.length === 1);
     await flush();
-    expect(stepPulls()).toBe(1);
+    expect(flowPulls()).toBe(1);
 
     responses[0]?.(Response.json({ ok: true }));
     await until(() => first.ack.mock.calls.length > 0 && responses.length === 2);
-    expect(stepPulls()).toBe(2);
+    expect(flowPulls()).toBe(2);
     responses[1]?.(Response.json({ ok: true }));
     await until(() => second.ack.mock.calls.length > 0);
   });
@@ -560,11 +561,11 @@ describe('createQueue close', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     let endPull: (msg: null) => void = () => {};
     const parked = () => new Promise<null>((resolve) => (endPull = resolve));
-    const { stepAdds, stepPulls, getJetStream } = fakeJetStream({
+    const { flowAdds, flowPulls, getJetStream } = fakeJetStream({
       messages: [parked, new Error('connection draining')],
     });
     const queue = await startQueue(getJetStream);
-    await until(() => stepPulls() === 1);
+    await until(() => flowPulls() === 1);
 
     const closing = queue.close();
     expect(queue.close()).toBe(closing);
@@ -572,8 +573,8 @@ describe('createQueue close', () => {
     // The drain ends the parked fetch empty; a pull after it would throw.
     endPull(null);
     await flush();
-    expect(stepPulls()).toBe(1);
-    expect(stepAdds()).toBe(1);
+    expect(flowPulls()).toBe(1);
+    expect(flowAdds()).toBe(1);
     expect(backoffs.delays).toEqual([]);
     expect(error).not.toHaveBeenCalled();
   });
@@ -583,22 +584,22 @@ describe('createQueue close', () => {
     const parked = () => new Promise<JsMsg>((resolve) => (endPull = resolve));
     const responses = stubFetch();
     const { msg, nak } = fakeMsg('msg_1');
-    const { stepPulls, getJetStream } = fakeJetStream({ messages: [parked] });
+    const { flowPulls, getJetStream } = fakeJetStream({ messages: [parked] });
     const queue = await startQueue(getJetStream);
-    await until(() => stepPulls() === 1);
+    await until(() => flowPulls() === 1);
 
     await queue.close();
     endPull(msg);
     await flush();
     expect(nak).toHaveBeenCalledWith();
     expect(responses).toHaveLength(0);
-    expect(stepPulls()).toBe(1);
+    expect(flowPulls()).toBe(1);
   });
 
   test('waits for an in-flight delivery to ack', async () => {
     const responses = stubFetch();
     const { msg, ack } = fakeMsg('msg_1');
-    const { stepPulls, getJetStream } = fakeJetStream({ messages: [msg] });
+    const { flowPulls, getJetStream } = fakeJetStream({ messages: [msg] });
     const queue = await startQueue(getJetStream);
     await until(() => responses.length === 1);
 
@@ -612,7 +613,7 @@ describe('createQueue close', () => {
     await closing;
     expect(ack).toHaveBeenCalledTimes(1);
     await flush();
-    expect(stepPulls()).toBe(1);
+    expect(flowPulls()).toBe(1);
   });
 
   test.each([
@@ -620,15 +621,15 @@ describe('createQueue close', () => {
     { name: 'a worker teardown', failure: statusError(409, 'Consumer Deleted'), errors: 1 },
   ])('cancels the backoff after $name instead of restarting', async ({ failure, errors }) => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const { stepAdds, stepPulls, getJetStream } = fakeJetStream({ messages: [failure] });
+    const { flowAdds, flowPulls, getJetStream } = fakeJetStream({ messages: [failure] });
     const queue = await startQueue(getJetStream);
     await until(() => backoffs.delays.length === 1);
 
     await queue.close();
     await flush();
     expect(backoffs.aborted).toBe(1);
-    expect(stepPulls()).toBe(1);
-    expect(stepAdds()).toBe(1);
+    expect(flowPulls()).toBe(1);
+    expect(flowAdds()).toBe(1);
     expect(error).toHaveBeenCalledTimes(errors);
   });
 
@@ -636,17 +637,17 @@ describe('createQueue close', () => {
     vi.useFakeTimers({ toFake: [...FAKE_TIMERS] });
     const { consumerInfo, next, getJetStream } = fakeJetStream();
     const queue = await startQueue(getJetStream);
-    await until(() => next.mock.calls.length === 2);
-    expect(vi.getTimerCount()).toBe(2);
+    await until(() => next.mock.calls.length === 1);
+    expect(vi.getTimerCount()).toBe(1);
 
-    // Both refreshes fire and are still unanswered when close() runs.
+    // The refresh fires and is still unanswered when close() runs.
     vi.advanceTimersByTime(5_000);
-    expect(consumerInfo).toHaveBeenCalledTimes(2);
+    expect(consumerInfo).toHaveBeenCalledTimes(1);
     await queue.close();
     await flush();
     expect(vi.getTimerCount()).toBe(0);
     vi.advanceTimersByTime(SLOW_REFRESH_MS);
     await flush();
-    expect(consumerInfo).toHaveBeenCalledTimes(2);
+    expect(consumerInfo).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,8 +1,9 @@
 import { stringify } from '@fantasticfour/shared';
 import { Firestore } from '@google-cloud/firestore';
 import type { CloudTasksClient } from '@google-cloud/tasks';
+import { clearQueueAuthKeySources, generateQueueAuthKey, QUEUE_AUTH_HEADER } from '@workflow/utils';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { createFirestoreTasksWorld } from '../src/index.js';
+import { createWorld } from '../src/index.js';
 import { createQueue } from '../src/queue.js';
 
 type CreateTaskRequest = Parameters<CloudTasksClient['createTask']>[0];
@@ -14,8 +15,11 @@ const client = {
   taskPath: vi.fn(() => 'task-path'),
 } as unknown as CloudTasksClient;
 
+const queueAuthKey = generateQueueAuthKey();
+
 const baseConfig = {
   client,
+  queueAuthKey,
   project: 'p',
   location: 'l',
   queueName: 'q',
@@ -30,6 +34,7 @@ async function createBothTasks(dispatchDeadlineMs: number | undefined) {
   const response = await handler(
     new Request('https://example.test/queue/__wkf_workflow_w', {
       method: 'POST',
+      headers: { [QUEUE_AUTH_HEADER]: queueAuthKey },
       body: stringify({ runId: 'wrun_1' }),
     }),
   );
@@ -46,6 +51,7 @@ describe('createQueue dispatchDeadlineMs', () => {
 
   afterEach(() => {
     vi.unstubAllEnvs();
+    clearQueueAuthKeySources();
     createTask.mockClear();
   });
 
@@ -62,10 +68,11 @@ describe('createQueue dispatchDeadlineMs', () => {
     },
   );
 
-  test('createFirestoreTasksWorld passes it through', async () => {
-    const world = createFirestoreTasksWorld({
+  test('createWorld passes it through', async () => {
+    const world = createWorld({
       firestore: new Firestore({ projectId: 'p' }),
       tasksClient: client,
+      queueAuthKey,
       dispatchDeadlineMs: 900_000,
     });
     await world.queue('__wkf_workflow_w', { runId: 'wrun_1' });
@@ -73,9 +80,7 @@ describe('createQueue dispatchDeadlineMs', () => {
       seconds: 900,
       nanos: 0,
     });
-    expect(() => createFirestoreTasksWorld({ tasksClient: client, dispatchDeadlineMs: 0 })).toThrow(
-      RangeError,
-    );
+    expect(() => createWorld({ tasksClient: client, dispatchDeadlineMs: 0 })).toThrow(RangeError);
   });
 
   test.each([14_999, 1_800_001, Number.NaN, Number.POSITIVE_INFINITY, 20_000.5])(

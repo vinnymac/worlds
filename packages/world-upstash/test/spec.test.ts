@@ -43,7 +43,7 @@ if (process.platform === 'win32') {
     process.env.UPSTASH_REDIS_REST_URL = srhUrl;
     process.env.UPSTASH_REDIS_REST_TOKEN = SRH_TOKEN;
     // Hosted QStash cannot reach the in-process harness server, so the queue
-    // runs in loopback mode: the QStash wire body is POSTed straight to the
+    // runs in loopback mode: each message is POSTed straight to the
     // harness's flow/step routes (see queueMode in src/queue.ts).
     process.env.WORKFLOW_UPSTASH_QUEUE_MODE = 'loopback';
 

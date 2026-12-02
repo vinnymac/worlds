@@ -1,11 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { WorkflowWorldError } from '@workflow/errors';
-import { createWorkflowUrl } from '@workflow/utils';
+import { EntityConflictError, RunExpiredError, WorkflowWorldError } from '@workflow/errors';
+import { createWorkflowUrl, getQueueAuthKey, QUEUE_AUTH_HEADER } from '@workflow/utils';
 import {
+  isSingleOrchestratorMessage,
   MessageId,
-  parseQueueName,
   type Queue,
-  type QueueKind,
   type QueuePayload,
   type ValidQueueName,
 } from '@workflow/world';
@@ -28,7 +27,9 @@ function isPermanentError(err: unknown): boolean {
   if (err instanceof WorkflowWorldError && err.status !== undefined) {
     return PERMANENT_ERROR_STATUSES.has(err.status);
   }
-  return false;
+  // Terminal verdicts that carry no HTTP status upstream: the outcome cannot
+  // change on redelivery, so retrying only burns the delivery budget.
+  return EntityConflictError.is(err) || RunExpiredError.is(err);
 }
 
 /** Caps at 60 seconds. */
@@ -92,7 +93,7 @@ interface CloudflareQueue {
 /** Subset of the WorkflowRunDO RPC surface used for queue dedup claims. */
 export interface InflightClaimStub {
   claimInflight(params: { messageId: string; staleMs: number }): Promise<{ claimed: boolean }>;
-  releaseInflight(): Promise<void>;
+  releaseInflight(messageId: string): Promise<void>;
 }
 
 export interface InflightClaimNamespace {
@@ -112,6 +113,7 @@ interface QueueEnvelope {
   message: QueuePayload;
   idempotencyKey?: string;
   timestamp: number;
+  notBefore?: number;
   /**
    * Number of *failed* deliveries accumulated across suspension re-sends.
    *
@@ -126,16 +128,18 @@ interface QueueEnvelope {
    * Number of `{ timeoutSeconds }` suspension re-sends performed so far.
    *
    * These are core's *control-flow* re-invocations, not failed deliveries:
-   * `sleep()`, step retry backoff, `TooEarlyError`, and `{ timeoutSeconds: 0 }`
-   * ("re-invoke me with a fresh replay", which core returns whenever the
-   * `stateUpdatedAt` precondition guard exhausts its reloads). They are tracked
-   * separately from {@link QueueEnvelope.deliveryFailures} and bounded only by
+   * step retry backoff, `TooEarlyError`, and `{ timeoutSeconds: 0 }`
+   * ("re-invoke me with a fresh replay"). They are tracked separately from
+   * {@link QueueEnvelope.deliveryFailures} and bounded only by
    * {@link MAX_SOFT_RESENDS}.
    */
+  deliveryOffset?: number;
   suspensionCount?: number;
 }
 
 interface PumpEnvelope {
+  deliveryCount: number;
+  createdAt: number;
   messageId: string;
   queueName: ValidQueueName;
   attempt: number;
@@ -143,12 +147,8 @@ interface PumpEnvelope {
   idempotencyKey?: string;
 }
 
-type Pathname = 'flow' | 'step';
-
-const QUEUE_PATHNAMES = {
-  workflow: 'flow',
-  step: 'step',
-} as const satisfies Record<QueueKind, Pathname>;
+/** v5 retired the step queue kind: everything travels on the flow topic. */
+type Pathname = 'flow';
 
 function resolveBaseUrl(config: CloudflareQueueConfig): string {
   if (config.baseUrl) return config.baseUrl;
@@ -159,8 +159,8 @@ function resolveBaseUrl(config: CloudflareQueueConfig): string {
 
 /**
  * In-process test pump. Replaces the previous `@workflow/world-local` fallback.
- * Holds two in-memory FIFOs and HTTP-dispatches envelopes to the user's server
- * at `${baseUrl}/.well-known/workflow/v1/{flow|step}`.
+ * Holds an in-memory FIFO and HTTP-dispatches envelopes to the user's server
+ * at `${baseUrl}/.well-known/workflow/v1/flow`.
  *
  * Mirrors world-local's idempotency semantics: messages are deduplicated on
  * `idempotencyKey` while a message with the same key is in flight, and the
@@ -171,8 +171,8 @@ function createTestPump(config: CloudflareQueueConfig) {
   const maxAttempts = config.maxAttempts ?? 5;
   const baseBackoffMs = config.backoffDelayMs ?? 1000;
 
-  const queues: Record<Pathname, PumpEnvelope[]> = { flow: [], step: [] };
-  const wakers: Record<Pathname, Array<() => void>> = { flow: [], step: [] };
+  const queues: Record<Pathname, PumpEnvelope[]> = { flow: [] };
+  const wakers: Record<Pathname, Array<() => void>> = { flow: [] };
   /** Inflight messageIds by idempotencyKey (world-local queue.js semantics). */
   const inflightMessages = new Map<string, MessageId>();
   let running = false;
@@ -205,6 +205,9 @@ function createTestPump(config: CloudflareQueueConfig) {
         'x-vqs-queue-name': envelope.queueName,
         'x-vqs-message-id': envelope.messageId,
         'x-vqs-message-attempt': String(envelope.attempt),
+        [QUEUE_AUTH_HEADER]: getQueueAuthKey(),
+        'x-vqs-created-at': String(envelope.createdAt),
+        'x-vqs-delivery-count': String(envelope.deliveryCount),
       },
       body: stringify(envelope.message),
       signal: AbortSignal.timeout(httpTimeoutMs),
@@ -227,13 +230,25 @@ function createTestPump(config: CloudflareQueueConfig) {
       const timeoutSeconds = (parsed as { timeoutSeconds?: number } | null)?.timeoutSeconds;
       if (typeof timeoutSeconds === 'number') {
         // Same message re-delivered later: the idempotency key stays claimed.
-        void delay(timeoutSeconds * 1000).then(() => enqueue(pathname, envelope));
+        void delay(timeoutSeconds * 1000).then(() =>
+          enqueue(pathname, {
+            ...envelope,
+            deliveryCount: envelope.deliveryCount + 1,
+            attempt:
+              envelope.attempt +
+              Number(timeoutSeconds > 0 && isSingleOrchestratorMessage(envelope.message)),
+          }),
+        );
         return;
       }
     }
 
     if (envelope.attempt < maxAttempts) {
-      const next: PumpEnvelope = { ...envelope, attempt: envelope.attempt + 1 };
+      const next: PumpEnvelope = {
+        ...envelope,
+        attempt: envelope.attempt + 1,
+        deliveryCount: envelope.deliveryCount + 1,
+      };
       const backoff = baseBackoffMs * 2 ** (next.attempt - 1);
       void delay(backoff).then(() => enqueue(pathname, next));
     } else {
@@ -276,7 +291,6 @@ function createTestPump(config: CloudflareQueueConfig) {
       if (running) return;
       running = true;
       void loop('flow');
-      void loop('step');
     },
     stop() {
       running = false;
@@ -291,6 +305,35 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
   const generateMessageId = monotonicFactory();
   const testPump = createTestPump(config);
 
+  async function sendEnvelope(
+    envelope: {
+      notBefore?: number;
+      message?: unknown;
+      messageId?: string;
+      queueName?: string;
+      deliveryFailures?: number;
+      deliveryOffset?: number;
+      suspensionCount?: number;
+    },
+    delaySeconds?: number,
+  ) {
+    const maxDelay = 86400;
+    const seconds = Math.ceil(delaySeconds ?? 0);
+    if (!Number.isFinite(seconds) || seconds < 0) throw new RangeError('Invalid queue delay');
+    const body = stringify({
+      ...envelope,
+      notBefore:
+        seconds > maxDelay ? (envelope.notBefore ?? Date.now() + seconds * 1000) : undefined,
+    });
+    if (new TextEncoder().encode(body).length > 128 * 1024) {
+      throw new RangeError('Cloudflare queue envelope exceeds 128 KiB');
+    }
+    await env.WORKFLOW_QUEUE.send(body, {
+      contentType: 'text',
+      delaySeconds: Math.min(seconds, maxDelay),
+    });
+  }
+
   function isTestMode(): boolean {
     return process.env.VITEST === 'true' || process.env.NODE_ENV === 'test';
   }
@@ -300,52 +343,66 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
     return env.WORKFLOW_DB.get(id);
   };
 
-  return {
-    async queue(queueName, message, opts) {
-      if (isTestMode()) {
-        // Dedup on idempotencyKey while a message with the same key is in
-        // flight; core re-enqueues every still-pending step on every replay
-        // with idempotencyKey = stepId and relies on queue-level dedup.
-        const existing = testPump.inflight(opts?.idempotencyKey);
-        if (existing) {
-          return { messageId: existing };
-        }
-        const { kind } = parseQueueName(queueName);
-        const messageId = MessageId.parse(`msg_${generateMessageId()}`);
-        testPump.push(
-          QUEUE_PATHNAMES[kind],
-          {
-            messageId,
-            queueName,
-            attempt: 1,
-            message,
-            idempotencyKey: opts?.idempotencyKey,
-          },
-          opts?.delaySeconds,
-        );
-        return { messageId };
+  const queue: Queue['queue'] = async (queueName, message, opts) => {
+    if (isTestMode()) {
+      // Dedup on idempotencyKey while a message with the same key is in
+      // flight; core re-enqueues every still-pending step on every replay
+      // with idempotencyKey = stepId and relies on queue-level dedup.
+      const existing = testPump.inflight(opts?.idempotencyKey);
+      if (existing) {
+        return { messageId: existing };
       }
-
-      // Production: Cloudflare Queue. Cloudflare Queues does no content
-      // dedup, so the idempotencyKey travels in the envelope and is claimed
-      // consumer-side before the handler runs (see createQueueHandler).
       const messageId = MessageId.parse(`msg_${generateMessageId()}`);
-      const envelope: QueueEnvelope = {
-        messageId,
-        queueName,
-        message,
-        idempotencyKey: opts?.idempotencyKey,
-        timestamp: Date.now(),
-      };
-
-      await env.WORKFLOW_QUEUE.send(stringify(envelope), {
-        contentType: 'text',
-        delaySeconds: opts?.delaySeconds,
-      });
-
+      testPump.push(
+        'flow',
+        {
+          messageId,
+          queueName,
+          attempt: 1,
+          deliveryCount: 1,
+          createdAt: Date.now(),
+          message,
+          idempotencyKey: opts?.idempotencyKey,
+        },
+        opts?.delaySeconds,
+      );
       return { messageId };
-    },
+    }
 
+    // Production: Cloudflare Queue. Cloudflare Queues does no content
+    // dedup, so the idempotencyKey travels in the envelope and is claimed
+    // consumer-side before the handler runs (see createQueueHandler).
+    const messageId = MessageId.parse(`msg_${generateMessageId()}`);
+    const envelope: QueueEnvelope = {
+      messageId,
+      queueName,
+      message,
+      idempotencyKey: opts?.idempotencyKey,
+      timestamp: Date.now(),
+    };
+
+    await sendEnvelope(envelope, opts?.delaySeconds);
+
+    return { messageId };
+  };
+
+  return {
+    queue,
+    async queueBatch(name, messages) {
+      return Promise.all(
+        messages.map(async ({ message, opts }) => {
+          try {
+            return await queue(name, message, opts);
+          } catch (error) {
+            return {
+              messageId: null,
+              error: String(error),
+              retryable: !(error instanceof RangeError),
+            };
+          }
+        }),
+      );
+    },
     createQueueHandler(queueNamePrefix, handler) {
       if (isTestMode()) {
         // Test mode: x-vqs-* dialect, matches the in-process pump and
@@ -367,10 +424,20 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
             const body = parse<unknown>(await req.text());
             const result = await handler(body, {
               attempt,
+              deliveryCount: Number(req.headers.get('x-vqs-delivery-count') ?? attempt),
+              createdAt: req.headers.has('x-vqs-created-at')
+                ? new Date(Number(req.headers.get('x-vqs-created-at')))
+                : undefined,
+              invocationStartedAt: Date.now(),
               queueName: reqQueueName,
               messageId: reqMessageId,
             });
-            if (result && typeof result.timeoutSeconds === 'number') {
+            if (
+              typeof result === 'object' &&
+              result !== null &&
+              'timeoutSeconds' in result &&
+              typeof result.timeoutSeconds === 'number'
+            ) {
               return Response.json({ timeoutSeconds: result.timeoutSeconds }, { status: 503 });
             }
             return Response.json({ ok: true });
@@ -394,6 +461,7 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
       return async (req: Request) => {
         const retryCount = Number.parseInt(req.headers.get('CF-Queue-Retry-Count') || '0', 10);
 
+        let claimIdentity: string | undefined;
         let claimStub: InflightClaimStub | undefined;
         try {
           const body = parse<unknown>(await req.text());
@@ -417,22 +485,31 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
             return new Response('Invalid queue', { status: 400 });
           }
 
+          if (envelope.notBefore !== undefined && envelope.notBefore > Date.now()) {
+            await sendEnvelope(envelope, (envelope.notBefore - Date.now()) / 1000);
+            return new Response('Scheduled');
+          }
+
           // Only failed deliveries count. `deliveryFailures` carries the total
           // across suspension re-sends, each of which resets Cloudflare's own
           // retry count to 0.
           const deliveryFailures = envelope.deliveryFailures ?? 0;
           const attempt = deliveryFailures + retryCount + 1;
 
+          const deliveryCount =
+            retryCount +
+            (envelope.deliveryOffset ?? deliveryFailures + (envelope.suspensionCount ?? 0)) +
+            1;
           const messageIdStr =
-            req.headers.get('CF-Queue-Message-Id') ||
             envelope.messageId ||
+            req.headers.get('CF-Queue-Message-Id') ||
             `msg_${idempotencyKey || Date.now()}`;
 
           // The claim has to survive a suspension re-send, which mints a new
           // Cloudflare message (and so a new CF-Queue-Message-Id) for what is
           // logically the same delivery. The envelope's own id is stable across
           // both re-sends and Cloudflare retries, so it keys the claim.
-          const claimIdentity = envelope.messageId || messageIdStr;
+          claimIdentity = envelope.messageId || messageIdStr;
 
           // Consumer-side dedup: claim the idempotencyKey before invoking the
           // handler. A redelivery of the SAME message re-enters its own
@@ -456,6 +533,9 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
 
           const result = await handler(message, {
             attempt,
+            deliveryCount,
+            createdAt: envelope.timestamp === undefined ? undefined : new Date(envelope.timestamp),
+            invocationStartedAt: Date.now(),
             queueName: queueName as ValidQueueName,
             messageId: MessageId.parse(messageIdStr),
           });
@@ -466,7 +546,12 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
           // failure total, then ack. The claim stays held (the copy re-enters
           // it via claimIdentity) so duplicates are still fenced during the
           // wait, and Cloudflare's retry budget is left untouched.
-          if (result && typeof result.timeoutSeconds === 'number') {
+          if (
+            typeof result === 'object' &&
+            result !== null &&
+            'timeoutSeconds' in result &&
+            typeof result.timeoutSeconds === 'number'
+          ) {
             const suspensions = (envelope.suspensionCount ?? 0) + 1;
             if (suspensions > MAX_SOFT_RESENDS) {
               // Refuse to keep the soft loop going. Returning 500 makes the
@@ -488,23 +573,25 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
             debug('[Cloudflare Queue Handler] Handler requested redelivery:', {
               timeoutSeconds: result.timeoutSeconds,
             });
-            await env.WORKFLOW_QUEUE.send(
-              stringify({
-                ...envelope,
-                deliveryFailures: deliveryFailures + retryCount,
-                suspensionCount: suspensions,
-              }),
+            await sendEnvelope(
               {
-                contentType: 'text',
-                delaySeconds: Math.max(0, Math.ceil(result.timeoutSeconds)),
+                ...envelope,
+                deliveryFailures:
+                  deliveryFailures +
+                  retryCount +
+                  Number(isSingleOrchestratorMessage(message) && result.timeoutSeconds > 0),
+                deliveryOffset: deliveryCount,
+                suspensionCount: suspensions,
+                notBefore: undefined,
               },
+              Math.max(0, result.timeoutSeconds),
             );
             return new Response(JSON.stringify({ ok: true, suspended: true }), { status: 200 });
           }
 
           // Release the claim ONLY on successful completion.
-          if (claimStub) {
-            await claimStub.releaseInflight();
+          if (claimStub && claimIdentity) {
+            await claimStub.releaseInflight(claimIdentity);
           }
 
           return new Response('OK', { status: 200 });
@@ -517,8 +604,8 @@ export function createQueue(config: CloudflareQueueConfig): Queue & { start(): P
               status,
               error: String(error),
             });
-            if (claimStub) {
-              await claimStub.releaseInflight();
+            if (claimStub && claimIdentity) {
+              await claimStub.releaseInflight(claimIdentity);
             }
             return new Response(JSON.stringify({ error: String(error), permanent: true }), {
               status: 200,

@@ -17,12 +17,24 @@ describe('createWorld', () => {
     ).toThrow('QStash token is required. Set QSTASH_TOKEN environment variable.');
   });
 
+  it('refuses a QStash world without signing keys', () => {
+    expect(() =>
+      createWorld({
+        redisUrl: 'https://test.upstash.io',
+        redisToken: 'test-token',
+        qstashToken: 'test-qstash-token',
+        qstashTargetUrl: 'https://test.com/api/workflow',
+      }),
+    ).toThrow(/QSTASH_CURRENT_SIGNING_KEY/);
+  });
+
   it('creates world with valid configuration', () => {
     const world = createWorld({
       redisUrl: 'https://test.upstash.io',
       redisToken: 'test-token',
       qstashToken: 'test-qstash-token',
       qstashTargetUrl: 'https://test.com/api/workflow',
+      dangerouslyAcceptUnsignedDeliveries: true,
     });
 
     expect(world).toBeDefined();
@@ -33,8 +45,9 @@ describe('createWorld', () => {
     expect(world.queue).toBeDefined();
     expect(world.getDeploymentId).toBeDefined();
     expect(world.createQueueHandler).toBeDefined();
-    expect(world.writeToStream).toBeDefined();
-    expect(world.closeStream).toBeDefined();
-    expect(world.readFromStream).toBeDefined();
+    expect(world.streams).toBeDefined();
+    expect(world.streams.write).toBeDefined();
+    expect(world.streams.close).toBeDefined();
+    expect(world.streams.get).toBeDefined();
   });
 });

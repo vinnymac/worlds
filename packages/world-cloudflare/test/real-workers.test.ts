@@ -6,15 +6,17 @@
  */
 
 import { expectEventType } from '@fantasticfour/testing';
+import { eventIdToSlot, SPEC_VERSION_MAX_SUPPORTED } from '@workflow/world';
 import { env } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { ApplyEventOutcome, ApplyEventRequest } from '../src/apply-event.js';
+import { createWorld } from '../src/index.js';
 import { createStreamer } from '../src/streamer.js';
 import type { WorkflowRunDOStub } from '../src/storage.js';
 
 interface InflightClaimStubLike {
   claimInflight(params: { messageId: string; staleMs: number }): Promise<{ claimed: boolean }>;
-  releaseInflight(): Promise<void>;
+  releaseInflight(messageId: string): Promise<void>;
 }
 
 type RunStub = WorkflowRunDOStub & InflightClaimStubLike;
@@ -40,6 +42,69 @@ describe('Real Cloudflare Durable Objects', () => {
   let runId: string;
   let stub: RunStub;
 
+  it('commits several rate decisions at consecutive positions after one fence check', async () => {
+    const world = createWorld({ env });
+    const { run } = await world.events.create(null, {
+      eventType: 'run_created',
+      specVersion: 10,
+      eventData: { workflowName: 'batch', deploymentId: 'd', input: [] },
+    });
+    if (!run || !world.events.createBatch) throw new Error('Missing batch support');
+    const key = crypto.randomUUID();
+    const items = ['a', 'b'].map((correlationId) => ({
+      event: {
+        eventType: 'rate_created' as const,
+        correlationId,
+        eventData: { key, limit: 1, periodMs: 10000, expiresAt: new Date(Date.now() + 60000) },
+      },
+    }));
+    const fence = { inBand: true, expectedSeqInBand: 1, eventCount: 1 };
+    const result = await world.events.createBatch(run.runId, items, fence);
+    expect(
+      result.results.map((r) => [r.event?.eventType, r.event && eventIdToSlot(r.event.eventId)]),
+    ).toEqual([
+      ['rate_acquired', 2],
+      ['rate_created', 3],
+    ]);
+    await expect(world.events.createBatch(run.runId, items, fence)).rejects.toMatchObject({
+      name: 'InBandSupersededError',
+    });
+  });
+
+  it('appends a fenced late wait completion through the batch API', async () => {
+    const world = createWorld({ env });
+    const { run } = await world.events.create(null, {
+      eventType: 'run_created',
+      specVersion: 9,
+      eventData: { workflowName: 'wait', deploymentId: 'd', input: [] },
+    });
+    if (!run || !world.events.createBatch) throw new Error('Missing batch support');
+    await world.events.create(run.runId, {
+      eventType: 'wait_created',
+      correlationId: 'w',
+      eventData: { resumeAt: new Date() },
+    });
+    await world.events.create(run.runId, { eventType: 'run_cancelled' });
+    const items = [
+      { event: { eventType: 'wait_completed' as const, correlationId: 'w', eventData: {} } },
+    ];
+    const write = (expectedSeqInBand: number) =>
+      world.events.createBatch!(run.runId, items, {
+        inBand: true,
+        expectedSeqInBand,
+        eventCount: 3,
+      });
+    expect(await world.events.createBatch(run.runId, items)).toMatchObject({
+      allocated: 0,
+      results: [{ status: 409, error: 'wait-completion-in-band-only' }],
+    });
+    await expect(write(0)).rejects.toMatchObject({ status: 412 });
+    const result = await write(1);
+    expect(result.allocated).toBe(1);
+    expect(eventIdToSlot(result.results[0]!.event!.eventId)).toBe(4);
+    expect(await write(2)).toMatchObject({ allocated: 0, results: [{ status: 409 }] });
+  });
+
   const runCreated = (): ApplyEventRequest => ({
     runId,
     data: {
@@ -57,6 +122,180 @@ describe('Real Cloudflare Durable Objects', () => {
     // between tests, so each test gets its own DO instance via a unique name.
     runId = `wrun_${crypto.randomUUID()}`;
     stub = getRunStub(runId);
+  });
+
+  it('serializes rate reservations across SQLite run objects', async () => {
+    const world = createWorld({ env });
+    const key = crypto.randomUUID();
+    const call = async () => {
+      const { run } = await world.events.create(null, {
+        eventType: 'run_created',
+        specVersion: 10,
+        eventData: { workflowName: 'rate', deploymentId: 'd', input: [] },
+      });
+      const id = run!.runId;
+      const request = {
+        eventType: 'rate_created' as const,
+        correlationId: key,
+        eventData: { key, limit: 1, periodMs: 60000, expiresAt: new Date(Date.now() + 120000) },
+      };
+      const result = await world.events.create(id, request, { inBand: true, expectedSeqInBand: 1 });
+      expect((await world.events.list({ runId: id })).snapshot).toEqual({ seq: 2, seqInBand: 2 });
+      return result.event!.eventType;
+    };
+    expect((await Promise.all([call(), call()])).sort()).toEqual(['rate_acquired', 'rate_created']);
+  });
+  it('commits a forced transfer between SQLite objects and redirects late deliveries', async () => {
+    const world = createWorld({ env });
+    const token = crypto.randomUUID();
+    const run = async () =>
+      (
+        await world.events.create(null, {
+          eventType: 'run_created',
+          eventData: { workflowName: 'takeover', deploymentId: 'd', input: [] },
+        })
+      ).run!.runId;
+    const victim = await run();
+    const winner = await run();
+    const oldId = 'hook_' + crypto.randomUUID();
+    const newId = 'hook_' + crypto.randomUUID();
+    await world.events.create(victim, {
+      eventType: 'hook_created',
+      correlationId: oldId,
+      eventData: { token },
+    });
+    await world.events.create(winner, {
+      eventType: 'hook_created',
+      correlationId: newId,
+      eventData: { token, force: true },
+    });
+    expect(await world.hooks.getByToken(token)).toMatchObject({
+      runId: winner,
+      claimedFrom: { runId: victim, hookId: oldId },
+    });
+    await expect(
+      world.events.create(victim, {
+        eventType: 'hook_received',
+        correlationId: oldId,
+        eventData: { token, payload: [] },
+      }),
+    ).rejects.toMatchObject({ name: 'HookForceClaimedError', claimedByHookId: newId });
+  });
+  it('purges a run with an in-flight step while preserving a namesake stream owned by another run', async () => {
+    const world = createWorld({ env, deploymentId: 'd' });
+    const { run } = await world.events.create(null, {
+      eventType: 'run_created',
+      eventData: {
+        workflowName: 'retention',
+        deploymentId: 'd',
+        input: ['secret'],
+        attributes: { $retention: '0' },
+        allowReservedAttributes: true,
+      },
+    });
+    const id = run!.runId;
+    const { event } = await world.events.create(
+      id,
+      {
+        eventType: 'step_started',
+        correlationId: 's',
+        eventData: { stepName: 's', input: ['secret'] },
+      },
+      { resolveData: 'skip-step-inputs' },
+    );
+    expect(event).not.toHaveProperty('eventData.input');
+    const replay = await world.events.list({ runId: id, resolveData: 'skip-step-inputs' });
+    expect(replay.data[0]).toHaveProperty('eventData.input', ['secret']);
+    expect(replay.data[1]).not.toHaveProperty('eventData.input');
+    await world.streams.write(id, 'output', 'secret');
+    await world.streams.write(runId, 'output', 'other');
+    await Promise.allSettled([
+      world.events.create(id, { eventType: 'run_completed', eventData: { output: 'secret' } }),
+      world.events.create(id, {
+        eventType: 'step_completed',
+        correlationId: 's',
+        eventData: { result: 'late' },
+      }),
+    ]);
+    expect((await world.runs.get(id)).expiredAt).toBeInstanceOf(Date);
+    expect((await world.steps.get(id, 's')).output).toBeUndefined();
+    expect((await world.events.list({ runId: id })).data.every((e) => !('eventData' in e))).toBe(
+      true,
+    );
+    await expect(world.streams.getChunks(id, 'output')).rejects.toThrow('purged');
+    expect((await world.streams.getChunks(runId, 'output')).data).toHaveLength(1);
+    expect((await world.runs.deleteDataMany!({ runIds: [id] })).summary.alreadyDeleted).toBe(1);
+  });
+
+  it('rejects oversized SQLite values without committing a partial event or stream chunk', async () => {
+    const input = new Uint8Array(9 * 1024 * 1024);
+    const request = {
+      runId,
+      data: {
+        eventType: 'run_created' as const,
+        eventData: { deploymentId: 'd', workflowName: 'size', input },
+      },
+    };
+    expect(expectFailure(await stub.applyEvent(request)).code).toBe('VALUE_TOO_LARGE');
+    expect(await stub.getRun()).toBeNull();
+    expect((await stub.listEvents()).data).toHaveLength(0);
+    expectOk(await stub.applyEvent(runCreated()));
+    const world = createWorld({ env });
+    if (!world.events.createBatch) throw new Error('Missing batch support');
+    await expect(
+      world.events.createBatch(runId, [
+        {
+          event: {
+            eventType: 'wait_created',
+            correlationId: 'prefix',
+            eventData: { resumeAt: new Date() },
+          },
+        },
+        {
+          event: {
+            eventType: 'step_created',
+            correlationId: 'oversized',
+            eventData: { stepName: 's', input },
+          },
+        },
+      ]),
+    ).rejects.toThrow();
+    expect((await stub.listEvents()).data.map((e) => e.eventType)).toEqual(['run_created']);
+    const stream = env.WORKFLOW_STREAMS.get(env.WORKFLOW_STREAMS.idFromName(runId));
+    expect(await stream.writeChunk(input)).toBe('too-large');
+    expect(await stream.getInfo()).toMatchObject({ tailIndex: -1 });
+  });
+
+  it('arbitrates concurrent token owners and ignores a stale release', async () => {
+    const token = crypto.randomUUID();
+    const coordinator = getRunStub('token:' + token);
+    const runs = [runId, crypto.randomUUID()];
+    for (const id of runs)
+      expectOk(await getRunStub(id).applyEvent({ ...runCreated(), runId: id }));
+    const results = await Promise.all(
+      runs.map((id) =>
+        coordinator.createTokenHook(token, {
+          runId: id,
+          data: { eventType: 'hook_created', correlationId: 'hook_' + id, eventData: { token } },
+        }),
+      ),
+    );
+    expect(results.map((res) => expectOk(res).event?.eventType).sort()).toEqual([
+      'hook_conflict',
+      'hook_created',
+    ]);
+    const first = await coordinator.getTokenHook(token);
+    if (!first) throw new Error('missing token owner');
+    await coordinator.releaseTokenHook(token, first.runId, first.hookId);
+    const second = runs.find((id) => id !== first.runId)!;
+    expectOk(
+      await coordinator.createTokenHook(token, {
+        runId: second,
+        data: { eventType: 'hook_created', correlationId: 'other', eventData: { token } },
+      }),
+    );
+    await coordinator.releaseTokenHook(token, first.runId, first.hookId);
+    expect((await coordinator.getTokenHook(token))?.runId).toBe(second);
   });
 
   describe('WorkflowRunDO.applyEvent - run lifecycle', () => {
@@ -104,7 +343,10 @@ describe('Real Cloudflare Durable Objects', () => {
       expect(started.run?.output).toBeUndefined();
       expect(started.run?.error).toBeUndefined();
       // run_started preloads the event log
-      expect(started.events?.map((e) => e.eventType)).toEqual(['run_created', 'run_started']);
+      expect(started.eventPage?.events.map((e) => e.eventType)).toEqual([
+        'run_created',
+        'run_started',
+      ]);
 
       const completed = expectOk(
         await stub.applyEvent({
@@ -151,7 +393,7 @@ describe('Real Cloudflare Durable Objects', () => {
       expect(events.data.filter((e) => e.eventType === 'run_started')).toHaveLength(1);
     });
 
-    it('should map run_failed string errors and errorCode', async () => {
+    it('should store run_failed errors verbatim with errorCode', async () => {
       expectOk(await stub.applyEvent(runCreated()));
       expectOk(await stub.applyEvent({ runId, data: { eventType: 'run_started' } }));
 
@@ -165,7 +407,8 @@ describe('Real Cloudflare Durable Objects', () => {
         }),
       );
       expect(failed.run?.status).toBe('failed');
-      expect(failed.run?.error).toMatchObject({ message: 'boom', code: 'REPLAY_TIMEOUT' });
+      expect(failed.run?.error).toBe('boom');
+      expect(failed.run?.errorCode).toBe('REPLAY_TIMEOUT');
     });
 
     it('should return RUN_NOT_FOUND for events on a missing run', async () => {
@@ -344,7 +587,7 @@ describe('Real Cloudflare Durable Objects', () => {
           data: {
             eventType: 'step_failed',
             correlationId: 'step-001',
-            eventData: { error: 'fatal', stack: 'at test' },
+            eventData: { error: { message: 'fatal', stack: 'at test' } },
           },
         }),
       );
@@ -359,7 +602,7 @@ describe('Real Cloudflare Durable Objects', () => {
 
       const step = await stub.getStep('step-001');
       expect(step?.status).toBe('failed');
-      expect(step?.error).toMatchObject({ message: 'fatal', stack: 'at test' });
+      expect(step?.error).toEqual({ message: 'fatal', stack: 'at test' });
     });
 
     it('should return STEP_NOT_FOUND for lifecycle events on unknown steps', async () => {
@@ -545,9 +788,122 @@ describe('Real Cloudflare Durable Objects', () => {
       const stolen = await claimStub.claimInflight({ messageId: 'msg_b', staleMs: 0 });
       expect(stolen.claimed).toBe(true);
 
-      await claimStub.releaseInflight();
+      await claimStub.releaseInflight('msg_a');
+      expect((await claimStub.claimInflight({ messageId: 'msg_c', staleMs: 60000 })).claimed).toBe(
+        false,
+      );
+      await claimStub.releaseInflight('msg_b');
       const afterRelease = await claimStub.claimInflight({ messageId: 'msg_c', staleMs: 60_000 });
       expect(afterRelease.claimed).toBe(true);
+    });
+  });
+
+  describe('Slot allocation against real DO transactions', () => {
+    it('numbers events by position, dense from 1', async () => {
+      expectOk(await stub.applyEvent(runCreated()));
+      expectOk(await stub.applyEvent({ runId, data: { eventType: 'run_started' } }));
+      expectOk(
+        await stub.applyEvent({
+          runId,
+          data: {
+            eventType: 'step_created',
+            correlationId: 'step-001',
+            eventData: { stepName: 'a', input: [] },
+          },
+        }),
+      );
+
+      const events = await stub.listEvents();
+      expect(events.data.map((e) => eventIdToSlot(e.eventId))).toEqual([1, 2, 3]);
+      expect(events.data[0].eventId).toBe('evnt_00000000000000000000000001');
+    });
+
+    it('arbitrates a concurrent fan-out onto dense slots with bump-and-report', async () => {
+      expectOk(await stub.applyEvent(runCreated()));
+      expectOk(await stub.applyEvent({ runId, data: { eventType: 'run_started' } }));
+
+      // Five writers race from the same 2-event snapshot for slot 3. The DO
+      // storage transaction is the arbiter; none may reject or leave a hole.
+      const outcomes = await Promise.all(
+        Array.from({ length: 5 }, (_, i) =>
+          stub.applyEvent({
+            runId,
+            eventCount: 2,
+            data: {
+              eventType: 'step_created',
+              correlationId: `fan-step-${i}`,
+              eventData: { stepName: `fan-${i}`, input: [] },
+            },
+          }),
+        ),
+      );
+
+      const slots = outcomes
+        .map((o) => eventIdToSlot(expectOk(o).event!.eventId))
+        .sort((a, b) => (a ?? 0) - (b ?? 0));
+      expect(slots).toEqual([3, 4, 5, 6, 7]);
+
+      for (const outcome of outcomes) {
+        const ok = expectOk(outcome);
+        const slot = eventIdToSlot(ok.event!.eventId)!;
+        if (slot === 3) {
+          expect(ok.eventPage).toBeUndefined();
+        } else {
+          // The report names exactly the slots this writer skipped over.
+          expect(ok.eventPage?.events.map((e) => eventIdToSlot(e.eventId))).toEqual(
+            Array.from({ length: slot - 3 }, (_, i) => i + 3),
+          );
+          expect(ok.eventPage?.cursor).toBeNull();
+          expect(ok.eventPage?.hasMore).toBe(false);
+        }
+      }
+
+      const events = await stub.listEvents();
+      expect(events.data.map((e) => eventIdToSlot(e.eventId))).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    });
+  });
+
+  describe('WorkflowRunDO.setAttributes', () => {
+    it('merges attributes transactionally and reports failures structurally', async () => {
+      const missing = await stub.setAttributes([{ key: 'a', value: '1' }]);
+      expect(missing).toMatchObject({ ok: false, code: 'RUN_NOT_FOUND' });
+
+      expectOk(await stub.applyEvent(runCreated()));
+      const merged = await stub.setAttributes([{ key: 'a', value: '1' }]);
+      expect(merged).toEqual({ ok: true, attributes: { a: '1' } });
+
+      const reserved = await stub.setAttributes([{ key: '$secret', value: 'x' }]);
+      expect(reserved).toMatchObject({ ok: false, code: 'ATTRIBUTE_INVALID' });
+
+      const run = await stub.getRun();
+      expect(run?.attributes).toEqual({ a: '1' });
+    });
+
+    it('refuses attribute mutation on a run stamped beyond the supported spec', async () => {
+      expectOk(
+        await stub.applyEvent({
+          runId,
+          data: {
+            eventType: 'run_created',
+            specVersion: SPEC_VERSION_MAX_SUPPORTED + 1,
+            eventData: {
+              deploymentId: 'test-deployment',
+              workflowName: 'future-spec-workflow',
+              input: [],
+            },
+          },
+        }),
+      );
+
+      const refused = await stub.setAttributes([{ key: 'k', value: 'v' }]);
+      expect(refused).toMatchObject({
+        ok: false,
+        code: 'RUN_NOT_SUPPORTED',
+        runSpecVersion: SPEC_VERSION_MAX_SUPPORTED + 1,
+      });
+
+      const run = await stub.getRun();
+      expect(run?.attributes ?? {}).not.toHaveProperty('k');
     });
   });
 
@@ -562,16 +918,30 @@ describe('Real Cloudflare Durable Objects', () => {
       streamRunId = `wrun_${crypto.randomUUID()}`;
     });
 
+    it('commits each writer sequence once across overlapping groups', async () => {
+      const session = streamer.streams.createWriteSession!('group-run', 'output', {
+        writerId: 'wrtr_group',
+      });
+      await session.write(0, ['a', 'b']);
+      await session.write(1, ['b', 'c']);
+      await expect(session.write(4, ['gap'])).rejects.toThrow('Invalid stream writer sequence');
+      const writing = session.write(3, ['d']);
+      await Promise.all([writing, session.close()]);
+      const page = await streamer.streams.getChunks('group-run', 'output');
+      expect(page.data.map((c) => new TextDecoder().decode(c.data))).toEqual(['a', 'b', 'c', 'd']);
+      expect(page.done).toBe(true);
+    });
+
     it('should write and read a stream end-to-end', async () => {
-      await streamer.writeToStream(streamName, streamRunId, 'Hello, ');
-      await streamer.writeToStream(
-        streamName,
+      await streamer.streams.write(streamRunId, streamName, 'Hello, ');
+      await streamer.streams.write(
         streamRunId,
+        streamName,
         new Uint8Array([119, 111, 114, 108, 100]),
       );
-      await streamer.closeStream(streamName, streamRunId);
+      await streamer.streams.close(streamRunId, streamName);
 
-      const stream = await streamer.readFromStream(streamName);
+      const stream = await streamer.streams.get(streamRunId, streamName);
       const reader = stream.getReader();
       const chunks: Uint8Array[] = [];
       for (;;) {
@@ -586,30 +956,30 @@ describe('Real Cloudflare Durable Objects', () => {
     });
 
     it('should expose stream info and reject writes after close', async () => {
-      let info = await streamer.getStreamInfo(streamName, streamRunId);
+      let info = await streamer.streams.getInfo(streamRunId, streamName);
       expect(info).toEqual({ tailIndex: -1, done: false });
 
-      await streamer.writeToStream(streamName, streamRunId, 'data');
-      await streamer.closeStream(streamName, streamRunId);
+      await streamer.streams.write(streamRunId, streamName, 'data');
+      await streamer.streams.close(streamRunId, streamName);
 
-      info = await streamer.getStreamInfo(streamName, streamRunId);
+      info = await streamer.streams.getInfo(streamRunId, streamName);
       expect(info).toEqual({ tailIndex: 0, done: true });
 
-      await expect(streamer.writeToStream(streamName, streamRunId, 'late')).rejects.toThrow();
+      await expect(streamer.streams.write(streamRunId, streamName, 'late')).rejects.toThrow();
     });
 
-    it('should paginate stored chunks via getStreamChunks', async () => {
+    it('should paginate stored chunks via streams.getChunks', async () => {
       for (let i = 0; i < 5; i++) {
-        await streamer.writeToStream(streamName, streamRunId, `chunk-${i}`);
+        await streamer.streams.write(streamRunId, streamName, `chunk-${i}`);
       }
-      await streamer.closeStream(streamName, streamRunId);
+      await streamer.streams.close(streamRunId, streamName);
 
-      const page1 = await streamer.getStreamChunks(streamName, streamRunId, { limit: 3 });
+      const page1 = await streamer.streams.getChunks(streamRunId, streamName, { limit: 3 });
       expect(page1.data.map((c) => c.index)).toEqual([0, 1, 2]);
       expect(page1.hasMore).toBe(true);
       expect(page1.done).toBe(true);
 
-      const page2 = await streamer.getStreamChunks(streamName, streamRunId, {
+      const page2 = await streamer.streams.getChunks(streamRunId, streamName, {
         limit: 3,
         cursor: page1.cursor ?? undefined,
       });
@@ -619,13 +989,13 @@ describe('Real Cloudflare Durable Objects', () => {
     });
 
     it('should list streams by run id', async () => {
-      await streamer.writeToStream(`${streamName}-a`, streamRunId, 'a');
-      await streamer.writeToStream(`${streamName}-b`, streamRunId, 'b');
+      await streamer.streams.write(streamRunId, `${streamName}-a`, 'a');
+      await streamer.streams.write(streamRunId, `${streamName}-b`, 'b');
 
-      const streams = await streamer.listStreamsByRunId(streamRunId);
+      const streams = await streamer.streams.list(streamRunId);
       expect(streams.sort()).toEqual([`${streamName}-a`, `${streamName}-b`]);
 
-      const empty = await streamer.listStreamsByRunId(`wrun_${crypto.randomUUID()}`);
+      const empty = await streamer.streams.list(`wrun_${crypto.randomUUID()}`);
       expect(empty).toEqual([]);
     });
   });

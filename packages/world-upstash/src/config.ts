@@ -46,6 +46,15 @@ export interface UpstashWorldConfig {
   qstashNextSigningKey?: string;
 
   /**
+   * Accept unsigned QStash deliveries when no signing keys are set. Anyone
+   * who can reach the flow route could then drive runs, so this is for local
+   * development only. Without it, a `'qstash'` World with no signing keys
+   * throws at construction.
+   * @default false
+   */
+  dangerouslyAcceptUnsignedDeliveries?: boolean;
+
+  /**
    * Enable QStash deduplication via `deduplicationId` on publish.
    * When enabled, the caller-provided `idempotencyKey` (sent by the workflow
    * runtime on every step enqueue) is passed as the deduplication ID, so
@@ -73,8 +82,10 @@ export interface UpstashWorldConfig {
   maxEventsPerRun?: number;
 
   /** Queue transport. `'qstash'` (default) publishes via hosted QStash;
-   * `'loopback'` delivers in-process by POSTing the QStash wire body straight
-   * to the target app's flow/step routes (for tests and local development).
+   * `'loopback'` POSTs each message straight to the target app's flow route
+   * in world-local's wire format (for tests and local development).
+   * Loopback deliveries carry the app's queue auth key, stored at
+   * `<keyPrefix>queue-auth-key`, and the runtime refuses any without it.
    * Also selectable via `WORKFLOW_UPSTASH_QUEUE_MODE=loopback`. */
   queueMode?: 'qstash' | 'loopback';
 
@@ -82,13 +93,4 @@ export interface UpstashWorldConfig {
    * Ignored in `'qstash'` mode, which the hosted service already paces.
    * @default 10 */
   loopbackConcurrency?: number;
-
-  /** TTL (seconds) on creation-event claim keys, the SETNX arbiters that
-   * dedup entity-creating events. Claims are pure overhead once a run is
-   * terminal, and nothing else deletes them, so the TTL bounds billable
-   * growth. Duplicates race within delivery windows (seconds to minutes),
-   * making a month-long TTL a wide safety margin. `0` retains claims
-   * forever.
-   * @default process.env.WORKFLOW_UPSTASH_CLAIM_TTL_SECONDS || 2_592_000 (30 days) */
-  claimTtlSeconds?: number;
 }

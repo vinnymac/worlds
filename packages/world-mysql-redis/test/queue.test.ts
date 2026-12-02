@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import type { Redis } from 'ioredis';
+import { Redis } from 'ioredis';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { stringify } from '@fantasticfour/shared';
 import { createQueue } from '../src/queue.js';
@@ -8,35 +8,30 @@ const NOW = 1_000_000;
 
 const item = stringify({
   messageId: 'msg_01',
-  queueName: '__wkf_step_test',
+  queueName: '__wkf_workflow_test',
   attempt: 1,
-  message: {},
+  message: { runId: 'wrun_1' },
 });
 
 /** One popped item per worker, then idle; records every claim deadline. */
 function mockRedis() {
   const leases: number[] = [];
-  const redis = {
-    eval: vi.fn(async () => 0),
-    duplicate: vi.fn(() => {
-      let popped = false;
-      return {
-        brpoplpush: vi.fn(async () => {
-          // Yield like a real blocking pop so the worker loop cannot starve timers.
-          if (popped) return delay(10, null);
-          popped = true;
-          return item;
-        }),
-        // CLAIM_SCRIPT passes (processing, claims, reclaims, leases, item, token, deadline).
-        eval: vi.fn(async (_script: string, numKeys: number, ...args: string[]) => {
-          if (numKeys === 4) leases.push(Number(args[6]));
-          return 1;
-        }),
-        quit: vi.fn(async () => 'OK'),
-      };
-    }),
-  };
-  return { redis: redis as unknown as Redis, leases };
+  const redis = new Redis({ lazyConnect: true });
+  const worker = new Redis({ lazyConnect: true });
+  let popped = false;
+  vi.spyOn(redis, 'eval').mockResolvedValue(0);
+  vi.spyOn(redis, 'duplicate').mockReturnValue(worker);
+  vi.spyOn(worker, 'brpoplpush').mockImplementation(async () => {
+    if (popped) return delay(10, null);
+    popped = true;
+    return item;
+  });
+  vi.spyOn(worker, 'eval').mockImplementation(async (_script, numKeys, ...args) => {
+    if (numKeys === 4) leases.push(Number(args[6]));
+    return 1;
+  });
+  vi.spyOn(worker, 'quit').mockResolvedValue('OK');
+  return { redis, leases };
 }
 
 describe('createQueue lease', () => {
@@ -64,9 +59,12 @@ describe('createQueue lease', () => {
       ...config,
     });
     await queue.start();
-    await vi.waitFor(() => expect(leases).toHaveLength(2));
-    queue.stop();
-    expect(leases).toEqual([NOW + expected, NOW + expected]);
+    try {
+      await vi.waitFor(() => expect(leases).toHaveLength(1));
+      expect(leases).toEqual([NOW + expected]);
+    } finally {
+      await queue.close();
+    }
   });
 
   test.each([

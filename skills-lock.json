@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "skills": {
+    "migrating-world-v4-to-v5": {
+      "source": "vercel/workflow",
+      "sourceType": "github",
+      "skillPath": "skills/migrating-world-v4-to-v5/SKILL.md",
+      "computedHash": "4683ecdf85e23f2edd1aaf25eb2a5e104b2b5276cbbbf820f5a88ef2ee936389",
+      "commit": "34e790c0ab6ef3afcfa8f8d08039ae1ad3b8af0f"
+    }
+  }
+}

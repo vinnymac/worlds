@@ -2,9 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RedisContainer, type StartedRedisContainer } from '@testcontainers/redis';
 import { Redis } from 'ioredis';
+import postgres from 'postgres';
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import type { PostgresWorldConfig } from '../src/config.js';
-import type { Drizzle } from '../src/drizzle/index.js';
+import { createClient } from '../src/drizzle/index.js';
 
 const createEvent = vi.fn(async () => ({}));
 vi.mock('../src/outbox.js', () => ({
@@ -13,7 +14,7 @@ vi.mock('../src/outbox.js', () => ({
 vi.mock('../src/storage.js', () => ({ createEventsStorage: () => ({ create: createEvent }) }));
 
 const { createQueue, CLAIM_PREFIX } = await import('../src/queue.js');
-const drizzle = {} as Drizzle;
+const drizzle = createClient(postgres('postgres://localhost/test'));
 
 interface PendingFetch {
   messageId: string | null;
@@ -49,13 +50,11 @@ function envelope(messageId: string, idempotencyKey?: string): string {
   return JSON.stringify({
     messageId,
     idempotencyKey,
-    queueName: '__wkf_step_x',
+    queueName: '__wkf_workflow_x',
     attempt: 1,
     // Must satisfy QueuePayloadSchema, or the dead-letter path never fails the run.
     message: {
-      workflowRunId: 'wrun_1',
-      workflowName: 'wf',
-      workflowStartedAt: 1,
+      runId: 'wrun_1',
       stepId: 'step_1',
     },
   });
@@ -149,7 +148,7 @@ if (process.platform === 'win32') {
       'stale $outcome settle after redelivery leaves the new claim intact',
       async ({ status, maxAttempts }) => {
         const jobPrefix = `fence_${randomUUID()}_`;
-        const listKey = `${jobPrefix}steps`;
+        const listKey = `${jobPrefix}flows`;
         const inflightKey = `${listKey}:inflight`;
         const dedupKey = `${listKey}:dedup:k`;
         const calls = stubFetch();
@@ -199,7 +198,7 @@ if (process.platform === 'win32') {
       onTestFinished,
     }) => {
       const jobPrefix = `reclaim_${randomUUID()}_`;
-      const listKey = `${jobPrefix}steps`;
+      const listKey = `${jobPrefix}flows`;
       const inflightKey = `${listKey}:inflight`;
       const calls = stubFetch();
       const admin = new Redis(url);
@@ -245,7 +244,7 @@ if (process.platform === 'win32') {
 
     test('keeps an exhausted claim when the run cannot be failed', async ({ onTestFinished }) => {
       const jobPrefix = `keep_${randomUUID()}_`;
-      const listKey = `${jobPrefix}steps`;
+      const listKey = `${jobPrefix}flows`;
       const inflightKey = `${listKey}:inflight`;
       const calls = stubFetch();
       const admin = new Redis(url);
@@ -281,7 +280,7 @@ if (process.platform === 'win32') {
 
     test('a duplicate held while the original runs does not consume an attempt', async () => {
       const jobPrefix = `hold_${randomUUID()}_`;
-      const listKey = `${jobPrefix}steps`;
+      const listKey = `${jobPrefix}flows`;
       const inflightKey = `${listKey}:inflight`;
       const reclaimsKey = `${listKey}:reclaims:msg_hold`;
       const calls = stubFetch();
@@ -319,7 +318,7 @@ if (process.platform === 'win32') {
 
     test('promotes an expired claim with no readable messageId and says so', async () => {
       const jobPrefix = `unreadable_${randomUUID()}_`;
-      const listKey = `${jobPrefix}steps`;
+      const listKey = `${jobPrefix}flows`;
       const inflightKey = `${listKey}:inflight`;
       const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
       stubFetch();
@@ -342,7 +341,7 @@ if (process.platform === 'win32') {
 
     test('a 503 suspension keeps the reclaim count', async () => {
       const jobPrefix = `suspend_${randomUUID()}_`;
-      const listKey = `${jobPrefix}steps`;
+      const listKey = `${jobPrefix}flows`;
       const inflightKey = `${listKey}:inflight`;
       const reclaimsKey = `${listKey}:reclaims:msg_suspend`;
       const calls = stubFetch();
@@ -379,7 +378,7 @@ if (process.platform === 'win32') {
       'a stalled success releases $name dedup key',
       async ({ held, expected }) => {
         const jobPrefix = `dedup_${randomUUID()}_`;
-        const listKey = `${jobPrefix}steps`;
+        const listKey = `${jobPrefix}flows`;
         const inflightKey = `${listKey}:inflight`;
         const dedupKey = `${listKey}:dedup:k`;
         const calls = stubFetch();
@@ -409,9 +408,46 @@ if (process.platform === 'win32') {
       20_000,
     );
 
+    test('a busy orchestrator lease defers delivery and a positive wait advances the attempt', async () => {
+      const jobPrefix = `orchestrator_${randomUUID()}_`;
+      const listKey = `${jobPrefix}flows`;
+      const lease = `${listKey}:orchestrator:wrun_1`;
+      const delayed = `${listKey}:delayed`;
+      const dedup = `${listKey}:dedup:k`;
+      const calls = stubFetch();
+      const admin = new Redis(url);
+      clients.push(admin);
+      await admin.set(lease, 'other-worker', 'PX', 30_000);
+      await admin.set(dedup, 'msg_wait', 'PX', 30_000);
+      await admin.lpush(
+        listKey,
+        JSON.stringify({
+          messageId: 'msg_wait',
+          queueName: '__wkf_workflow_x',
+          idempotencyKey: 'k',
+          attempt: 1,
+          message: { runId: 'wrun_1', runSpecVersion: 9 },
+        }),
+      );
+
+      await start(connect().client, { jobPrefix }).start();
+      await vi.waitFor(async () => expect(await admin.zcard(delayed)).toBe(1));
+      expect(calls).toHaveLength(0);
+      expect(await admin.zcard(`${listKey}:inflight`)).toBe(0);
+
+      await admin.del(lease);
+      await vi.waitFor(() => expect(calls).toHaveLength(1), { timeout: 5_000 });
+      expect(calls[0]?.attempt).toBe('1');
+      calls[0]?.resolve(Response.json({ timeoutSeconds: 60.0005 }, { status: 503 }));
+      await vi.waitFor(async () => expect(await admin.zcard(delayed)).toBe(1));
+      const [suspended] = await admin.zrange(delayed, '0', '-1');
+      expect(JSON.parse(suspended)).toMatchObject({ attempt: 2 });
+      expect(await admin.pttl(dedup)).toBeGreaterThan(7 * 86_400_000);
+    }, 15_000);
+
     test('skips an item the startup recovery requeued before it was claimed', async () => {
       const jobPrefix = `recover_${randomUUID()}_`;
-      const listKey = `${jobPrefix}steps`;
+      const listKey = `${jobPrefix}flows`;
       const processingKey = `${listKey}:processing`;
       const calls = stubFetch();
       const admin = new Redis(url);
@@ -456,7 +492,7 @@ if (process.platform === 'win32') {
       'delivers and acks a $format',
       async ({ legacy }) => {
         const jobPrefix = `fence_${randomUUID()}_`;
-        const listKey = `${jobPrefix}steps`;
+        const listKey = `${jobPrefix}flows`;
         const inflightKey = `${listKey}:inflight`;
         const calls = stubFetch();
         const admin = new Redis(url);

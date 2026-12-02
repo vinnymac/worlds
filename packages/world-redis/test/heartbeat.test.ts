@@ -37,7 +37,8 @@ describe('createQueue heartbeat', () => {
   ])('uses a $ttl ms TTL refreshed every $refresh ms', async ({ config, ttl, refresh }) => {
     const setInterval = vi.spyOn(globalThis, 'setInterval');
     const { redis, workers } = fakeRedis();
-    const queue = createQueue(redis, { redis: '', queueConcurrency: 1, ...config });
+    // v5 has one list per world, so two workers need a concurrency of two.
+    const queue = createQueue(redis, { redis: '', queueConcurrency: 2, ...config });
     await queue.start();
     await vi.waitFor(() => expect(workers.every((w) => w.set.mock.calls.length > 0)).toBe(true));
 

@@ -2,16 +2,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parse, stringify } from '@fantasticfour/shared';
 import type { Firestore } from '@google-cloud/firestore';
 import type { CloudTasksClient } from '@google-cloud/tasks';
-import { createWorkflowUrl } from '@workflow/utils';
-import type { Queue } from '@workflow/world';
-import {
-  MessageId,
-  parseQueueName,
-  type QueueKind,
-  type QueuePayload,
-  type ValidQueueName,
-} from '@workflow/world';
+import { createWorkflowUrl, getQueueAuthKey, QUEUE_AUTH_HEADER } from '@workflow/utils';
+import type { Queue, QueueBatchResult } from '@workflow/world';
+import { MessageId, type QueuePayload, type ValidQueueName } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
+import { refuseUnauthenticated, registerQueueAuthKey, resolveQueueAuthKey } from './queue-auth.js';
 import { debug } from './util.js';
 
 interface CloudTasksConfig {
@@ -35,6 +30,11 @@ interface CloudTasksConfig {
   maxAttempts?: number;
   /** Base backoff delay (ms) for test pump retries. Default: 1000 */
   backoffDelayMs?: number;
+  /**
+   * Shared delivery key attached to every Cloud Tasks task and checked on
+   * receipt. Required in production; defaults to `WORKFLOW_QUEUE_AUTH_KEY`.
+   */
+  queueAuthKey?: string;
   /** Cloud Tasks `dispatchDeadline` (ms) for created tasks. Default: Cloud Tasks' own, 10 minutes */
   dispatchDeadlineMs?: number;
 }
@@ -44,16 +44,11 @@ interface PumpEnvelope {
   queueName: ValidQueueName;
   attempt: number;
   message: QueuePayload;
+  /** First enqueue time, preserved across redeliveries. */
+  createdAt: Date;
   /** Dedup key held while the message is inflight (queued, dispatching, or backing off). */
   idempotencyKey?: string;
 }
-
-type Pathname = 'flow' | 'step';
-
-const QUEUE_PATHNAMES = {
-  workflow: 'flow',
-  step: 'step',
-} as const satisfies Record<QueueKind, Pathname>;
 
 /**
  * How long processed-task dedup markers stay relevant. Cloud Tasks only
@@ -97,6 +92,13 @@ function isAlreadyExistsError(err: unknown): boolean {
   return false;
 }
 
+/** `{ timeoutSeconds }` from a handler result, or undefined for any other result. */
+function timeoutSecondsOf(result: unknown): number | undefined {
+  if (typeof result !== 'object' || result === null) return undefined;
+  const { timeoutSeconds } = result as { timeoutSeconds?: unknown };
+  return typeof timeoutSeconds === 'number' ? timeoutSeconds : undefined;
+}
+
 function resolveBaseUrl(config: CloudTasksConfig): string {
   if (config.baseUrl) return config.baseUrl;
   if (process.env.WORKFLOW_BASE_URL) return process.env.WORKFLOW_BASE_URL;
@@ -106,16 +108,17 @@ function resolveBaseUrl(config: CloudTasksConfig): string {
 
 /**
  * In-process test pump used when no Cloud Tasks client is configured. Replaces
- * the previous `@workflow/world-local` fallback. Two in-memory FIFOs feed an
- * HTTP dispatcher that targets `${baseUrl}/.well-known/workflow/v1/{flow|step}`.
+ * the previous `@workflow/world-local` fallback. An in-memory FIFO feeds an
+ * HTTP dispatcher that targets `${baseUrl}/.well-known/workflow/v1/flow`
+ * (steps travel on the workflow topic and execute in the flow handler).
  */
 function createTestPump(config: CloudTasksConfig) {
   const httpTimeoutMs = config.httpTimeoutMs ?? 300_000;
   const maxAttempts = config.maxAttempts ?? 5;
   const baseBackoffMs = config.backoffDelayMs ?? 1000;
 
-  const queues: Record<Pathname, PumpEnvelope[]> = { flow: [], step: [] };
-  const wakers: Record<Pathname, Array<() => void>> = { flow: [], step: [] };
+  const queue: PumpEnvelope[] = [];
+  const wakers: Array<() => void> = [];
   let running = false;
 
   /**
@@ -133,16 +136,16 @@ function createTestPump(config: CloudTasksConfig) {
     }
   }
 
-  function enqueue(pathname: Pathname, envelope: PumpEnvelope) {
-    queues[pathname].push(envelope);
-    wakers[pathname].shift()?.();
+  function enqueue(envelope: PumpEnvelope) {
+    queue.push(envelope);
+    wakers.shift()?.();
   }
 
-  async function take(pathname: Pathname): Promise<PumpEnvelope | null> {
-    const existing = queues[pathname].shift();
+  async function take(): Promise<PumpEnvelope | null> {
+    const existing = queue.shift();
     if (existing) return existing;
     return new Promise((resolve) => {
-      wakers[pathname].push(() => resolve(queues[pathname].shift() ?? null));
+      wakers.push(() => resolve(queue.shift() ?? null));
     });
   }
 
@@ -152,11 +155,11 @@ function createTestPump(config: CloudTasksConfig) {
    * timeouts) take this path too; a transient network error must not
    * permanently swallow the message.
    */
-  function retryOrDrop(envelope: PumpEnvelope, pathname: Pathname, reason: string) {
+  function retryOrDrop(envelope: PumpEnvelope, reason: string) {
     if (envelope.attempt < maxAttempts) {
       const next: PumpEnvelope = { ...envelope, attempt: envelope.attempt + 1 };
       const backoff = baseBackoffMs * 2 ** (next.attempt - 1);
-      void delay(backoff).then(() => enqueue(pathname, next));
+      void delay(backoff).then(() => enqueue(next));
     } else {
       settle(envelope);
       console.error(
@@ -165,8 +168,8 @@ function createTestPump(config: CloudTasksConfig) {
     }
   }
 
-  async function dispatch(envelope: PumpEnvelope, pathname: Pathname): Promise<void> {
-    const url = createWorkflowUrl(resolveBaseUrl(config), { type: pathname });
+  async function dispatch(envelope: PumpEnvelope): Promise<void> {
+    const url = createWorkflowUrl(resolveBaseUrl(config), { type: 'flow' });
     let response: Response;
     try {
       response = await fetch(url, {
@@ -176,6 +179,8 @@ function createTestPump(config: CloudTasksConfig) {
           'x-vqs-queue-name': envelope.queueName,
           'x-vqs-message-id': envelope.messageId,
           'x-vqs-message-attempt': String(envelope.attempt),
+          'x-vqs-message-created-at': envelope.createdAt.toISOString(),
+          [QUEUE_AUTH_HEADER]: getQueueAuthKey(),
         },
         // Tagged-JSON transport: preserves Uint8Array payloads (runInput)
         // across the queue boundary, required for SPEC_VERSION_CURRENT.
@@ -183,7 +188,7 @@ function createTestPump(config: CloudTasksConfig) {
         signal: AbortSignal.timeout(httpTimeoutMs),
       });
     } catch (err) {
-      retryOrDrop(envelope, pathname, `fetch error: ${String(err)}`);
+      retryOrDrop(envelope, `fetch error: ${String(err)}`);
       return;
     }
 
@@ -203,25 +208,25 @@ function createTestPump(config: CloudTasksConfig) {
       }
       const timeoutSeconds = (parsed as { timeoutSeconds?: number } | null)?.timeoutSeconds;
       if (typeof timeoutSeconds === 'number') {
-        void delay(timeoutSeconds * 1000).then(() => enqueue(pathname, envelope));
+        void delay(timeoutSeconds * 1000).then(() => enqueue(envelope));
         return;
       }
     }
 
-    retryOrDrop(envelope, pathname, `HTTP ${response.status}: ${text}`);
+    retryOrDrop(envelope, `HTTP ${response.status}: ${text}`);
   }
 
-  async function loop(pathname: Pathname) {
+  async function loop() {
     while (running) {
-      const envelope = await take(pathname);
+      const envelope = await take();
       if (!envelope) continue;
       try {
-        await dispatch(envelope, pathname);
+        await dispatch(envelope);
       } catch (err) {
         // dispatch handles fetch errors itself; anything reaching here is a
         // bug in the pump. Re-queue rather than silently dropping.
-        console.error(`[world-firestore-tasks test pump] dispatch error on ${pathname}:`, err);
-        retryOrDrop(envelope, pathname, `pump error: ${String(err)}`);
+        console.error('[world-firestore-tasks test pump] dispatch error:', err);
+        retryOrDrop(envelope, `pump error: ${String(err)}`);
       }
     }
   }
@@ -230,31 +235,34 @@ function createTestPump(config: CloudTasksConfig) {
     getInflight(idempotencyKey: string): string | undefined {
       return inflightMessages.get(idempotencyKey);
     },
-    push(pathname: Pathname, envelope: PumpEnvelope, delaySeconds?: number) {
+    push(envelope: PumpEnvelope, delaySeconds?: number) {
       if (envelope.idempotencyKey) {
         inflightMessages.set(envelope.idempotencyKey, envelope.messageId);
       }
       if (delaySeconds && delaySeconds > 0) {
-        void delay(delaySeconds * 1000).then(() => enqueue(pathname, envelope));
+        void delay(delaySeconds * 1000).then(() => enqueue(envelope));
       } else {
-        enqueue(pathname, envelope);
+        enqueue(envelope);
       }
     },
     async start() {
       if (running) return;
       running = true;
-      void loop('flow');
-      void loop('step');
+      void loop();
     },
     stop() {
       running = false;
-      for (const list of Object.values(wakers)) for (const w of list) w();
+      for (const w of wakers) w();
     },
   };
 }
 
+/** Sends in flight at once during a batched fan-out. */
+const QUEUE_BATCH_CONCURRENCY = 10;
+
 export function createQueue(config: CloudTasksConfig): Queue & {
   start(): Promise<void>;
+  close(): Promise<void>;
   processAllQueuedTasks?: () => Promise<void>;
 } {
   const { client, firestore, project, location, queueName, targetUrl, deploymentId } = config;
@@ -270,12 +278,27 @@ export function createQueue(config: CloudTasksConfig): Queue & {
   const isTestAtConstruct = isTestMode();
   const parent = client?.queuePath(project, location, queueName);
 
+  // Cloud Tasks delivers from outside the process, so production shares one
+  // key through the environment instead of the per-process random key.
+  const productionAuthKey = isTestAtConstruct
+    ? undefined
+    : resolveQueueAuthKey(config.queueAuthKey);
+  const unregisterAuthKey = productionAuthKey ? registerQueueAuthKey(productionAuthKey) : undefined;
+
+  function taskHeaders(): Record<string, string> {
+    return {
+      'Content-Type': 'application/json',
+      ...(productionAuthKey && { [QUEUE_AUTH_HEADER]: productionAuthKey }),
+    };
+  }
+
   const createQueueHandler: Queue['createQueueHandler'] = (queueNamePrefix, handler) => {
     if (isTestAtConstruct) {
       return async (req: Request) => {
         const reqQueueName = req.headers.get('x-vqs-queue-name') as ValidQueueName | null;
         const reqMessageId = req.headers.get('x-vqs-message-id') as MessageId | null;
         const attemptStr = req.headers.get('x-vqs-message-attempt');
+        const createdAtStr = req.headers.get('x-vqs-message-created-at');
 
         if (!reqQueueName || !reqMessageId || !attemptStr || !req.body) {
           return Response.json({ error: 'Missing required headers or body' }, { status: 400 });
@@ -284,15 +307,21 @@ export function createQueue(config: CloudTasksConfig): Queue & {
           return Response.json({ error: 'Unhandled queue' }, { status: 400 });
         }
         const attempt = Number.parseInt(attemptStr, 10);
+        const createdAt = createdAtStr ? new Date(createdAtStr) : undefined;
         try {
+          const invocationStartedAt = Date.now();
           const body = parse<unknown>(await req.text());
           const result = await handler(body, {
             attempt,
+            deliveryCount: attempt,
+            ...(createdAt && !Number.isNaN(createdAt.getTime()) ? { createdAt } : {}),
             queueName: reqQueueName,
             messageId: reqMessageId,
+            invocationStartedAt,
           });
-          if (result && typeof result.timeoutSeconds === 'number') {
-            return Response.json({ timeoutSeconds: result.timeoutSeconds }, { status: 503 });
+          const timeoutSeconds = timeoutSecondsOf(result);
+          if (timeoutSeconds !== undefined) {
+            return Response.json({ timeoutSeconds }, { status: 503 });
           }
           return Response.json({ ok: true });
         } catch (error) {
@@ -304,6 +333,10 @@ export function createQueue(config: CloudTasksConfig): Queue & {
     // Production: Cloud Tasks delivery wire format with Firestore-backed
     // idempotent-consumer guard (Cloud Tasks is at-least-once).
     return async (req: Request) => {
+      if (productionAuthKey) {
+        const refusal = refuseUnauthenticated(req, productionAuthKey);
+        if (refusal) return refusal;
+      }
       try {
         const url = new URL(req.url);
         const receivedQueueName = url.pathname.split('/').pop() as ValidQueueName;
@@ -312,6 +345,7 @@ export function createQueue(config: CloudTasksConfig): Queue & {
           return new Response('Invalid queue', { status: 400 });
         }
 
+        const invocationStartedAt = Date.now();
         const message = parse<unknown>(await req.text());
 
         const taskName = req.headers.get('X-CloudTasks-TaskName') || '';
@@ -337,8 +371,10 @@ export function createQueue(config: CloudTasksConfig): Queue & {
 
         const result = await handler(message, {
           attempt,
+          deliveryCount: attempt,
           queueName: receivedQueueName,
           messageId: MessageId.parse(`msg_${taskId}`),
+          invocationStartedAt,
         });
 
         // { timeoutSeconds } is core's retry/sleep signal: the message must
@@ -346,16 +382,17 @@ export function createQueue(config: CloudTasksConfig): Queue & {
         // backoff, TooEarlyError). Schedule a fresh task; an unnamed task
         // is not subject to name-based dedup, and the original delivery can
         // safely be acked below.
-        if (result && typeof result.timeoutSeconds === 'number') {
+        const timeoutSeconds = timeoutSecondsOf(result);
+        if (timeoutSeconds !== undefined) {
           if (!client) throw new Error('Cloud Tasks client not initialized');
-          const delaySeconds = Math.max(0, Math.ceil(result.timeoutSeconds));
+          const delaySeconds = Math.max(0, Math.ceil(timeoutSeconds));
           await client.createTask({
             parent,
             task: {
               httpRequest: {
                 url: req.url,
                 httpMethod: 'POST' as const,
-                headers: { 'Content-Type': 'application/json' },
+                headers: taskHeaders(),
                 body: Buffer.from(stringify(message)).toString('base64'),
               },
               scheduleTime: {
@@ -385,71 +422,106 @@ export function createQueue(config: CloudTasksConfig): Queue & {
     };
   };
 
-  return {
-    async queue(name, message, opts) {
-      if (isTestMode()) {
-        const { kind } = parseQueueName(name);
-        if (opts?.idempotencyKey) {
-          const existing = testPump.getInflight(opts.idempotencyKey);
-          if (existing) {
-            return { messageId: MessageId.parse(existing) };
-          }
+  const enqueue: Queue['queue'] = async (name, message, opts) => {
+    if (isTestMode()) {
+      if (opts?.idempotencyKey) {
+        const existing = testPump.getInflight(opts.idempotencyKey);
+        if (existing) {
+          return { messageId: MessageId.parse(existing) };
         }
-        const messageId = MessageId.parse(`msg_${generateMessageId()}`);
-        testPump.push(
-          QUEUE_PATHNAMES[kind],
-          {
-            messageId,
-            queueName: name,
-            attempt: 1,
-            message,
-            idempotencyKey: opts?.idempotencyKey,
-          },
-          opts?.delaySeconds,
-        );
-        return { messageId };
       }
-
-      // Production: Cloud Tasks. Sanitized idempotency key doubles as task
-      // name for dedup (ALREADY_EXISTS = dedup hit within ~1h of completion).
-      if (!client) throw new Error('Cloud Tasks client not initialized');
-
-      const sanitizedKey = opts?.idempotencyKey ? sanitizeTaskName(opts.idempotencyKey) : undefined;
-      const task = {
-        httpRequest: {
-          url: `${targetUrl}/queue/${name}`,
-          httpMethod: 'POST' as const,
-          headers: { 'Content-Type': 'application/json' },
-          // Tagged-JSON transport: preserves Uint8Array payloads (runInput)
-          // across the queue boundary, required for SPEC_VERSION_CURRENT.
-          body: Buffer.from(stringify(message)).toString('base64'),
+      const messageId = MessageId.parse(`msg_${generateMessageId()}`);
+      testPump.push(
+        {
+          messageId,
+          queueName: name,
+          attempt: 1,
+          message,
+          createdAt: new Date(),
+          idempotencyKey: opts?.idempotencyKey,
         },
-        name: sanitizedKey
-          ? client.taskPath(project, location, queueName, sanitizedKey)
-          : undefined,
-        scheduleTime: opts?.delaySeconds
-          ? { seconds: Math.floor(Date.now() / 1000) + opts.delaySeconds }
-          : undefined,
-        dispatchDeadline,
-      };
+        opts?.delaySeconds,
+      );
+      return { messageId };
+    }
 
-      try {
-        const [response] = await client.createTask({ parent, task });
+    // Production: Cloud Tasks. Sanitized idempotency key doubles as task
+    // name for dedup (ALREADY_EXISTS = dedup hit within ~1h of completion).
+    if (!client) throw new Error('Cloud Tasks client not initialized');
 
-        // projects/PROJECT/locations/LOCATION/queues/QUEUE/tasks/TASK_ID
-        const taskId = (response.name || '').split('/').pop() || '';
-        const messageId = MessageId.parse(`msg_${taskId}`);
+    const sanitizedKey = opts?.idempotencyKey ? sanitizeTaskName(opts.idempotencyKey) : undefined;
+    const task = {
+      httpRequest: {
+        url: `${targetUrl}/queue/${name}`,
+        httpMethod: 'POST' as const,
+        headers: taskHeaders(),
+        // Tagged-JSON transport: preserves Uint8Array payloads (runInput)
+        // across the queue boundary, required for SPEC_VERSION_CURRENT.
+        body: Buffer.from(stringify(message)).toString('base64'),
+      },
+      name: sanitizedKey ? client.taskPath(project, location, queueName, sanitizedKey) : undefined,
+      scheduleTime: opts?.delaySeconds
+        ? { seconds: Math.floor(Date.now() / 1000) + opts.delaySeconds }
+        : undefined,
+      dispatchDeadline,
+    };
 
+    try {
+      const [response] = await client.createTask({ parent, task });
+
+      // projects/PROJECT/locations/LOCATION/queues/QUEUE/tasks/TASK_ID
+      const taskId = (response.name || '').split('/').pop() || '';
+      const messageId = MessageId.parse(`msg_${taskId}`);
+
+      return { messageId };
+    } catch (err) {
+      if (isAlreadyExistsError(err)) {
+        debug('duplicate task name (dedup hit)', { idempotencyKey: opts?.idempotencyKey });
+        const messageId = MessageId.parse(`msg_${sanitizedKey || 'dedup'}`);
         return { messageId };
-      } catch (err) {
-        if (isAlreadyExistsError(err)) {
-          debug('duplicate task name (dedup hit)', { idempotencyKey: opts?.idempotencyKey });
-          const messageId = MessageId.parse(`msg_${sanitizedKey || 'dedup'}`);
-          return { messageId };
-        }
-        throw err;
       }
-    },
+      throw err;
+    }
+  };
+
+  // Neither transport has a batch send, so the fan-out runs the single sends
+  // with bounded concurrency and reports each outcome in input order.
+  const queueBatch: NonNullable<Queue['queueBatch']> = async (name, messages) => {
+    const results: (QueueBatchResult | undefined)[] = Array.from({ length: messages.length });
+    let next = 0;
+    const worker = async () => {
+      for (let index = next++; index < messages.length; index = next++) {
+        const { message, opts } = messages[index]!;
+        try {
+          const { messageId } = await enqueue(name, message, opts);
+          results[index] = { messageId };
+        } catch (error) {
+          results[index] = {
+            messageId: null,
+            error: error instanceof Error ? error.message : String(error),
+            retryable: true,
+          };
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(QUEUE_BATCH_CONCURRENCY, messages.length) }, worker),
+    );
+    return results.map((result) => {
+      if (!result) throw new Error('queueBatch left a message without a result');
+      return result;
+    });
+  };
+
+  return {
+    // Test: the pump delivers over loopback with the process key. Production:
+    // every task carries the shared WORKFLOW_QUEUE_AUTH_KEY, which the runtime
+    // checks through the key source registered above.
+    queueAuthMode: 'loopback',
+
+    queue: enqueue,
+
+    queueBatch,
 
     createQueueHandler,
 
@@ -462,6 +534,11 @@ export function createQueue(config: CloudTasksConfig): Queue & {
         await testPump.start();
       }
       // Production: Cloud Tasks is push-based, nothing to start.
+    },
+
+    async close() {
+      testPump.stop();
+      unregisterAuthKey?.();
     },
   };
 }

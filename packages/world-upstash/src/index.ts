@@ -1,12 +1,15 @@
 import type { Storage, World } from '@workflow/world';
-import { SPEC_VERSION_CURRENT } from '@workflow/world';
+import { capabilities } from './capabilities.js';
+import { mintedSpecVersion } from '@workflow/world';
 import { Redis } from '@upstash/redis';
 import type { UpstashWorldConfig } from './config.js';
 import { createQueue } from './queue.js';
+import { createQueueAuthKeyStore } from './queue-auth.js';
 import {
   createEventsStorage,
   createHooksStorage,
   createRunsStorage,
+  createSnapshotsStorage,
   createStepsStorage,
 } from './storage.js';
 import { createStreamer } from './streamer.js';
@@ -15,15 +18,16 @@ import { instrumentRedis } from './util.js';
 function createStorage(
   redis: Redis,
   keyPrefix: string,
+  specVersion: number,
   maxEventsPerRun?: number,
-  claimTtlSeconds?: number,
 ): Storage {
-  const config = { redis, keyPrefix, maxEventsPerRun, claimTtlSeconds };
+  const config = { redis, keyPrefix, specVersion, maxEventsPerRun };
   return {
     runs: createRunsStorage(config),
     events: createEventsStorage(config),
     hooks: createHooksStorage(config),
     steps: createStepsStorage(config),
+    experimental_snapshots: createSnapshotsStorage(config),
   };
 }
 
@@ -53,26 +57,24 @@ export function createWorld(config: UpstashWorldConfig = {}): World {
     targetUrl: config.qstashTargetUrl,
     currentSigningKey: config.qstashCurrentSigningKey,
     nextSigningKey: config.qstashNextSigningKey,
+    dangerouslyAcceptUnsignedDeliveries: config.dangerouslyAcceptUnsignedDeliveries,
+    queueAuthKeys: createQueueAuthKeyStore(rawRedis, `${keyPrefix}queue-auth-key`),
     enableDeduplication: config.enableDeduplication,
     retries: config.qstashRetries,
     queueMode: config.queueMode,
     loopbackConcurrency: config.loopbackConcurrency,
   });
 
-  const storage = createStorage(
-    storageRedis,
-    keyPrefix,
-    config.maxEventsPerRun,
-    config.claimTtlSeconds,
-  );
+  const specVersion = mintedSpecVersion(process.env, capabilities);
+  const storage = createStorage(storageRedis, keyPrefix, specVersion, config.maxEventsPerRun);
   const streamer = createStreamer({ redis: streamerRedis, keyPrefix });
 
   return {
-    // Declare the supported spec version so core creates runs at the
-    // current spec (enabling resilient start: runInput rides the queue
-    // message and run_started can bootstrap the run). The queue transport
-    // uses the tagged-JSON codec, so Uint8Array payloads survive.
-    specVersion: SPEC_VERSION_CURRENT,
+    // Event ids are slot-numbered and allocated at the commit inside the Lua
+    // scripts. The queue transport uses the tagged-JSON codec, so Uint8Array
+    // payloads survive.
+    specVersion,
+    capabilities,
     ...storage,
     ...streamer,
     ...queue,

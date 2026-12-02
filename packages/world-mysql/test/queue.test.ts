@@ -319,6 +319,8 @@ describe.skipIf(shouldSkipTests)('MySQL Queue internals', () => {
         await handleJobFailure(db, { ...stale, attempt: 3 }, new Error('stale exhausted')),
       ).toBe(false);
       expect(await rescheduleJob(db, stale, 60_000)).toBe(false);
+      expect(await rescheduleJob(db, stale, 60_000, 'orchestrator-wait')).toBe(false);
+      expect(await rescheduleJob(db, stale, 250, 'lease-contention')).toBe(false);
 
       expect(await rowOf('msg_fence_stale')).toEqual(before);
       expect(before.status).toBe('processing');

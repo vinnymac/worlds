@@ -1,5 +1,7 @@
+import { capabilities } from './capabilities.js';
 import type { HealthCheckable } from '@fantasticfour/shared';
-import { SPEC_VERSION_CURRENT, type World } from '@workflow/world';
+import type { World } from '@workflow/world';
+import { mintedSpecVersion, reenqueueActiveRuns, SPEC_VERSION_RATE_LIMITS } from '@workflow/world';
 import { drizzle } from 'drizzle-orm/mysql2';
 import { Redis } from 'ioredis';
 import mysql from 'mysql2/promise';
@@ -7,13 +9,14 @@ import type { MysqlRedisWorldConfig } from './config.js';
 import { getHealth, type MysqlRedisHealthResult } from './health.js';
 import { createQueue } from './queue.js';
 import * as schema from './schema.js';
-import { createStorage } from './storage.js';
+import { createStorage, startPurgeBackstop } from './storage.js';
 import { createStreamer } from './streamer.js';
 
 export type MysqlRedisWorld = World &
   HealthCheckable & {
     start(): Promise<void>;
     stop(): void;
+    close(): Promise<void>;
   };
 
 export function createWorld(
@@ -28,6 +31,11 @@ export function createWorld(
       Number.parseInt(process.env.WORKFLOW_MYSQL_WORKER_CONCURRENCY || '10', 10) || 10,
   },
 ): MysqlRedisWorld {
+  const requestedSpec = Number(process.env.WORKFLOW_SPEC_VERSION);
+  if (Number.isInteger(requestedSpec) && requestedSpec > SPEC_VERSION_RATE_LIMITS) {
+    throw new Error(`MySQL + Redis World cannot mint Workflow spec ${requestedSpec}`);
+  }
+
   // Create Redis client for queue
   // Batches commands issued in the same event-loop tick into one write;
   // a win under concurrency, neutral for a single serial caller. Blocking
@@ -38,22 +46,27 @@ export function createWorld(
       ? new Redis(config.redis, { enableAutoPipelining: autoPipelining })
       : new Redis({ enableAutoPipelining: autoPipelining, ...config.redis });
 
-  // Create MySQL connection pool
-  const pool = mysql.createPool(config.databaseUrl);
+  // Create MySQL connection pool. Sized above the default worker concurrency
+  // so queue dispatches do not queue behind the mysql2 default of 10.
+  const pool = mysql.createPool({
+    uri: config.databaseUrl,
+    connectionLimit: config.connectionLimit ?? 25,
+    waitForConnections: true,
+  });
   const db = drizzle(pool, { schema, mode: 'default' });
 
   const queue = createQueue(redis, config);
-  const storage = createStorage(db, { maxEventsPerRun: config.maxEventsPerRun });
+  const storage = createStorage(db, {
+    maxEventsPerRun: config.maxEventsPerRun,
+    rateLimitScope: config.jobPrefix,
+  });
   const streamer = createStreamer(db);
 
+  let stopPurgeBackstop: (() => Promise<void>) | undefined;
+
   return {
-    // Declare the highest spec version this world supports. With spec
-    // version 3+, `start()` includes the run input in the queue message
-    // (binary-safe queue transport), which enables the resilient-start
-    // path in `events.create('run_started')`. That path is required for
-    // correctness: the runtime creates `run_created` and enqueues the
-    // workflow message in parallel, so `run_started` can win the race.
-    specVersion: SPEC_VERSION_CURRENT,
+    specVersion: mintedSpecVersion(process.env, capabilities),
+    capabilities,
     ...storage,
     ...streamer,
     ...queue,
@@ -62,9 +75,21 @@ export function createWorld(
     },
     async start() {
       await queue.start();
+      stopPurgeBackstop ??= startPurgeBackstop(db);
+      await reenqueueActiveRuns(storage.runs, queue.queue, 'world-mysql-redis');
     },
     stop() {
       queue.stop();
+      const stop = stopPurgeBackstop;
+      stopPurgeBackstop = undefined;
+      void stop?.();
+    },
+    async close() {
+      await queue.close();
+      await stopPurgeBackstop?.();
+      stopPurgeBackstop = undefined;
+      await pool.end();
+      redis.disconnect();
     },
   };
 }
@@ -73,5 +98,4 @@ export function createWorld(
 export type { MysqlRedisWorldConfig } from './config.js';
 export type { MysqlRedisHealthResult } from './health.js';
 export { getHealth } from './health.js';
-export { withDeadlockRetry, isDeadlockError } from './util.js';
 export * from './schema.js';

@@ -1,48 +1,109 @@
 import {
   EntityConflictError,
+  HookConflictError,
+  HookForceClaimedError,
   HookNotFoundError,
-  PreconditionFailedError,
+  InBandSupersededError,
   RunExpiredError,
+  RunNotSupportedError,
   TooEarlyError,
   WorkflowRunNotFoundError,
   WorkflowWorldError,
 } from '@workflow/errors';
 import type {
+  BatchEventItemResult,
+  BatchEventRequest,
+  BulkCancelWorkflowRunResult,
+  BulkCancelWorkflowRunsRequest,
+  BulkCancelWorkflowRunsResult,
+  CreateEventBatchParams,
   CreateEventParams,
   CreateEventRequest,
+  DeleteRunDataResult,
+  DeleteRunsDataRequest,
+  DeleteRunsDataResult,
   Event,
+  EventBatchResult,
+  EventLogSnapshot,
   EventResult,
+  GetEventParams,
   GetHookParams,
   GetStepParams,
   GetWorkflowRunParams,
   Hook,
+  HookClaimedFrom,
   ListEventsByCorrelationIdParams,
   ListEventsParams,
   ListHooksParams,
   ListWorkflowRunStepsParams,
   ListWorkflowRunsParams,
   PaginatedResponse,
+  EventsResolveData,
   ResolveData,
   RunCreatedEventRequest,
   Step,
   StepWithoutData,
   Storage,
+  WaitForTerminalRunStatusParams,
+  Wait,
   WorkflowRun,
   WorkflowRunWithoutData,
 } from '@workflow/world';
 import {
+  applyAttributeChanges,
+  BulkCancelWorkflowRunsRequestSchema,
+  DeleteRunsDataRequestSchema,
+  entityResolveData,
   EventSchema,
+  eventIdToSlot,
+  slotToEventId,
+  decodeSnapshotEnvelope,
+  encodeSnapshotEnvelope,
+  FIRST_EVENT_SLOT,
   HookSchema,
-  isLegacySpecVersion,
-  requiresNewerWorld,
-  SPEC_VERSION_CURRENT,
+  IN_BAND_SEQ_AT_RUN_CREATION,
+  isChildEntityCreationEvent,
+  isHookEventRequiringExistence,
+  isStartHookId,
+  isStepEventType,
+  isTerminalRunEventType,
+  isTerminalStepStatus,
+  isTerminalWorkflowRunStatus,
+  mintedSpecVersion,
+  readRunRetention,
+  START_HOOK_ADMISSION_REJECTED_CODE,
+  START_HOOK_CANDIDATE_MAX_AGE_MS,
+  StartHookSchema,
+  startHookId,
+  SPEC_VERSION_RATE_LIMITS,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM,
+  SPEC_VERSION_SUPPORTS_SLOT_IDENTITY,
   StepSchema,
-  stripEventDataRefs,
-  ulidToDate,
+  validateAttributeChanges,
+  validateAttributeEventDataSize,
+  WaitSchema,
   WorkflowRunSchema,
 } from '@workflow/world';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { Redis } from '@upstash/redis';
-import { decodeTime, monotonicFactory, ulid as ulidAt } from 'ulid';
+import { decodeTime, monotonicFactory } from 'ulid';
+import {
+  assertRateKeyAllowed,
+  decideReservation,
+  decideWake,
+  parseCreatedSlot,
+  type RateDecision,
+  type RateRequest,
+  rateKeyDigest,
+} from './rate-limits.js';
+import {
+  EARLIER_POSITION_FAILED,
+  groupBatchRequests,
+  RATE_DEFERRED,
+  refusedItem,
+} from './event-batch.js';
+import { parseStoredEvents, resolveEventData } from './stored-event.js';
 import { compact, stringify, parse } from './util.js';
 
 interface UpstashStorageConfig {
@@ -50,9 +111,37 @@ interface UpstashStorageConfig {
   keyPrefix: string;
   /** See `UpstashWorldConfig.maxEventsPerRun`. */
   maxEventsPerRun?: number;
-  /** See `UpstashWorldConfig.claimTtlSeconds`. */
-  claimTtlSeconds?: number;
+  /** The version this World stamps on writes that carry none; defaults to
+   * `mintedSpecVersion()`. */
+  specVersion?: number;
 }
+
+/** Max retries for optimistic (compare-and-swap) entity updates. Statuses
+ * only move forward (pending -> running -> terminal), so contention resolves
+ * in at most a couple of iterations; hitting this limit indicates a bug. */
+const MAX_CAS_ATTEMPTS = 5;
+
+/** Rate commits retry while other reservations move the key; each failed
+ * attempt means another commit landed, so the key always makes progress. */
+const MAX_RATE_ATTEMPTS = 64;
+
+/** Step writes `create` accepts without reading their run (upstream parity). */
+const SKIP_RUN_VALIDATION: ReadonlySet<string> = new Set(['step_completed', 'step_retrying']);
+
+/** Replans a batch makes before it reports contention. */
+const MAX_BATCH_ATTEMPTS = 32;
+
+/** Lost commits on one rate key after which a batch defers its rate items. */
+const RATE_DEFER_AFTER = 4;
+
+/** wfApplyBatch's first payload ARGV. */
+const BATCH_PAYLOAD_ARGV = 9;
+
+/** A batch's own earlier append, as a correlation's latest event. */
+const BATCH_APPEND = '\u0000batch';
+
+/** Re-read interval of `runs.waitForTerminalStatus`; REST has no push. */
+const TERMINAL_WAIT_POLL_MS = 1000;
 
 /** Per-run event ceiling reported to core, mirroring the Vercel World. */
 const DEFAULT_MAX_EVENTS_PER_RUN = 25_000;
@@ -74,130 +163,19 @@ function resolveMaxEventsPerRun(configured: number | undefined): number {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_MAX_EVENTS_PER_RUN;
 }
 
-/** Event types that may advance the per-run state marker: `hook_received` or
- * `step_completed` recorded without a `stateUpdatedAt`. Advancing on the
- * lifecycle events core sends unguarded would 412-livelock every run. */
-const EXTERNALLY_ORIGINATED_EVENT_TYPES = new Set(['hook_received', 'step_completed']);
-
-/** Default TTL for creation-event claim keys: 30 days. */
-const DEFAULT_CLAIM_TTL_SECONDS = 30 * 24 * 60 * 60;
-
-/** Resolve the creation-claim TTL: explicit config, then
- * `WORKFLOW_UPSTASH_CLAIM_TTL_SECONDS`, then the 30-day default. `0` retains
- * claims forever; anything else must be a positive integer. */
-function resolveClaimTtlSeconds(configured: number | undefined): number {
-  const validate = (value: number, source: string): number => {
-    if (!Number.isInteger(value) || value < 0) {
-      throw new TypeError(`${source} must be a non-negative integer, received ${String(value)}`);
-    }
-    return value;
-  };
-  if (configured !== undefined) {
-    return validate(configured, 'claimTtlSeconds');
-  }
-  const raw = process.env.WORKFLOW_UPSTASH_CLAIM_TTL_SECONDS;
-  if (raw !== undefined && raw !== '') {
-    return validate(Number(raw), 'WORKFLOW_UPSTASH_CLAIM_TTL_SECONDS');
-  }
-  return DEFAULT_CLAIM_TTL_SECONDS;
-}
-
-/** Epoch ms encoded in the trailing ULID of an entity id (`wevt_<ulid>`).
- * Mirrors core's decode, which strips through the LAST underscore.
- *
- * This is also the event index's sort score. Core derives `stateUpdatedAt`
- * from the LAST event the log returns, so ordering the log by anything other
- * than the eventId would let it send a value below our marker forever. */
+/** Epoch ms encoded in the trailing ULID of a legacy `wevt_<ulid>` event id.
+ * Legacy (pre-slot) runs keep time-ordered scores; slot runs never use this. */
 function eventIdTime(eventId: string): number {
   return decodeTime(eventId.slice(eventId.lastIndexOf('_') + 1));
 }
 
-/** Sentinel returned by the Lua guard prelude when the create is stale. */
-const LUA_PRECONDITION_FAILED = -9;
-
-/** Lua prelude implementing the `stateUpdatedAt` guard. An empty
- * `ARGV[argIdx]` disables it; rejection is strictly older-than so an
- * up-to-date client never livelocks. EVAL is the only atomic path here. */
-function luaStateGuard(keyIdx: number, argIdx: number): string {
-  return `
-  if ARGV[${argIdx}] ~= '' then
-    local marker = redis.call('GET', KEYS[${keyIdx}])
-    if marker and tonumber(ARGV[${argIdx}]) < tonumber(marker) then
-      return {${LUA_PRECONDITION_FAILED}, marker}
-    end
-  end
-`;
-}
-
-/** Atomically move a run between status indexes, guarded by `stateUpdatedAt`.
- * Returns [1, ''] on success, [-9, marker] when the guard rejects. */
-const LUA_TRANSITION_RUN_STATUS = `${luaStateGuard(4, 4)}
-  redis.call('SET', KEYS[1], ARGV[1])
-  redis.call('ZREM', KEYS[2], ARGV[2])
-  redis.call('ZADD', KEYS[3], tonumber(ARGV[3]), ARGV[2])
-  return {1, ''}
-`;
-
-/** Compare-and-set upgrade of a LEGACY hook token claim (a value that
- * predates inline eventIds). Only a legacy-shaped value (no `"eventId"`
- * field) is replaced, so exactly one concurrent upgrader wins — a plain SET
- * would let two racers install different canonical eventIds (last writer
- * wins) and re-open the duplicate hook_created window. New claims are never
- * legacy-shaped, so a lost CAS means a sibling redelivery of the SAME hook
- * already upgraded the claim.
- * Returns 1 when this caller's claim was installed, 0 otherwise. */
-const LUA_UPGRADE_LEGACY_TOKEN_CLAIM = `
-  local current = redis.call('GET', KEYS[1])
-  if current and not string.find(current, '"eventId"', 1, true) then
-    redis.call('SET', KEYS[1], ARGV[1])
-    return 1
-  end
-  return 0
-`;
-
-/** Atomically append an event to the log and its indexes, applying the
- * `stateUpdatedAt` guard and advancing the run state marker.
- * Returns [1, ''] on success, [-9, marker] when the guard rejects. */
-const LUA_APPEND_EVENT = `${luaStateGuard(4, 5)}
-  redis.call('SET', KEYS[1], ARGV[1])
-  redis.call('ZADD', KEYS[2], tonumber(ARGV[3]), ARGV[2])
-  if ARGV[4] == '1' then
-    redis.call('ZADD', KEYS[3], tonumber(ARGV[3]), ARGV[2])
-  end
-  if ARGV[6] ~= '' then
-    local previous = redis.call('GET', KEYS[4])
-    if not previous or tonumber(ARGV[6]) > tonumber(previous) then
-      redis.call('SET', KEYS[4], ARGV[6])
-    end
-  end
-  return {1, ''}
-`;
-
-/** Rank to resume a page from. A cursor missing from the index is a caller
- * error, not a reason to restart: `(rank ?? 0) + 1` silently skipped the
- * index's first entry. Mirrors world-redis, which rejects the same way. */
-async function resolveCursorRank(
-  redis: Redis,
-  indexKey: string,
-  cursor: string,
-  direction: 'asc' | 'desc' = 'desc',
-): Promise<number> {
-  const rank =
-    direction === 'desc'
-      ? await redis.zrevrank(indexKey, cursor)
-      : await redis.zrank(indexKey, cursor);
-  if (rank === null || rank === undefined) {
-    throw new WorkflowWorldError(`Invalid pagination cursor "${cursor}"`, { status: 400 });
-  }
-  return rank + 1;
-}
-
-/** Throw the typed 412 core matches by error name. */
-function throwPreconditionFailed(runId: string, stateUpdatedAt: number, marker: string): never {
-  throw new PreconditionFailedError(
-    `Event for run "${runId}" is stale: stateUpdatedAt ${stateUpdatedAt} predates the run's ` +
-      `state marker ${marker}`,
-  );
+/** True when the run's log predates slot identity. Covers true legacy runs
+ * (spec <= 1 or unstamped) AND v4 event-sourced runs (spec 2..5): both hold
+ * `wevt_` ULID logs scored by epoch ms, over which slot arithmetic would
+ * mint an `evnt_` id at a nonsense position. The committing Lua enforces the
+ * same boundary from the log tail itself. */
+function isPreSlotSpecVersion(v: number | undefined): boolean {
+  return v === undefined || v < SPEC_VERSION_SUPPORTS_SLOT_IDENTITY;
 }
 
 /**
@@ -233,67 +211,1300 @@ function filterRunData(
   resolveData: ResolveData,
 ): WorkflowRun | WorkflowRunWithoutData {
   if (resolveData === 'none') {
-    const { input: _, output: __, ...rest } = run;
+    const { input: _, output: __, dynamicWorkflowCode: ___, ...rest } = run;
     return { input: undefined, output: undefined, ...rest };
   }
   return run;
 }
 
 /**
- * A hook token claim, stored at `hooks:by_token:{token}`.
- *
- * The claim is the atomic arbiter for token ownership (written with SETNX).
- * It records the owning (runId, hookId) so a duplicate hook_created from the
- * same run can be told apart from a real cross-run conflict, and the
- * canonical hook_created eventId so crash-recovery retries converge on a
- * single event in the log (mirrors world-local's token claim file).
+ * Refuse creating-write fields whose capability this World does not declare.
+ * Core gates both on the capability, so reaching here means a caller skipped
+ * the gate; dropping the field would lose user data silently.
  */
-interface HookTokenClaim {
-  hookId: string;
-  runId?: string;
-  eventId?: string;
+function refuseUndeclaredStartFields(eventData: { dynamicWorkflowCodeRef?: string }): void {
+  if (eventData.dynamicWorkflowCodeRef !== undefined) {
+    throw new WorkflowWorldError(
+      'This World does not support deferred dynamic workflow code refs; send the code inline',
+      { status: 400 },
+    );
+  }
+}
+
+/** A permanent refusal of a start Hook request. */
+function startHookRejected(message: string, reason: string): WorkflowWorldError {
+  return new WorkflowWorldError(message, {
+    status: 400,
+    code: START_HOOK_ADMISSION_REJECTED_CODE,
+    reason,
+  });
+}
+
+/** Whether a candidate run id was minted past the orphan bound. */
+function startCandidateExpired(runId: string, nowMs: number): boolean {
+  let minted: number;
+  try {
+    minted = decodeTime(runId.replace(/^wrun_/, ''));
+  } catch {
+    throw startHookRejected(`Start Hook candidate "${runId}" has no ULID time`, 'invalid');
+  }
+  return nowMs - minted > START_HOOK_CANDIDATE_MAX_AGE_MS;
+}
+
+/** How long a refused candidate's decision is kept: past the orphan bound
+ * every later attempt is refused by age instead. */
+const START_HOOK_DECISION_TTL_MS = START_HOOK_CANDIDATE_MAX_AGE_MS + 60 * 60 * 1000;
+
+/** The error a script returns for a stale in-band count. */
+const IN_BAND_SUPERSEDED_REPLY = 'IN_BAND_SUPERSEDED';
+
+/** The refusal a run in terminal `status` gives an event; the idempotent
+ * repeat of `run_cancelled` is the caller's to answer first. */
+function refuseOnTerminalRun(
+  data: CreateEventRequest | RunCreatedEventRequest,
+  runId: string,
+  status: string,
+): void {
+  if (data.eventType === 'run_started') {
+    throw new RunExpiredError(`Workflow run "${runId}" is already in terminal state "${status}"`);
+  }
+  if (isTerminalRunEventType(data.eventType)) {
+    throw new EntityConflictError(`Cannot transition run from terminal state "${status}"`);
+  }
+  // A lazy step_started creates a step, so it is refused here too.
+  if (isChildEntityCreationEvent(data)) {
+    throw new EntityConflictError(
+      `Cannot create new entities on run in terminal state "${status}"`,
+    );
+  }
+  if (data.eventType === 'attr_set') {
+    throw new EntityConflictError(`Cannot set attributes on run in terminal state "${status}"`);
+  }
 }
 
 /**
- * Parse a hook token claim value.
- *
- * New format: JSON `{ runId, hookId, eventId }`; @upstash/redis
- * auto-deserialization returns it as an object. Legacy format (pre-1.4):
- * a plain hookId string with no ownership metadata.
+ * The refusal a step event (other than step_created) gets from its step and
+ * run: `step` is null when absent, `runStatus` undefined when unread.
  */
-function parseHookTokenClaim(raw: unknown): HookTokenClaim | null {
+function refuseStepEvent(
+  data: CreateEventRequest | RunCreatedEventRequest,
+  stepId: string,
+  step: Step | null,
+  lazyStart: boolean,
+  runStatus: string | undefined,
+): void {
+  if (!step) {
+    if (!lazyStart) throw new WorkflowWorldError(`Step "${stepId}" not found`, { status: 404 });
+    return;
+  }
+  // Lazy start exactly-once gate: a lazy step_started always CREATES the
+  // step. An existing step means a concurrent handler won the create;
+  // EntityConflictError maps to `skipped` in the runtime's executeStep.
+  if (lazyStart) throw new EntityConflictError(`Step "${stepId}" already created`);
+  if (isTerminalStepStatus(step.status)) {
+    throw new EntityConflictError(`Cannot modify step in terminal state "${step.status}"`);
+  }
+  // A step_started begins work nothing will consume on a finished run,
+  // so it is refused even when a redelivery finds the step running.
+  if (runStatus !== undefined && isTerminalWorkflowRunStatus(runStatus)) {
+    if (step.status !== 'running' || data.eventType === 'step_started') {
+      throw new RunExpiredError(
+        `Cannot ${data.eventType === 'step_started' ? 'start' : 'modify non-running'} step on run in terminal state "${runStatus}"`,
+      );
+    }
+  }
+}
+
+type StepUpdateRequest = Extract<
+  CreateEventRequest,
+  { eventType: 'step_started' | 'step_completed' | 'step_failed' | 'step_retrying' }
+>;
+
+/** The fields a step transition sets on its existing step. */
+function stepUpdateFields(
+  data: StepUpdateRequest,
+  existing: Step,
+  now: Date,
+): Record<string, unknown> {
+  switch (data.eventType) {
+    case 'step_started':
+      // Retry backoff gate: reject early starts so the queue redelivers
+      // after the remaining backoff instead of burning retry attempts.
+      if (existing.retryAfter && existing.retryAfter.getTime() > Date.now()) {
+        throw new TooEarlyError(
+          `Cannot start step "${data.correlationId}": retryAfter timestamp has not been reached yet`,
+          { retryAfter: Math.ceil((existing.retryAfter.getTime() - Date.now()) / 1000) },
+        );
+      }
+      return {
+        status: 'running' as const,
+        attempt: existing.attempt + 1,
+        startedAt: existing.startedAt ?? now,
+        retryAfter: undefined,
+      };
+    case 'step_completed':
+      return { status: 'completed' as const, output: data.eventData?.result, completedAt: now };
+    case 'step_failed':
+      // The serialized error is stored verbatim.
+      return { status: 'failed' as const, error: data.eventData.error, completedAt: now };
+    case 'step_retrying':
+      return {
+        status: 'pending' as const,
+        error: data.eventData.error,
+        retryAfter: data.eventData.retryAfter,
+      };
+  }
+}
+
+/** A step as step_created (or, already started, a lazy step_started) creates it. */
+function newStepEntity(
+  runId: string,
+  stepId: string,
+  creation: { stepName: string; input: unknown },
+  specVersion: number,
+  now: Date,
+  started: boolean,
+): Record<string, unknown> {
+  return {
+    runId,
+    stepId,
+    stepName: creation.stepName,
+    input: creation.input,
+    ...(started
+      ? { status: 'running' as const, attempt: 1, startedAt: now }
+      : { status: 'pending' as const, attempt: 0 }),
+    specVersion,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+/** A wait as wait_created creates it. */
+function newWaitEntity(
+  runId: string,
+  correlationId: string,
+  resumeAt: Date,
+  specVersion: number,
+  now: Date,
+): Record<string, unknown> {
+  return {
+    waitId: `${runId}-${correlationId}`,
+    runId,
+    status: 'waiting' as const,
+    resumeAt,
+    completedAt: undefined,
+    createdAt: now,
+    updatedAt: now,
+    specVersion,
+  };
+}
+
+/** The fields run_completed / run_failed set besides status and timestamps. */
+function terminalRunFields(
+  data: Extract<CreateEventRequest, { eventType: 'run_completed' | 'run_failed' }>,
+): Record<string, unknown> {
+  return data.eventType === 'run_completed'
+    ? { output: data.eventData?.output, error: undefined }
+    : { output: undefined, error: data.eventData.error, errorCode: data.eventData.errorCode };
+}
+
+// ============================================================
+// Lua Scripts for Atomic Multi-Key Writes
+// ============================================================
+// EVAL is the only atomic multi-key path over the Upstash REST transport.
+// Every script that appends an event allocates the event's slot INSIDE the
+// script: the read-max and the append happen in one EVAL, so two concurrent
+// writers can never take the same position and the log stays dense from 1.
+
+/**
+ * Shared Lua helper: append an event at the next free slot of the run's log.
+ * The by_run zset scores events by slot, so the max score + 1 IS the next
+ * position. The event id is minted here (`evnt_` + zero-padded slot) and
+ * substituted into the JSON payload via a caller-provided placeholder.
+ *
+ * Identity guard: a non-empty log whose tail is not an `evnt_` slot id is a
+ * pre-slot (`wevt_` ULID) log scored by epoch ms. Slot arithmetic over such
+ * scores would mint an `evnt_` id at a nonsense position, so the append
+ * refuses instead. The guard lives here, at the commit, so it holds even
+ * when a caller mis-routes.
+ *
+ * In-band fence: every script that appends passes its run's fence key as
+ * its LAST key and the expected in-band count ('' = out of band) as its
+ * LAST ARGV. A stale count writes nothing; an own-run append advances it.
+ */
+const LUA_APPEND_EVENT_FN = `
+  local inBand = nil
+  if ARGV[#ARGV] ~= '' then
+    inBand = tonumber(redis.call('GET', KEYS[#KEYS]) or '${IN_BAND_SEQ_AT_RUN_CREATION}')
+    if inBand ~= tonumber(ARGV[#ARGV]) then
+      return redis.error_reply('${IN_BAND_SUPERSEDED_REPLY}')
+    end
+  end
+  local function appendEvent(byRunKey, byCorrKey, eventKeyPrefix, eventJson, placeholder, foreign)
+    local top = redis.call('ZREVRANGE', byRunKey, 0, 0, 'WITHSCORES')
+    local slot = 1
+    if top[2] then
+      if string.sub(top[1], 1, 5) ~= 'evnt_' then
+        error({err = 'event log identity conflict on ' .. byRunKey
+          .. ': slot-mode append against pre-slot log tail ' .. top[1]
+          .. '; refusing to mint an evnt_ id into a ULID log'})
+      end
+      slot = tonumber(top[2]) + 1
+    end
+    local body = tostring(slot)
+    local eventId = 'evnt_' .. string.rep('0', 26 - #body) .. body
+    local json = string.gsub(eventJson, placeholder, eventId)
+    redis.call('SET', eventKeyPrefix .. eventId, json)
+    redis.call('ZADD', byRunKey, slot, eventId)
+    if byCorrKey ~= '' then
+      redis.call('ZADD', byCorrKey, slot, eventId)
+    end
+    if inBand and not foreign then
+      inBand = inBand + 1
+      redis.call('SET', KEYS[#KEYS], inBand)
+    end
+    return eventId
+  end
+`;
+
+/**
+ * Append one event. Slot mode allocates the position at the commit; explicit
+ * mode (pre-slot runs only) stores a caller-minted `wevt_` ULID with a
+ * time-based score, keeping pre-slot logs internally consistent. Explicit
+ * mode carries the mirror-image identity guard: a `wevt_` id never lands on
+ * a log whose tail is a slot id.
+ *
+ * KEYS[1] = events by run index key
+ * KEYS[2] = events by correlation index key (or placeholder)
+ * KEYS[3] = run key
+ * KEYS[4] = entity that must still exist (or placeholder)
+ * ARGV[1] = event key prefix (event:{runId}:)
+ * ARGV[2] = event JSON (with placeholder id in slot mode, final in explicit)
+ * ARGV[3] = placeholder
+ * ARGV[4] = has correlation ("1" or "0")
+ * ARGV[5] = explicit event ID ('' = allocate a slot)
+ * ARGV[6] = explicit score ('' unless explicit)
+ * ARGV[7] = reject when the run is terminal ("1" or "0")
+ * ARGV[8] = refuse unless KEYS[4] exists ("1" or "0")
+ * ARGV[9] = token key of the hook KEYS[4] to dispose ('' = none)
+ * ARGV[10] = hooks index key of that hook
+ * ARGV[11] = that hook's ID
+ * KEYS[5] = the run's resume claims hash
+ * ARGV[12] = resume ID ('' = none)
+ * ARGV[13] = hook ID the resume delivers to
+ * ARGV[14] = payload digest of the resume ('' = none)
+ * KEYS[6], ARGV[15] = in-band fence key and expected count
+ * Returns: [eventId, 0] when committed, [eventId, 1] for an earlier claim
+ *
+ * A keyed hook delivery answers with the event its resume ID already claimed,
+ * ahead of every guard, so a retry after disposal or the run's end still
+ * converges. Otherwise it claims the ID for the event it appends.
+ */
+const LUA_APPEND_EVENT = `${LUA_APPEND_EVENT_FN}
+  local function claimResume(eventId)
+    if ARGV[12] ~= '' then
+      local claim = {eventId = eventId, hookId = ARGV[13]}
+      if ARGV[14] ~= '' then
+        claim['digest'] = ARGV[14]
+      end
+      redis.call('HSET', KEYS[5], ARGV[12], cjson.encode(claim))
+    end
+    return {eventId, 0}
+  end
+  if ARGV[12] ~= '' then
+    local raw = redis.call('HGET', KEYS[5], ARGV[12])
+    if raw then
+      local claim = cjson.decode(raw)
+      if claim['hookId'] ~= ARGV[13] then
+        error({err = 'resume claim conflict: ' .. ARGV[12] .. ' belongs to another hook'})
+      end
+      if ARGV[14] ~= '' and claim['digest'] and claim['digest'] ~= ARGV[14] then
+        error({err = 'resume claim conflict: ' .. ARGV[12] .. ' carried another payload'})
+      end
+      return {claim['eventId'], 1}
+    end
+  end
+  if ARGV[7] == '1' then
+    local runJson = redis.call('GET', KEYS[3])
+    if runJson then
+      local status = cjson.decode(runJson)['status']
+      if status == 'completed' or status == 'failed' or status == 'cancelled' then
+        error({err = 'post-terminal append rejected on ' .. KEYS[1]
+          .. ': run is ' .. status})
+      end
+    end
+  end
+  if ARGV[8] == '1' and redis.call('EXISTS', KEYS[4]) == 0 then
+    error({err = 'guarded entity missing: ' .. KEYS[4]})
+  end
+  if ARGV[5] ~= '' then
+    local top = redis.call('ZREVRANGE', KEYS[1], 0, 0)
+    if top[1] and string.sub(top[1], 1, 5) == 'evnt_' then
+      error({err = 'event log identity conflict on ' .. KEYS[1]
+        .. ': legacy-mode append against slot log tail ' .. top[1]
+        .. '; refusing to mint a wevt_ id into a slot log'})
+    end
+    redis.call('SET', ARGV[1] .. ARGV[5], ARGV[2])
+    redis.call('ZADD', KEYS[1], tonumber(ARGV[6]), ARGV[5])
+    if ARGV[4] == '1' then
+      redis.call('ZADD', KEYS[2], tonumber(ARGV[6]), ARGV[5])
+    end
+    return claimResume(ARGV[5])
+  end
+  if ARGV[9] ~= '' then
+    redis.call('DEL', KEYS[4])
+    local owner = redis.call('GET', ARGV[9])
+    if owner and string.sub(owner, 1, 1) == '{' then
+      owner = cjson.decode(owner)['hookId']
+    end
+    if owner == ARGV[11] then
+      redis.call('DEL', ARGV[9])
+    end
+    redis.call('ZREM', ARGV[10], ARGV[11])
+  end
+  return claimResume(appendEvent(KEYS[1], ARGV[4] == '1' and KEYS[2] or '', ARGV[1], ARGV[2], ARGV[3]))
+`;
+
+/**
+ * Commit a decided rate event if neither the call nor its key moved since
+ * the decision, storing the key's new arrival time with it.
+ *
+ * KEYS[1] = events by run index key
+ * KEYS[2] = events by correlation index key
+ * KEYS[3] = run key
+ * KEYS[4] = rate key arrival time (or placeholder)
+ * KEYS[5] = in-band fence key
+ * ARGV[1] = event key prefix
+ * ARGV[2] = event JSON (placeholder id)
+ * ARGV[3] = placeholder
+ * ARGV[4] = the call's latest event ID read ('' = none)
+ * ARGV[5] = the rate key's arrival time read ('' = none)
+ * ARGV[6] = new arrival time in microseconds ('' = keep)
+ * ARGV[7] = unix ms at which the new arrival time lapses
+ * ARGV[8] = expected in-band count
+ * Returns: [0, ''] when the key or the call moved, [1, eventId] when committed
+ */
+const LUA_RATE_EVENT = `${LUA_APPEND_EVENT_FN}
+  local runJson = redis.call('GET', KEYS[3])
+  local status = runJson and cjson.decode(runJson)['status']
+  if not runJson or status == 'completed' or status == 'failed' or status == 'cancelled' then
+    error({err = 'post-terminal append rejected on ' .. KEYS[1]})
+  end
+  local latest = redis.call('ZREVRANGE', KEYS[2], 0, 0)[1] or ''
+  if latest ~= ARGV[4] or (redis.call('GET', KEYS[4]) or '') ~= ARGV[5] then
+    return {0, ''}
+  end
+  if ARGV[6] ~= '' then
+    redis.call('SET', KEYS[4], ARGV[6])
+    redis.call('PEXPIREAT', KEYS[4], ARGV[7])
+  end
+  return {1, appendEvent(KEYS[1], KEYS[2], ARGV[1], ARGV[2], ARGV[3])}
+`;
+
+/**
+ * Read an entity together with a digest of its raw stored bytes. The REST
+ * client auto-deserializes GET results, so JS never sees the exact stored
+ * JSON; the digest computed server-side is what the CAS scripts compare
+ * against, keeping the check byte-exact.
+ *
+ * KEYS[1] = entity key
+ * Returns: {0, '', ''} when missing, {1, 'sha1:<hex>', json} otherwise
+ */
+const LUA_GET_WITH_DIGEST = `
+  local v = redis.call('GET', KEYS[1])
+  if not v then
+    return {0, '', ''}
+  end
+  return {1, 'sha1:' .. redis.sha1hex(v), v}
+`;
+
+/**
+ * hookOwnerState(hookJson, runJson, nowMs): 'live' while the holder's run is
+ * not terminal, 'retained' while its retention runs past that, else 'free'.
+ * Mirrors `ownerState` in the storage.
+ */
+const LUA_HOOK_OWNER_STATE_FN = `
+local function hookOwnerState(hookJson, runJson, nowMs)
+  if runJson then
+    local status = cjson.decode(runJson)['status']
+    if status ~= 'completed' and status ~= 'failed' and status ~= 'cancelled' then
+      return 'live'
+    end
+  end
+  local retainUntil = hookJson and tonumber(cjson.decode(hookJson)['retainUntilMs'])
+  if retainUntil and retainUntil > tonumber(nowMs) then
+    return 'retained'
+  end
+  return 'free'
+end
+`;
+
+/**
+ * Atomically create a run entity with all its indexes AND its creation
+ * event. An existing run arbitrates duplicates: NO index or event write
+ * happens (a replayed run_created must not reset index scores, re-insert the
+ * run into the pending status index, or append a second creation event).
+ *
+ * With a start Hook (ARGV[8]) the same execution admits it: a candidate
+ * refused before stays refused (KEYS[10]); a token whose holder is live or
+ * retained refuses it and records that; otherwise the start Hook takes the
+ * token (replacing a lapsed holder) alongside the run.
+ *
+ * KEYS[1] = run key
+ * KEYS[2] = runs index key
+ * KEYS[3] = runs by name key
+ * KEYS[4] = runs by status key (pending)
+ * KEYS[5] = events by run index key
+ * KEYS[6] = events by correlation index key (or placeholder)
+ * KEYS[7] = start hook key
+ * KEYS[8] = start hook token key
+ * KEYS[9] = the run's hooks index key
+ * KEYS[10] = refused-candidate decision key
+ * ARGV[1] = run JSON
+ * ARGV[2] = run ID
+ * ARGV[3] = score (timestamp, also now for the holder's state)
+ * ARGV[4] = event JSON (placeholder id)
+ * ARGV[5] = placeholder
+ * ARGV[6] = has correlation ("1" or "0")
+ * ARGV[7] = event key prefix
+ * ARGV[8] = start hook JSON ('' = no start hook)
+ * ARGV[9] = start hook ID
+ * ARGV[10] = hook key prefix
+ * ARGV[11] = run key prefix
+ * ARGV[12] = hooks index key prefix
+ * ARGV[13] = refused decision TTL (ms)
+ * Returns: [1, '', eventId] when created, [0, runJson, ''] on replay,
+ *          [3, holderRunId, ''] when the start Hook is refused
+ */
+const LUA_CREATE_RUN_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_HOOK_OWNER_STATE_FN}
+  local existing = redis.call('GET', KEYS[1])
+  if existing then
+    return {0, existing, ''}
+  end
+  if ARGV[8] ~= '' then
+    local refusedBy = redis.call('GET', KEYS[10])
+    if refusedBy then
+      return {3, refusedBy, ''}
+    end
+    local holder = redis.call('GET', KEYS[8])
+    if holder and string.sub(holder, 1, 1) == '{' then
+      holder = cjson.decode(holder)['hookId']
+    end
+    local holderJson = holder and redis.call('GET', ARGV[10] .. holder)
+    if holderJson then
+      local holderRunId = cjson.decode(holderJson)['runId']
+      local state = hookOwnerState(holderJson, redis.call('GET', ARGV[11] .. holderRunId), ARGV[3])
+      if state ~= 'free' then
+        redis.call('SET', KEYS[10], holderRunId, 'PX', ARGV[13])
+        return {3, holderRunId, ''}
+      end
+      redis.call('DEL', ARGV[10] .. holder)
+      redis.call('ZREM', ARGV[12] .. holderRunId, holder)
+    end
+    redis.call('SET', KEYS[8], ARGV[9])
+    redis.call('SET', KEYS[7], ARGV[8])
+    redis.call('ZADD', KEYS[9], tonumber(ARGV[3]), ARGV[9])
+  end
+  redis.call('SET', KEYS[1], ARGV[1])
+  local score = tonumber(ARGV[3])
+  redis.call('ZADD', KEYS[2], score, ARGV[2])
+  redis.call('ZADD', KEYS[3], score, ARGV[2])
+  redis.call('ZADD', KEYS[4], score, ARGV[2])
+  local eventId = appendEvent(KEYS[5], ARGV[6] == '1' and KEYS[6] or '', ARGV[7], ARGV[4], ARGV[5])
+  return {1, '', eventId}
+`;
+
+/**
+ * Atomically create a step entity with its index AND its creation event.
+ * SETNX arbitrates duplicates: a replayed step_created appends nothing, and
+ * the same claim is the exactly-once gate for lazy step_started creation,
+ * which passes its step_started event too so the claim, the synthetic
+ * step_created, and the start commit together. A run already in a terminal
+ * status index refuses, closing the window after the JS validation read.
+ *
+ * KEYS[1] = step key
+ * KEYS[2] = steps index key
+ * KEYS[3] = events by run index key
+ * KEYS[4] = events by correlation index key
+ * KEYS[5..7] = completed, failed, cancelled run status index keys
+ * ARGV[1] = step JSON
+ * ARGV[2] = step ID (correlationId)
+ * ARGV[3] = score (timestamp)
+ * ARGV[4] = event JSON (placeholder id)
+ * ARGV[5] = placeholder
+ * ARGV[6] = event key prefix
+ * ARGV[7] = step_started event JSON for a lazy start ('' = none)
+ * ARGV[8] = step_started placeholder
+ * ARGV[9] = run ID
+ * Returns: [1, '', eventId, startedEventId] when created,
+ *          [0, stepJson, '', ''] on replay, [2, '', '', ''] on a terminal run
+ */
+const LUA_CREATE_STEP_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
+  for i = 5, 7 do
+    if redis.call('ZSCORE', KEYS[i], ARGV[9]) then
+      return {2, '', '', ''}
+    end
+  end
+  local wasCreated = redis.call('SETNX', KEYS[1], ARGV[1])
+  if wasCreated == 0 then
+    return {0, redis.call('GET', KEYS[1]), '', ''}
+  end
+  redis.call('ZADD', KEYS[2], tonumber(ARGV[3]), ARGV[2])
+  local eventId = appendEvent(KEYS[3], KEYS[4], ARGV[6], ARGV[4], ARGV[5])
+  local startedEventId = ''
+  if ARGV[7] ~= '' then
+    startedEventId = appendEvent(KEYS[3], KEYS[4], ARGV[6], ARGV[7], ARGV[8])
+  end
+  return {1, '', eventId, startedEventId}
+`;
+
+/**
+ * Atomically update an entity (step or run) via compare-and-swap, with no
+ * index moves.
+ *
+ * KEYS[1] = entity key
+ * ARGV[1] = 'sha1:' + SHA-1 of the expected current JSON
+ * ARGV[2] = updated JSON
+ * Returns: -1 if the entity doesn't exist, 0 on CAS mismatch, 1 on success
+ */
+const LUA_CAS_UPDATE_ENTITY = `
+  local existing = redis.call('GET', KEYS[1])
+  if not existing then
+    return -1
+  end
+  if 'sha1:' .. redis.sha1hex(existing) ~= ARGV[1] then
+    return 0
+  end
+  redis.call('SET', KEYS[1], ARGV[2])
+  return 1
+`;
+
+/**
+ * Atomically apply an attr_set: dedup check, run-entity CAS, and event append
+ * fused in one script, mirroring the hook token claim pattern of
+ * LUA_CREATE_HOOK_WITH_EVENT. The dedup arbiter is the event log itself (the
+ * by-correlation index): a workflow-writer correlationId that already holds
+ * an event is a replay. Because the dedup marker IS the committed event, a
+ * crash can never strand a claim without its apply (the pre-fusion defect),
+ * a CAS mismatch leaves nothing behind so the retry works, and the dedup
+ * lives exactly as long as the log with no TTL to expire.
+ *
+ * KEYS[1] = run key
+ * KEYS[2] = events by run index key
+ * KEYS[3] = events by correlation index key (or placeholder)
+ * ARGV[1] = 'sha1:' + SHA-1 of the expected current run JSON
+ * ARGV[2] = updated run JSON
+ * ARGV[3] = event JSON (placeholder id)
+ * ARGV[4] = placeholder
+ * ARGV[5] = event key prefix
+ * ARGV[6] = has correlation ("1" or "0")
+ * ARGV[7] = dedup by correlation ("1" or "0"; workflow-writer only)
+ * Returns: [-1, ''] when the run doesn't exist, [2, ''] on duplicate,
+ *          [0, ''] on CAS mismatch, [1, eventId] on success
+ */
+const LUA_CAS_ATTR_SET_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
+  local existing = redis.call('GET', KEYS[1])
+  if not existing then
+    return {-1, ''}
+  end
+  if ARGV[7] == '1' and redis.call('ZCARD', KEYS[3]) > 0 then
+    return {2, ''}
+  end
+  if 'sha1:' .. redis.sha1hex(existing) ~= ARGV[1] then
+    return {0, ''}
+  end
+  redis.call('SET', KEYS[1], ARGV[2])
+  local eventId = appendEvent(KEYS[2], ARGV[6] == '1' and KEYS[3] or '', ARGV[5], ARGV[3], ARGV[4])
+  return {1, eventId}
+`;
+
+/**
+ * Atomically claim a hook token and create the hook entity, indexes, and
+ * creation event, taking the token from another run when forced. The caller
+ * reads the current owner first and states what it saw (ARGV[8] owning hookId
+ * or '', ARGV[9] the owner's state as of ARGV[12]); if either changed the
+ * script writes nothing and returns 3 so the caller re-plans. ARGV[7] mode:
+ * - create: no other owner; claim the token.
+ * - conflict: keep the owner; append ARGV[4], a hook_conflict, instead.
+ * - replace: the owner is free; delete its hook and take the token.
+ * - claim: append ARGV[10], the owner's hook_disposed{forceClaimedBy}, to the
+ *   owner's log while its run is live, delete the owner's hook, re-point
+ *   the token, then create ours. Deleting the owner's hook is what refuses
+ *   any later hook_received for it (see the append script's guard).
+ * A v4-era claim stores `{ hookId, ... }` JSON rather than the bare hookId.
+ *
+ * KEYS[1] = hook key
+ * KEYS[2] = hooks by token key
+ * KEYS[3] = hooks index key
+ * KEYS[4] = events by run index key
+ * KEYS[5] = events by correlation index key
+ * KEYS[6..10] = owner's hook, run, hooks index, events index and correlation
+ *   index keys (placeholders when unowned)
+ * ARGV[1] = hook JSON
+ * ARGV[2] = hook ID (correlationId)
+ * ARGV[3] = score (timestamp)
+ * ARGV[4] = event JSON (placeholder id)
+ * ARGV[5] = placeholder
+ * ARGV[6] = event key prefix
+ * ARGV[7] = mode
+ * ARGV[8] = expected owning hook ID
+ * ARGV[9] = expected owner state (live, retained or free)
+ * ARGV[10] = owner's disposal event JSON (placeholder id)
+ * ARGV[11] = owner's event key prefix
+ * ARGV[12] = now (epoch ms) the owner state is judged at
+ * Returns: [3, '', ''] when the owner changed,
+ *          [2, owningHookId, eventId] on a recorded conflict,
+ *          [0, hookJson, ''] when the hook already exists,
+ *          [1, '', eventId] on success
+ */
+const LUA_CREATE_HOOK_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_HOOK_OWNER_STATE_FN}
+  local existing = redis.call('GET', KEYS[1])
+  if existing then
+    return {0, existing, ''}
+  end
+  local owner = redis.call('GET', KEYS[2])
+  if owner and string.sub(owner, 1, 1) == '{' then
+    owner = cjson.decode(owner)['hookId']
+  end
+  if (owner or '') ~= ARGV[8] then
+    return {3, '', ''}
+  end
+  if owner and owner ~= ARGV[2] then
+    local state = hookOwnerState(redis.call('GET', KEYS[6]), redis.call('GET', KEYS[7]), ARGV[12])
+    if state ~= ARGV[9] then
+      return {3, '', ''}
+    end
+    if ARGV[7] == 'conflict' then
+      return {2, owner, appendEvent(KEYS[4], KEYS[5], ARGV[6], ARGV[4], ARGV[5])}
+    end
+    if ARGV[7] ~= 'claim' and not (ARGV[7] == 'replace' and state == 'free') then
+      error({err = 'hook create planned as ' .. ARGV[7] .. ' over ' .. state .. ' owner ' .. owner})
+    end
+    if state == 'live' then
+      appendEvent(KEYS[9], KEYS[10], ARGV[11], ARGV[10], ARGV[5], true)
+    end
+    redis.call('DEL', KEYS[6])
+    redis.call('ZREM', KEYS[8], owner)
+  end
+  redis.call('SET', KEYS[2], ARGV[2])
+  redis.call('SET', KEYS[1], ARGV[1])
+  redis.call('ZADD', KEYS[3], tonumber(ARGV[3]), ARGV[2])
+  local eventId = appendEvent(KEYS[4], KEYS[5], ARGV[6], ARGV[4], ARGV[5])
+  return {1, '', eventId}
+`;
+
+/**
+ * Atomically create a wait entity with its index AND its creation event.
+ * SETNX arbitrates duplicates so concurrent replays cannot append a second
+ * wait_created event.
+ *
+ * KEYS[1] = wait key
+ * KEYS[2] = waits by run index key
+ * KEYS[3] = events by run index key
+ * KEYS[4] = events by correlation index key
+ * KEYS[5] = run key, refused here too when terminal
+ * ARGV[1] = wait JSON
+ * ARGV[2] = wait correlation ID
+ * ARGV[3] = score (timestamp)
+ * ARGV[4] = event JSON (placeholder id)
+ * ARGV[5] = placeholder
+ * ARGV[6] = event key prefix
+ * Returns: [1, '', eventId] when created, [0, waitJson, ''] on replay
+ */
+const LUA_CREATE_WAIT_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
+  local runJson = redis.call('GET', KEYS[5])
+  if runJson then
+    local status = cjson.decode(runJson)['status']
+    if status == 'completed' or status == 'failed' or status == 'cancelled' then
+      error({err = 'post-terminal append rejected on ' .. KEYS[3]
+        .. ': run is ' .. status})
+    end
+  end
+  local wasCreated = redis.call('SETNX', KEYS[1], ARGV[1])
+  if wasCreated == 0 then
+    return {0, redis.call('GET', KEYS[1]), ''}
+  end
+  redis.call('ZADD', KEYS[2], tonumber(ARGV[3]), ARGV[2])
+  local eventId = appendEvent(KEYS[3], KEYS[4], ARGV[6], ARGV[4], ARGV[5])
+  return {1, '', eventId}
+`;
+
+/**
+ * Atomically complete a wait via compare-and-swap AND store its
+ * wait_completed event. The CAS makes concurrent completions lose cleanly:
+ * the loser re-reads, sees status 'completed', and rejects with
+ * EntityConflictError instead of appending a duplicate event.
+ *
+ * Terminal fence: the run status is re-read at the commit, so a delivery
+ * that lost a race to run_completed/run_failed/run_cancelled is refused
+ * instead of landing behind the terminal event.
+ *
+ * KEYS[1] = wait key
+ * KEYS[2] = events by run index key
+ * KEYS[3] = events by correlation index key
+ * KEYS[4] = run key
+ * ARGV[1] = 'sha1:' + SHA-1 of the expected current wait JSON
+ * ARGV[2] = updated wait JSON
+ * ARGV[3] = event JSON (placeholder id)
+ * ARGV[4] = placeholder
+ * ARGV[5] = event key prefix
+ * Returns: [-2, status] when the run is terminal, [-1, ''] if the wait
+ *          doesn't exist, [0, ''] on CAS mismatch, [1, eventId] on success
+ */
+const LUA_CAS_COMPLETE_WAIT_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
+  local runJson = redis.call('GET', KEYS[4])
+  if runJson then
+    local status = cjson.decode(runJson)['status']
+    if status == 'completed' or status == 'failed' or status == 'cancelled' then
+      return {-2, status}
+    end
+  end
+  local existing = redis.call('GET', KEYS[1])
+  if not existing then
+    return {-1, ''}
+  end
+  if 'sha1:' .. redis.sha1hex(existing) ~= ARGV[1] then
+    return {0, ''}
+  end
+  redis.call('SET', KEYS[1], ARGV[2])
+  local eventId = appendEvent(KEYS[2], KEYS[3], ARGV[5], ARGV[3], ARGV[4])
+  return {1, eventId}
+`;
+
+/**
+ * A single-orchestrator run's in-band wait_completed, decided from the log:
+ * the run's end deletes wait entities, yet the completion must still land.
+ * The wait's correlation index says whether it was created and completed.
+ *
+ * KEYS[1..3] = as LUA_CAS_COMPLETE_WAIT_WITH_EVENT
+ * ARGV[1] = 'sha1:' + SHA-1 of the wait JSON read, '' when there was none
+ * ARGV[2..5] = as LUA_CAS_COMPLETE_WAIT_WITH_EVENT
+ * Returns: [-1, ''] with no wait_created, [0, ''] when already completed,
+ *          [2, ''] when the wait entity changed, [1, eventId] on success
+ */
+const LUA_COMPLETE_WAIT_FROM_LOG = `${LUA_APPEND_EVENT_FN}
+  local created = false
+  for _, id in ipairs(redis.call('ZRANGE', KEYS[3], 0, -1)) do
+    local raw = redis.call('GET', ARGV[5] .. id)
+    if raw then
+      local eventType = string.match(raw, '^{"eventType":"([^"]*)"')
+        or cjson.decode(raw)['eventType']
+      if eventType == 'wait_completed' then return {0, ''} end
+      if eventType == 'wait_created' then created = true end
+    end
+  end
+  if not created then return {-1, ''} end
+  local existing = redis.call('GET', KEYS[1])
+  if (existing and 'sha1:' .. redis.sha1hex(existing) or '') ~= ARGV[1] then
+    return {2, ''}
+  end
+  if existing then redis.call('SET', KEYS[1], ARGV[2]) end
+  local eventId = appendEvent(KEYS[2], KEYS[3], ARGV[5], ARGV[3], ARGV[4])
+  return {1, eventId}
+`;
+
+/**
+ * Shared Lua helpers for zero retention (`$retention` = 0).
+ *
+ * `purgeRunData` deletes a finished run's user data in place and sets the
+ * expiry marker that every later write checks. Steps and events are rebuilt
+ * from an allowlist of scalar fields, so no payload survives and a purged
+ * event still carries its id, type, correlation, and time. Stream chunks
+ * keep their positions with empty data, and the closed flag is untouched,
+ * so readers still see where a stream ends. Resume claims go too, so a later
+ * retry meets the expired run. The caller writes the purged run entity itself.
+ */
+const LUA_PURGE_RUN_FN = `
+  local PURGED_STEP_FIELDS = {'runId', 'stepId', 'stepName', 'status', 'attempt',
+    'startedAt', 'completedAt', 'createdAt', 'updatedAt', 'retryAfter', 'specVersion'}
+  local PURGED_EVENT_FIELDS = {'eventId', 'eventType', 'correlationId', 'runId',
+    'createdAt', 'specVersion', 'resumeId'}
+  local function keepFields(json, fields)
+    local source = cjson.decode(json)
+    local kept = {}
+    for _, field in ipairs(fields) do
+      local value = source[field]
+      if value ~= nil and value ~= cjson.null then
+        kept[field] = value
+      end
+    end
+    return cjson.encode(kept)
+  end
+  local function purgeRunData(markerKey, stepsIdx, stepKeyPrefix, eventsIdx, eventKeyPrefix,
+      streamsByRun, streamKeyPrefix, resumesKey)
+    redis.call('SET', markerKey, '1')
+    redis.call('DEL', resumesKey)
+    for _, stepId in ipairs(redis.call('ZRANGE', stepsIdx, 0, -1)) do
+      local key = stepKeyPrefix .. stepId
+      local raw = redis.call('GET', key)
+      if raw then
+        redis.call('SET', key, keepFields(raw, PURGED_STEP_FIELDS))
+      end
+    end
+    for _, eventId in ipairs(redis.call('ZRANGE', eventsIdx, 0, -1)) do
+      local key = eventKeyPrefix .. eventId
+      local raw = redis.call('GET', key)
+      if raw then
+        redis.call('SET', key, keepFields(raw, PURGED_EVENT_FIELDS))
+      end
+    end
+    for _, name in ipairs(redis.call('SMEMBERS', streamsByRun)) do
+      local key = streamKeyPrefix .. name .. ':chunks'
+      local length = redis.call('LLEN', key)
+      for i = 0, length - 1 do
+        redis.call('LSET', key, i, '')
+      end
+    end
+  end
+`;
+
+/** Release a finished run's hooks (honoring retention), waits and snapshot. */
+const LUA_RELEASE_RUN_FN = `
+  local function releaseRun(hooksIdx, waitsIdx, snapshotKey, hookPrefix, tokenPrefix, waitPrefix, nowMs)
+    local keptUntil = 0
+    for _, hookId in ipairs(redis.call('ZRANGE', hooksIdx, 0, -1)) do
+      local hookKey = hookPrefix .. hookId
+      local raw = redis.call('GET', hookKey)
+      local hook = raw and cjson.decode(raw) or {}
+      local tokenKey = type(hook['token']) == 'string' and tokenPrefix .. hook['token'] or nil
+      local owner = tokenKey and redis.call('GET', tokenKey)
+      if owner and string.sub(owner, 1, 1) == '{' then
+        local ok, claim = pcall(cjson.decode, owner)
+        owner = ok and type(claim) == 'table' and claim['hookId'] or owner
+      end
+      local retainUntil = tonumber(hook['retainUntilMs'])
+      if retainUntil and retainUntil > nowMs then
+        -- Retained: readable, refusing deliveries, holding its token.
+        redis.call('PEXPIREAT', hookKey, retainUntil)
+        if owner == hookId then
+          redis.call('PEXPIREAT', tokenKey, retainUntil)
+        end
+        keptUntil = math.max(keptUntil, retainUntil)
+      else
+        if owner == hookId then
+          redis.call('DEL', tokenKey)
+        end
+        redis.call('DEL', hookKey)
+        redis.call('ZREM', hooksIdx, hookId)
+      end
+    end
+    if keptUntil > 0 then
+      redis.call('PEXPIREAT', hooksIdx, keptUntil)
+    else
+      redis.call('DEL', hooksIdx)
+    end
+    for _, correlationId in ipairs(redis.call('ZRANGE', waitsIdx, 0, -1)) do
+      redis.call('DEL', waitPrefix .. correlationId)
+    end
+    redis.call('DEL', waitsIdx)
+    redis.call('DEL', snapshotKey)
+  end
+`;
+
+/**
+ * Atomically transition a run (CAS + status index move) AND append its
+ * event. Terminal transitions also release the run's hooks (but keep a hook
+ * whose retention runs past ARGV[4], expiring then) and waits, and
+ * with zero retention purge its user data, all in the same EVAL: no reader
+ * can see the terminal event without the cleanup, and no late write can land
+ * between the terminal commit and the purge.
+ *
+ * KEYS[1] = run key
+ * KEYS[2] = old status index key
+ * KEYS[3] = new status index key
+ * KEYS[4] = events by run index key
+ * KEYS[5] = hooks by run index key
+ * KEYS[6] = waits by run index key
+ * KEYS[7] = run expiry marker key
+ * KEYS[8] = steps by run index key
+ * KEYS[9] = streams by run set key
+ * KEYS[10] = snapshot key
+ * KEYS[11] = resume claims hash
+ * KEYS[12] = in-band fence key
+ * ARGV[1] = 'sha1:' + SHA-1 of the expected current run JSON
+ * ARGV[2] = updated run JSON
+ * ARGV[3] = run ID
+ * ARGV[4] = status index score
+ * ARGV[5] = event JSON (placeholder id; '' = record no event)
+ * ARGV[6] = placeholder
+ * ARGV[7] = event key prefix
+ * ARGV[8] = release hooks, waits and the snapshot ("1" or "0")
+ * ARGV[9] = purged run JSON ('' = keep the data)
+ * ARGV[10] = hook key prefix
+ * ARGV[11] = hook token key prefix
+ * ARGV[12] = wait key prefix (run-scoped)
+ * ARGV[13] = step key prefix (run-scoped)
+ * ARGV[14] = stream key prefix (run-scoped)
+ * Returns: [-1, ''] if the run doesn't exist, [0, ''] on CAS mismatch,
+ *          [1, eventId] on success
+ */
+const LUA_RUN_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}${LUA_PURGE_RUN_FN}${LUA_RELEASE_RUN_FN}
+  local existing = redis.call('GET', KEYS[1])
+  if not existing then
+    return {-1, ''}
+  end
+  if 'sha1:' .. redis.sha1hex(existing) ~= ARGV[1] then
+    return {0, ''}
+  end
+  redis.call('SET', KEYS[1], ARGV[2])
+  redis.call('ZREM', KEYS[2], ARGV[3])
+  redis.call('ZADD', KEYS[3], tonumber(ARGV[4]), ARGV[3])
+  local eventId = ''
+  if ARGV[5] ~= '' then
+    eventId = appendEvent(KEYS[4], '', ARGV[7], ARGV[5], ARGV[6])
+  end
+  if ARGV[8] == '1' then
+    releaseRun(KEYS[5], KEYS[6], KEYS[10], ARGV[10], ARGV[11], ARGV[12], tonumber(ARGV[4]))
+  end
+  if ARGV[9] ~= '' then
+    redis.call('SET', KEYS[1], ARGV[9])
+    purgeRunData(KEYS[7], KEYS[8], ARGV[13], KEYS[4], ARGV[7], KEYS[9], ARGV[14], KEYS[11])
+  end
+  return {1, eventId}
+`;
+
+/**
+ * Commit a planned event batch in one execution: every guard the plan was
+ * decided under is checked before anything is written, so the block lands at
+ * consecutive slots with no other writer in between, or not at all.
+ *
+ * KEYS[1] = events by run index key
+ * KEYS[2] = run key
+ * KEYS[3] = hooks by run index key
+ * KEYS[4] = waits by run index key
+ * KEYS[5] = steps by run index key
+ * KEYS[6] = streams by run set key
+ * KEYS[7] = snapshot key
+ * KEYS[8] = resume claims hash
+ * KEYS[9] = expiry marker key
+ * KEYS[10] = in-band fence key
+ * ARGV[1] = plan JSON: {guards: [kind, key, expected][], ops: op[]}. A 'get'
+ *   guard expects 'sha1:' + SHA-1 of the key's value ('' = absent), a 'top'
+ *   guard the latest member of a correlation index ('' = empty).
+ * ARGV[2] = event key prefix
+ * ARGV[3] = now (ms), for hook retention
+ * ARGV[4..8] = hook, hook token, wait, step and run stream key prefixes
+ * ARGV[9..] = payloads the ops name by ARGV index; the last ARGV is the fence
+ * Ops (ARGV indexes as numbers, 0 = none):
+ *   {'append', corrKey|'', event, scrubbedEvent, placeholder}
+ *   {'set', key, value, scrubbedValue}
+ *   {'zadd', key, score, member} / {'zrem', key, member}
+ *   {'tat', key, value, expireAtMs}
+ *   {'release'} / {'purge', purgedRun}
+ * The scrubbed variants are stored once the run's data was purged.
+ * Returns: [0, key] when a guard failed (nothing written), else
+ *          [1, eventId, scrubbed (0|1), ...] per append
+ */
+const LUA_APPLY_BATCH = `${LUA_APPEND_EVENT_FN}${LUA_PURGE_RUN_FN}${LUA_RELEASE_RUN_FN}
+  local plan = cjson.decode(ARGV[1])
+  for _, guard in ipairs(plan.guards) do
+    local have
+    if guard[1] == 'top' then
+      have = redis.call('ZREVRANGE', guard[2], 0, 0)[1] or ''
+    else
+      local raw = redis.call('GET', guard[2])
+      have = raw and 'sha1:' .. redis.sha1hex(raw) or ''
+    end
+    if have ~= guard[3] then
+      return {0, guard[2]}
+    end
+  end
+  local function pick(full, scrubbed)
+    if scrubbed > 0 and redis.call('EXISTS', KEYS[9]) == 1 then
+      return ARGV[scrubbed], 1
+    end
+    return ARGV[full], 0
+  end
+  local reply = {1}
+  for _, op in ipairs(plan.ops) do
+    local kind = op[1]
+    if kind == 'append' then
+      local json, scrubbed = pick(op[3], op[4])
+      reply[#reply + 1] = appendEvent(KEYS[1], op[2], ARGV[2], json, op[5])
+      reply[#reply + 1] = scrubbed
+    elseif kind == 'set' then
+      redis.call('SET', op[2], (pick(op[3], op[4])))
+    elseif kind == 'zadd' then
+      redis.call('ZADD', op[2], op[3], op[4])
+    elseif kind == 'zrem' then
+      redis.call('ZREM', op[2], op[3])
+    elseif kind == 'tat' then
+      redis.call('SET', op[2], op[3])
+      redis.call('PEXPIREAT', op[2], op[4])
+    elseif kind == 'release' then
+      releaseRun(KEYS[3], KEYS[4], KEYS[7], ARGV[4], ARGV[5], ARGV[6], tonumber(ARGV[3]))
+    elseif kind == 'purge' then
+      redis.call('SET', KEYS[2], ARGV[op[2]])
+      purgeRunData(KEYS[9], KEYS[5], ARGV[7], KEYS[1], ARGV[2], KEYS[6], ARGV[8], KEYS[8])
+    else
+      error({err = 'unknown batch op ' .. tostring(kind)})
+    end
+  end
+  return reply
+`;
+
+/**
+ * Atomically transition a step (CAS) AND append its event. A run whose data
+ * was purged stores the caller's scrubbed variants instead, so a step that
+ * finishes after its run cannot write user data back. With the refuse flag,
+ * a run already in a terminal status index refuses the write.
+ *
+ * KEYS[1] = step key
+ * KEYS[2] = events by run index key
+ * KEYS[3] = events by correlation index key
+ * KEYS[4] = run expiry marker key
+ * KEYS[5..7] = completed, failed, cancelled run status index keys
+ * ARGV[1] = 'sha1:' + SHA-1 of the expected current step JSON
+ * ARGV[2] = updated step JSON
+ * ARGV[3] = updated step JSON without user data
+ * ARGV[4] = event JSON (placeholder id)
+ * ARGV[5] = event JSON without user data (placeholder id)
+ * ARGV[6] = placeholder
+ * ARGV[7] = event key prefix
+ * ARGV[8] = run ID
+ * ARGV[9] = refuse when the run is terminal ("1" or "0")
+ * Returns: [-2, ''] when refused on a terminal run, [-1, ''] if the step
+ *          doesn't exist, [0, ''] on CAS mismatch, [1, eventId] on success,
+ *          [2, eventId] when the scrubbed variants were stored
+ */
+const LUA_STEP_TRANSITION_WITH_EVENT = `${LUA_APPEND_EVENT_FN}
+  if ARGV[9] == '1' then
+    for i = 5, 7 do
+      if redis.call('ZSCORE', KEYS[i], ARGV[8]) then
+        return {-2, ''}
+      end
+    end
+  end
+  local existing = redis.call('GET', KEYS[1])
+  if not existing then
+    return {-1, ''}
+  end
+  if 'sha1:' .. redis.sha1hex(existing) ~= ARGV[1] then
+    return {0, ''}
+  end
+  local expired = redis.call('EXISTS', KEYS[4]) == 1
+  redis.call('SET', KEYS[1], expired and ARGV[3] or ARGV[2])
+  local eventId = appendEvent(KEYS[2], KEYS[3], ARGV[7], expired and ARGV[5] or ARGV[4], ARGV[6])
+  return {expired and 2 or 1, eventId}
+`;
+
+/**
+ * Delete a finished run's user data on demand (`runs.deleteDataMany`). The
+ * CAS pins the run the caller checked for a terminal status.
+ *
+ * KEYS[1] = run key
+ * KEYS[2] = run expiry marker key
+ * KEYS[3] = steps by run index key
+ * KEYS[4] = events by run index key
+ * KEYS[5] = streams by run set key
+ * KEYS[6] = resume claims hash
+ * ARGV[1] = 'sha1:' + SHA-1 of the expected current run JSON
+ * ARGV[2] = purged run JSON
+ * ARGV[3] = step key prefix (run-scoped)
+ * ARGV[4] = event key prefix
+ * ARGV[5] = stream key prefix (run-scoped)
+ * Returns: -1 if the run doesn't exist, 0 on CAS mismatch, 1 on success
+ */
+/**
+ * Store a run's snapshot envelope unless the run has ended; the terminal
+ * transition deletes the snapshot in its own script, so none outlives it.
+ *
+ * KEYS[1] = run key
+ * KEYS[2..4] = completed, failed, cancelled run status index keys
+ * KEYS[5] = snapshot key
+ * ARGV[1] = run ID
+ * ARGV[2] = base64 envelope
+ * Returns: -1 if the run doesn't exist, 0 if it has ended, 1 when stored
+ */
+const LUA_SAVE_SNAPSHOT = `
+  if redis.call('EXISTS', KEYS[1]) == 0 then
+    return -1
+  end
+  for i = 2, 4 do
+    if redis.call('ZSCORE', KEYS[i], ARGV[1]) then
+      return 0
+    end
+  end
+  redis.call('SET', KEYS[5], ARGV[2])
+  return 1
+`;
+
+const LUA_PURGE_RUN = `${LUA_PURGE_RUN_FN}
+  local existing = redis.call('GET', KEYS[1])
+  if not existing then
+    return -1
+  end
+  if 'sha1:' .. redis.sha1hex(existing) ~= ARGV[1] then
+    return 0
+  end
+  redis.call('SET', KEYS[1], ARGV[2])
+  purgeRunData(KEYS[2], KEYS[3], ARGV[3], KEYS[4], ARGV[4], KEYS[5], ARGV[5], KEYS[6])
+  return 1
+`;
+
+/**
+ * Read a run's log tail and in-band count in one round trip.
+ *
+ * KEYS[1] = events by run index key
+ * KEYS[2] = in-band fence key
+ * Returns: [tailEventId, tailScore, inBandCount] ('' when absent)
+ */
+const LUA_READ_SNAPSHOT = `
+  local top = redis.call('ZREVRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+  return {top[1] or '', top[2] or '', redis.call('GET', KEYS[2]) or ''}
+`;
+
+/**
+ * Resolve a pagination cursor to its rank in the index. A cursor that no
+ * longer resolves (bogus input, or the entity was deleted while paginating)
+ * fails loudly instead of silently skipping the first item of the index.
+ */
+async function resolveCursorRank(
+  redis: Redis,
+  indexKey: string,
+  cursor: string,
+  direction: 'asc' | 'desc' = 'desc',
+): Promise<number> {
+  const rank =
+    direction === 'desc'
+      ? await redis.zrevrank(indexKey, cursor)
+      : await redis.zrank(indexKey, cursor);
+  if (rank === null || rank === undefined) {
+    throw new WorkflowWorldError(`Invalid pagination cursor "${cursor}"`, { status: 400 });
+  }
+  return rank + 1;
+}
+
+/** An entity read alongside the digest of its raw stored bytes. */
+interface DigestedRead<T> {
+  digest: string;
+  value: T;
+}
+
+/** GET an entity plus the server-computed digest the CAS scripts compare. */
+async function readWithDigest<T>(redis: Redis, key: string): Promise<DigestedRead<T> | null> {
+  const result = await redis.eval<string[], [number, string, unknown]>(
+    LUA_GET_WITH_DIGEST,
+    [key],
+    [],
+  );
+  if (result[0] !== 1) {
+    return null;
+  }
+  return { digest: String(result[1]), value: parse<T>(result[2]) };
+}
+
+/** Attempts at claiming a hook token before a changing owner is an error. */
+const HOOK_CLAIM_ATTEMPTS = 8;
+
+/** What a hook_created does about the token's current owner. */
+interface HookCreatePlan {
+  mode: 'create' | 'conflict' | 'claim' | 'replace';
+  /** The owning hookId as read, '' when unclaimed. */
+  expectedHookId: string;
+  /** Another hook holding the token. */
+  owner?: { hookId: string; runId: string; run?: WorkflowRun; state: HookOwnerState };
+  /** A force claim refused because the owner's runtime cannot read it. */
+  refused: boolean;
+}
+
+/** Whether a token's holder keeps it: its run is live, its run ended but
+ * its retention still runs, or neither (the token is free to take). */
+type HookOwnerState = 'live' | 'retained' | 'free';
+
+/** Longest Hook retention accepted, as world-mysql's default. */
+const HOOK_RETENTION_LIMIT_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** A stored hook: the entity plus the retention end in epoch ms, which the
+ * scripts read (HookSchema strips it on the way out). */
+type StoredHook = Hook & { retainUntilMs?: number };
+
+function storedHook(hook: Hook): StoredHook {
+  const until = hook.tokenRetentionUntil;
+  return until ? { ...hook, retainUntilMs: until.getTime() } : hook;
+}
+
+/** A token holder's state at `nowMs`; the scripts judge it the same way
+ * (LUA_HOOK_OWNER_STATE_FN). */
+function ownerState(hook: StoredHook, run: WorkflowRun | undefined, nowMs: number): HookOwnerState {
+  if (run && !isTerminalWorkflowRunStatus(run.status)) return 'live';
+  return (hook.retainUntilMs ?? 0) > nowMs ? 'retained' : 'free';
+}
+
+/** Refuse a retention past the limit before anything is claimed. */
+function refuseRetentionBeyondLimit(until: Date | undefined, nowMs: number): void {
+  if (until && until.getTime() > nowMs + HOOK_RETENTION_LIMIT_MS) {
+    throw new WorkflowWorldError(
+      `Hook minimum retention cannot exceed ${HOOK_RETENTION_LIMIT_MS / 86_400_000} days in this World.`,
+      { status: 400 },
+    );
+  }
+}
+
+/** Placeholder factory for the event id substituted inside the Lua scripts.
+ * The ULID makes the token unique per call, so it cannot collide with
+ * payload bytes; the characters are alphanumeric, so it is inert as a Lua
+ * gsub pattern. */
+const placeholderUlid = monotonicFactory();
+function eventIdPlaceholder(): string {
+  return `EVNTIDPLACEHOLDER${placeholderUlid()}`;
+}
+
+/** Coerce a hooks:by_token value to its owning hookId. Slot-era claims are
+ * the plain hookId; v4-era claims were JSON `{ hookId, ... }` (which the
+ * REST client auto-deserializes to an object). */
+function tokenClaimHookId(raw: unknown): string | null {
   if (raw == null) {
     return null;
   }
   if (typeof raw === 'object') {
-    const claim = raw as Record<string, unknown>;
-    if (typeof claim.hookId !== 'string') {
-      return null;
-    }
-    return {
-      hookId: claim.hookId,
-      runId: typeof claim.runId === 'string' ? claim.runId : undefined,
-      eventId: typeof claim.eventId === 'string' ? claim.eventId : undefined,
-    };
+    const hookId = (raw as Record<string, unknown>).hookId;
+    return typeof hookId === 'string' ? hookId : null;
   }
-  if (typeof raw === 'string') {
-    // A JSON claim that escaped auto-deserialization, or a legacy plain hookId.
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        return parseHookTokenClaim(parsed);
-      }
-    } catch {
-      // Not JSON: fall through to the legacy plain-hookId format.
-    }
-    return { hookId: raw };
-  }
-  return null;
+  return String(raw);
 }
 
 /**
  * Create storage for workflow runs using Upstash Redis
  */
+/** VM snapshots: one base64 envelope per run, gone once the run ends. */
+export function createSnapshotsStorage(
+  config: UpstashStorageConfig,
+): NonNullable<Storage['experimental_snapshots']> {
+  const { redis, keyPrefix } = config;
+  const snapshotKey = (runId: string) => `${keyPrefix}snapshot:${runId}`;
+  const statusKey = (status: string) => `${keyPrefix}runs:by_status:${status}`;
+  return {
+    async save(runId, data, metadata) {
+      const result = await redis.eval<string[], number>(
+        LUA_SAVE_SNAPSHOT,
+        [
+          `${keyPrefix}run:${runId}`,
+          statusKey('completed'),
+          statusKey('failed'),
+          statusKey('cancelled'),
+          snapshotKey(runId),
+        ],
+        [runId, Buffer.from(encodeSnapshotEnvelope(metadata, data)).toString('base64')],
+      );
+      if (result === -1) throw new WorkflowRunNotFoundError(runId);
+    },
+    async load(runId) {
+      // String() undoes the client's JSON auto-parse of an all-digit value.
+      const stored = await redis.get(snapshotKey(runId));
+      if (stored == null) return null;
+      const envelope = decodeSnapshotEnvelope(
+        new Uint8Array(Buffer.from(String(stored), 'base64')),
+      );
+      if (!envelope) throw new Error(`Snapshot of run "${runId}" is not a snapshot envelope`);
+      return envelope;
+    },
+    async delete(runId) {
+      await redis.del(snapshotKey(runId));
+    },
+  };
+}
+
 export function createRunsStorage(config: UpstashStorageConfig): Storage['runs'] {
   const { redis, keyPrefix } = config;
 
@@ -302,65 +1513,383 @@ export function createRunsStorage(config: UpstashStorageConfig): Storage['runs']
   const runsByNameKey = (name: string) => `${keyPrefix}runs:by_name:${name}`;
   const runsByStatusKey = (status: string) => `${keyPrefix}runs:by_status:${status}`;
 
-  function selectIndexKey(params?: ListWorkflowRunsParams): string {
-    if (params?.workflowName && params?.status) {
-      return runsByNameKey(params.workflowName);
-    }
+  // With a name, the name index is read and statuses are filtered in memory.
+  function selectIndexKey(params: ListWorkflowRunsParams | undefined, statuses?: string[]): string {
     if (params?.workflowName) {
       return runsByNameKey(params.workflowName);
     }
-    if (params?.status) {
-      return runsByStatusKey(params.status);
+    if (statuses?.length === 1) {
+      return runsByStatusKey(statuses[0]);
     }
     return runsIndexKey();
   }
 
-  async function calculateStartPosition(
-    indexKey: string,
+  function parseRuns(
+    bodies: (string | null)[],
+    params: ListWorkflowRunsParams | undefined,
+    statuses: string[] | undefined,
+  ): (WorkflowRun | WorkflowRunWithoutData)[] {
+    const runs: (WorkflowRun | WorkflowRunWithoutData)[] = [];
+    for (const body of bodies) {
+      if (body == null) continue;
+      const run = parse<WorkflowRun>(body);
+      const statusMatches = !statuses || statuses.includes(run.status);
+      const nameMatches = !params?.workflowName || run.workflowName === params.workflowName;
+      if (statusMatches && nameMatches) {
+        const parsed = WorkflowRunSchema.parse(compact(run));
+        runs.push(filterRunData(parsed, params?.resolveData ?? 'all'));
+      }
+    }
+    return runs;
+  }
+
+  /**
+   * Lists runs in any of several statuses by merging the status indexes, so
+   * recovering active runs never scans the finished ones. Each status index
+   * scores a run by its last status change, so the merge orders by that
+   * time, newest first, the same order a single-status listing uses. The
+   * cursor is `<score>:<runId>` because the cursor run may since have moved
+   * to another index.
+   */
+  async function listByStatuses(
+    statuses: string[],
+    limit: number,
     cursor: string | undefined,
-  ): Promise<number> {
-    return cursor ? await resolveCursorRank(redis, indexKey, cursor) : 0;
+    params: ListWorkflowRunsParams | undefined,
+  ) {
+    let after: { score: number; runId: string } | undefined;
+    if (cursor) {
+      const match = /^(\d+):(.+)$/.exec(cursor);
+      if (!match) {
+        throw new WorkflowWorldError(`Invalid pagination cursor "${cursor}"`, { status: 400 });
+      }
+      after = { score: Number(match[1]), runId: match[2] };
+    }
+
+    const want = limit + 1;
+    const candidates: { score: number; runId: string }[] = [];
+    await Promise.all(
+      statuses.map(async (status) => {
+        let offset = 0;
+        let taken = 0;
+        while (taken < want) {
+          const raw = await redis.zrange<(string | number)[]>(
+            runsByStatusKey(status),
+            after ? after.score : '+inf',
+            '-inf',
+            { byScore: true, rev: true, withScores: true, offset, count: want },
+          );
+          for (let i = 0; i < raw.length; i += 2) {
+            const runId = String(raw[i]);
+            const score = Number(raw[i + 1]);
+            // Ties at the cursor's score sort by runId descending; skip
+            // those at or before the cursor.
+            if (after && score === after.score && runId >= after.runId) continue;
+            candidates.push({ score, runId });
+            taken++;
+          }
+          if (raw.length < want * 2) break;
+          offset += want;
+        }
+      }),
+    );
+    candidates.sort((a, b) =>
+      a.score !== b.score ? b.score - a.score : a.runId < b.runId ? 1 : a.runId > b.runId ? -1 : 0,
+    );
+
+    const page = candidates.slice(0, limit);
+    const hasMore = candidates.length > limit;
+    // A run that changed status after the index read is filtered out here.
+    const data =
+      page.length > 0
+        ? parseRuns(
+            await redis.mget<(string | null)[]>(...page.map(({ runId }) => runKey(runId))),
+            params,
+            statuses,
+          )
+        : [];
+    const last = page.at(-1);
+    return {
+      data,
+      hasMore,
+      cursor: hasMore && last ? `${last.score}:${last.runId}` : null,
+    };
+  }
+
+  const experimentalSetAttributes: NonNullable<
+    Storage['runs']['experimentalSetAttributes']
+  > = async (runId, changes, options) => {
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+      const existing = await readWithDigest<WorkflowRun>(redis, runKey(runId));
+      if (!existing) {
+        throw new WorkflowRunNotFoundError(runId);
+      }
+      // Same version choke point as events.create: never mutate a run whose
+      // spec this World cannot read.
+      const existingSpec = existing.value.specVersion ?? 0;
+      if (existingSpec > SPEC_VERSION_RATE_LIMITS) {
+        throw new RunNotSupportedError(existingSpec, SPEC_VERSION_RATE_LIMITS);
+      }
+      const currentAttributes = existing.value.attributes ?? {};
+      validateAttributeChanges(changes, {
+        existingKeys: Object.keys(currentAttributes),
+        allowReservedAttributes: options?.allowReservedAttributes === true,
+      });
+      const attributes = applyAttributeChanges(currentAttributes, changes);
+      const updated = { ...existing.value, attributes, updatedAt: new Date() };
+      const result = await redis.eval<string[], number>(
+        LUA_CAS_UPDATE_ENTITY,
+        [runKey(runId)],
+        [existing.digest, stringify(updated)],
+      );
+      if (result === -1) {
+        throw new WorkflowRunNotFoundError(runId);
+      }
+      if (result === 1) {
+        return { attributes };
+      }
+    }
+    throw new WorkflowWorldError(`Concurrent update contention on run "${runId}"`, {
+      status: 500,
+    });
+  };
+
+  /**
+   * Delete one finished run's user data exactly as zero retention does at
+   * terminal. An already deleted run is swept again (a late step write may
+   * have landed) and keeps its original `expiredAt`.
+   */
+  async function deleteRunData(runId: string): Promise<DeleteRunDataResult> {
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+      const existing = await readWithDigest<Record<string, unknown>>(redis, runKey(runId));
+      if (!existing) return { runId, outcome: 'not_found' };
+      const status = existing.value.status;
+      if (typeof status !== 'string') {
+        throw new WorkflowWorldError(`Stored run "${runId}" has no status`, { status: 500 });
+      }
+      if (!isTerminalWorkflowRunStatus(status)) {
+        return { runId, outcome: 'skipped', reason: 'run_not_terminal', status };
+      }
+      const previous = existing.value.expiredAt;
+      const alreadyDeleted = typeof previous === 'string' || previous instanceof Date;
+      const {
+        input: _input,
+        output: _output,
+        error: _error,
+        dynamicWorkflowCode: _code,
+        ...rest
+      } = existing.value;
+      const result = await redis.eval<string[], number>(
+        LUA_PURGE_RUN,
+        [
+          runKey(runId),
+          `${keyPrefix}run_expired:${runId}`,
+          `${keyPrefix}steps:by_run:${runId}`,
+          `${keyPrefix}events:by_run:${runId}`,
+          `${keyPrefix}streams:by_run:${runId}`,
+          `${keyPrefix}hook_resumes:${runId}`,
+        ],
+        [
+          existing.digest,
+          stringify({ ...rest, expiredAt: alreadyDeleted ? previous : new Date() }),
+          `${keyPrefix}step:${runId}:`,
+          `${keyPrefix}event:${runId}:`,
+          `${keyPrefix}stream:${runId}:`,
+        ],
+      );
+      if (result === -1) return { runId, outcome: 'not_found' };
+      if (result === 1) return { runId, outcome: alreadyDeleted ? 'already_deleted' : 'deleted' };
+    }
+    throw new WorkflowWorldError(`Concurrent update contention on run "${runId}"`, {
+      status: 500,
+    });
+  }
+
+  function parseRun(data: string, params: GetWorkflowRunParams | undefined) {
+    const parsed = WorkflowRunSchema.parse(compact(parse<WorkflowRun>(data)));
+    return filterRunData(parsed, params?.resolveData ?? 'all');
+  }
+
+  async function getRun(id: string, params?: GetWorkflowRunParams) {
+    const data = await redis.get<string>(runKey(id));
+    // Core retries runs.get on WorkflowRunNotFoundError (matched by name)
+    // to absorb the create/start race; a generic error would not match.
+    if (!data) throw new WorkflowRunNotFoundError(id);
+    return parseRun(data, params);
+  }
+
+  /** Resolves after `ms` or on abort. */
+  function pause(ms: number, signal: AbortSignal | undefined) {
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      signal?.addEventListener('abort', done, { once: true });
+    });
+  }
+
+  async function cancelOne(
+    events: Storage['events'],
+    runId: string,
+    cancelReason: string | undefined,
+  ): Promise<BulkCancelWorkflowRunResult> {
+    // events.create records a cancel on a cancelled or missing run too, so
+    // classify from a read first; the transition itself re-checks atomically.
+    const settled = async (): Promise<BulkCancelWorkflowRunResult | undefined> => {
+      const { status } = await getRun(runId, { resolveData: 'none' });
+      if (status === 'cancelled') return { runId, outcome: 'already_cancelled' };
+      if (isTerminalWorkflowRunStatus(status)) return { runId, outcome: 'not_cancellable', status };
+      return undefined;
+    };
+    try {
+      const before = await settled();
+      if (before) return before;
+      try {
+        const result = await events.create(
+          runId,
+          {
+            eventType: 'run_cancelled',
+            ...(cancelReason === undefined ? {} : { eventData: { cancelReason } }),
+          },
+          { resolveData: 'none' },
+        );
+        if (result.event) return { runId, outcome: 'cancelled' };
+      } catch (error) {
+        if (!EntityConflictError.is(error) && !RunExpiredError.is(error)) throw error;
+      }
+      return (
+        (await settled()) ?? {
+          runId,
+          outcome: 'failed',
+          code: 'run_not_cancelled',
+          retryable: true,
+        }
+      );
+    } catch (error) {
+      if (WorkflowRunNotFoundError.is(error)) return { runId, outcome: 'not_found' };
+      if (WorkflowWorldError.is(error) && error.status !== undefined) {
+        return {
+          runId,
+          outcome: 'failed',
+          code: error.code ?? 'cancel_failed',
+          retryable: error.status >= 500 || error.status === 429,
+        };
+      }
+      console.error(`[workflow] failed to cancel run "${runId}"`, error);
+      return { runId, outcome: 'failed', code: 'cancel_failed', retryable: true };
+    }
   }
 
   return {
-    get: (async (id: string, params?: GetWorkflowRunParams) => {
-      const data = await redis.get<string>(runKey(id));
-      if (!data) {
-        // Core retries runs.get on WorkflowRunNotFoundError (matched by name)
-        // to absorb the create/start race; a generic error would not match.
-        throw new WorkflowRunNotFoundError(id);
+    get: getRun as Storage['runs']['get'],
+
+    getMany: (async (ids: readonly string[], params?: GetWorkflowRunParams) => {
+      if (ids.length === 0) return [];
+      const values = await redis.mget<(string | null)[]>(...ids.map(runKey));
+      return values.map((data) => (data ? parseRun(data, params) : null));
+    }) as NonNullable<Storage['runs']['getMany']>,
+
+    waitForTerminalStatus: (async (id: string, params?: WaitForTerminalRunStatusParams) => {
+      const deadline = Date.now() + Math.max(0, params?.timeoutMs ?? 0);
+      for (;;) {
+        const run = await getRun(id, params);
+        const remaining = deadline - Date.now();
+        if (isTerminalWorkflowRunStatus(run.status) || remaining <= 0 || params?.signal?.aborted) {
+          return run;
+        }
+        await pause(Math.min(remaining, TERMINAL_WAIT_POLL_MS), params?.signal);
       }
-      const run = parse<WorkflowRun>(data);
-      const parsed = WorkflowRunSchema.parse(compact(run));
-      const resolveData = params?.resolveData ?? 'all';
-      return filterRunData(parsed, resolveData);
-    }) as Storage['runs']['get'],
+    }) as NonNullable<Storage['runs']['waitForTerminalStatus']>,
+
+    async cancelMany(
+      request: BulkCancelWorkflowRunsRequest,
+    ): Promise<BulkCancelWorkflowRunsResult> {
+      const { runIds, cancelReason } = BulkCancelWorkflowRunsRequestSchema.parse(request);
+      const events = createEventsStorage(config);
+      const results = await Promise.all(
+        runIds.map((runId) => cancelOne(events, runId, cancelReason)),
+      );
+      const count = (outcome: BulkCancelWorkflowRunResult['outcome']) =>
+        results.filter((result) => result.outcome === outcome).length;
+      return {
+        summary: {
+          requested: runIds.length,
+          cancelled: count('cancelled'),
+          alreadyCancelled: count('already_cancelled'),
+          notCancellable: count('not_cancellable'),
+          notFound: count('not_found'),
+          failed: count('failed'),
+        },
+        results,
+      };
+    },
+
+    async deleteDataMany(request: DeleteRunsDataRequest): Promise<DeleteRunsDataResult> {
+      const { runIds } = DeleteRunsDataRequestSchema.parse(request);
+      const results = await Promise.all(
+        runIds.map(async (runId): Promise<DeleteRunDataResult> => {
+          try {
+            return await deleteRunData(runId);
+          } catch (cause) {
+            console.error(`[workflow] failed to delete the data of run "${runId}"`, cause);
+            return { runId, outcome: 'failed', code: 'internal_error', retryable: true };
+          }
+        }),
+      );
+      const count = (outcome: DeleteRunDataResult['outcome']) =>
+        results.filter((result) => result.outcome === outcome).length;
+      return {
+        summary: {
+          requested: runIds.length,
+          deleted: count('deleted'),
+          alreadyDeleted: count('already_deleted'),
+          skipped: count('skipped'),
+          notCreated: count('not_created'),
+          notFound: count('not_found'),
+          failed: count('failed'),
+        },
+        results,
+      };
+    },
 
     list: (async (params?: ListWorkflowRunsParams) => {
       const limit = params?.pagination?.limit ?? 20;
       const fromCursor = params?.pagination?.cursor;
+      const statuses =
+        params?.status === undefined
+          ? undefined
+          : [...new Set(Array.isArray(params.status) ? params.status : [params.status])];
 
-      const indexKey = selectIndexKey(params);
-      const start = await calculateStartPosition(indexKey, fromCursor);
-      const runIds = await redis.zrange<string[]>(indexKey, start, start + limit, { rev: true });
+      // `status: []` matches nothing, like SQL `IN ()`.
+      if (statuses?.length === 0) {
+        return { data: [], hasMore: false, cursor: null };
+      }
+      if (statuses && statuses.length > 1 && !params?.workflowName) {
+        return listByStatuses(statuses, limit, fromCursor, params);
+      }
 
-      // Fetch all runs
+      const indexKey = selectIndexKey(params, statuses);
+      let start = fromCursor ? await resolveCursorRank(redis, indexKey, fromCursor) : 0;
+
+      // Window through the index until we have limit+1 matches or the index
+      // is exhausted; a single limit+1 fetch under-fetches when the in-memory
+      // status filter (combined workflowName+status listings) rejects rows.
       const runs: (WorkflowRun | WorkflowRunWithoutData)[] = [];
-      for (const runId of runIds) {
-        const data = await redis.get<string>(runKey(runId));
-        if (!data) {
-          continue;
-        }
+      const batchSize = limit + 1;
+      while (runs.length <= limit) {
+        const runIds = await redis.zrange<string[]>(indexKey, start, start + batchSize - 1, {
+          rev: true,
+        });
+        if (runIds.length === 0) break;
 
-        const run: WorkflowRun = parse<WorkflowRun>(data);
-        const statusMatches = !params?.status || run.status === params.status;
-        const nameMatches = !params?.workflowName || run.workflowName === params.workflowName;
+        const bodies = await redis.mget<(string | null)[]>(...runIds.map(runKey));
+        runs.push(...parseRuns(bodies, params, statuses));
 
-        if (statusMatches && nameMatches) {
-          const resolveData = params?.resolveData ?? 'all';
-          const parsed = WorkflowRunSchema.parse(compact(run));
-          runs.push(filterRunData(parsed, resolveData));
-        }
+        start += runIds.length;
+        if (runIds.length < batchSize) break;
       }
 
       const values = runs.slice(0, limit);
@@ -372,6 +1901,8 @@ export function createRunsStorage(config: UpstashStorageConfig): Storage['runs']
         cursor: values.at(-1)?.runId ?? null,
       };
     }) as Storage['runs']['list'],
+
+    experimentalSetAttributes,
   };
 }
 
@@ -382,43 +1913,32 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
   const { redis, keyPrefix } = config;
   const ulid = monotonicFactory();
   const maxEventsPerRun = resolveMaxEventsPerRun(config.maxEventsPerRun);
-  const claimTtlSeconds = resolveClaimTtlSeconds(config.claimTtlSeconds);
+  const declaredSpecVersion = config.specVersion ?? mintedSpecVersion();
 
-  const eventKey = (id: string) => `${keyPrefix}event:${id}`;
+  // Slot ids are only unique within a run, so every event key and correlation
+  // index is scoped by runId.
+  const eventKey = (runId: string, eventId: string) => `${keyPrefix}event:${runId}:${eventId}`;
+  const eventKeyPrefix = (runId: string) => `${keyPrefix}event:${runId}:`;
   const eventsIndexKey = (runId: string) => `${keyPrefix}events:by_run:${runId}`;
-  const eventsByCorrelationKey = (correlationId: string) =>
-    `${keyPrefix}events:by_correlation:${correlationId}`;
-  // Optimistic-concurrency marker: epoch ms of the ULID time of the most
-  // recent externally-originated event for the run.
-  const runStateKey = (runId: string) => `${keyPrefix}run:state:${runId}`;
-  // Exactly-once arbiter for entity-creating events (SETNX stores the
-  // canonical eventId). This is the Redis equivalent of world-postgres's
-  // `workflow_events_entity_creation_unique` constraint: it prevents two
-  // concurrent deliveries from appending duplicate creation events, and it
-  // lets a crash-recovery retry adopt the canonical eventId to complete a
-  // partial write.
-  const creationEventClaimKey = (runId: string, correlationId: string, eventType: string) =>
-    `${keyPrefix}events:creation:${runId}:${correlationId}:${eventType}`;
-
-  /** SET NX a creation-event claim, expiring per `claimTtlSeconds` (claims
-   * are pure dedup overhead once a run is terminal, and nothing else deletes
-   * them). Duplicates race within delivery windows, so the month-long
-   * default TTL is wide margin; after expiry the canonical-event existence
-   * probe still rejects replays of completed writes. Returns true when this
-   * caller won the claim. */
-  const claimCreationEventSlot = async (claimKey: string, id: string): Promise<boolean> => {
-    const result = await redis.set(
-      claimKey,
-      id,
-      claimTtlSeconds > 0 ? { nx: true, ex: claimTtlSeconds } : { nx: true },
-    );
-    return result === 'OK';
-  };
+  const eventsByCorrelationKey = (runId: string, correlationId: string) =>
+    `${keyPrefix}events:by_correlation:${runId}:${correlationId}`;
 
   const runKey = (id: string) => `${keyPrefix}run:${id}`;
   const runsIndexKey = () => `${keyPrefix}runs:index`;
   const runsByNameKey = (name: string) => `${keyPrefix}runs:by_name:${name}`;
   const runsByStatusKey = (status: string) => `${keyPrefix}runs:by_status:${status}`;
+  const terminalStatusKeys = () =>
+    [
+      runsByStatusKey('completed'),
+      runsByStatusKey('failed'),
+      runsByStatusKey('cancelled'),
+    ] as const;
+  /** Present once a run's user data was purged; late writes check it. */
+  const runExpiredKey = (runId: string) => `${keyPrefix}run_expired:${runId}`;
+  const inBandFenceKey = (runId: string) => `${keyPrefix}in_band:${runId}`;
+  // resumeId -> {eventId, hookId, digest?} for each keyed hook delivery.
+  const hookResumesKey = (runId: string) => `${keyPrefix}hook_resumes:${runId}`;
+  const streamsByRunKey = (runId: string) => `${keyPrefix}streams:by_run:${runId}`;
 
   const stepKey = (runId: string, stepId: string) => `${keyPrefix}step:${runId}:${stepId}`;
   const stepsIndexKey = (runId: string) => `${keyPrefix}steps:by_run:${runId}`;
@@ -427,12 +1947,31 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
   const hooksByTokenKey = (token: string) => `${keyPrefix}hooks:by_token:${token}`;
   const hooksIndexKey = (runId: string) => `${keyPrefix}hooks:by_run:${runId}`;
 
+  const waitKey = (runId: string, correlationId: string) =>
+    `${keyPrefix}wait:${runId}:${correlationId}`;
+  const waitsIndexKey = (runId: string) => `${keyPrefix}waits:by_run:${runId}`;
+
   /** Batch-fetch events by id in MGETs instead of N sequential GETs. This is
    * the dominant cost of every replay's event-log read under load, since
    * Upstash bills (and rate-limits) per HTTP request. Chunked so a long run
    * (up to maxEvents ids) cannot exceed Upstash's per-request size cap. */
   const MGET_CHUNK_SIZE = 500;
-  async function getManyEvents(eventIds: string[]): Promise<Event[]> {
+  async function getManyEvents(runId: string, eventIds: string[]): Promise<Event[]> {
+    return parseRunEvents(runId, await getManyStoredEvents(runId, eventIds));
+  }
+
+  /** Parse one run's stored events, tolerating purged ones. */
+  async function parseRunEvents(
+    runId: string,
+    values: readonly Record<string, unknown>[],
+  ): Promise<Event[]> {
+    return parseStoredEvents(values, async () => (await redis.exists(runExpiredKey(runId))) === 1);
+  }
+
+  async function getManyStoredEvents(
+    runId: string,
+    eventIds: string[],
+  ): Promise<Record<string, unknown>[]> {
     if (eventIds.length === 0) {
       return [];
     }
@@ -441,1043 +1980,2695 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       chunks.push(eventIds.slice(i, i + MGET_CHUNK_SIZE));
     }
     const results = await Promise.all(
-      chunks.map((chunk) => redis.mget<string[]>(...chunk.map(eventKey))),
+      chunks.map((chunk) => redis.mget<string[]>(...chunk.map((id) => eventKey(runId, id)))),
     );
     return results
       .flat()
       .filter((data) => data != null)
-      .map((data) => parse<Event>(data));
+      .map((data) => parse<Record<string, unknown>>(data));
+  }
+
+  // Helper: Fetch event IDs with proper sort order
+  async function fetchEventIds(
+    indexKey: string,
+    start: number,
+    limit: number,
+    sortOrder: 'asc' | 'desc',
+  ): Promise<string[]> {
+    return redis.zrange<string[]>(indexKey, start, start + limit, {
+      rev: sortOrder === 'desc',
+    });
+  }
+
+  /** An event object as persisted (before schema validation). */
+  interface StoredEventShape {
+    eventType: string;
+    runId: string;
+    eventId: string;
+    createdAt: Date;
+    specVersion: number;
+    correlationId?: string;
+    eventData?: unknown;
+    resumeId?: string;
+  }
+
+  /** A keyed hook delivery's resume identity. */
+  interface ResumeClaim {
+    resumeId: string;
+    hookId: string;
+    digest?: string;
+  }
+
+  /** The resume identity a keyed hook delivery carries, if any. */
+  function resumeClaimOf(
+    data: CreateEventRequest | RunCreatedEventRequest,
+    params: CreateEventParams | undefined,
+  ): ResumeClaim | undefined {
+    if (data.eventType !== 'hook_received' || params?.resumeId === undefined) return undefined;
+    return {
+      resumeId: params.resumeId,
+      hookId: data.correlationId,
+      ...(params.resumePayloadDigest !== undefined ? { digest: params.resumePayloadDigest } : {}),
+    };
+  }
+
+  function resumeClaimArgs(resume: ResumeClaim | undefined): string[] {
+    return resume ? [resume.resumeId, resume.hookId, resume.digest ?? ''] : ['', '', ''];
+  }
+
+  /** The script's reply: the committed event, or the one a resume claimed. */
+  async function settleAppend(
+    event: Omit<StoredEventShape, 'eventId'>,
+    reply: unknown,
+  ): Promise<StoredEventShape | Record<string, unknown>> {
+    if (!Array.isArray(reply) || typeof reply[0] !== 'string') {
+      throw new WorkflowWorldError(`Unexpected append reply ${JSON.stringify(reply)}`, {
+        status: 500,
+      });
+    }
+    const [eventId, claimed] = reply;
+    if (claimed !== 1) return { ...event, eventId };
+    const json = await redis.get<unknown>(eventKey(event.runId, eventId));
+    if (json == null) {
+      throw new WorkflowWorldError(
+        `Resume ${event.resumeId} claims event ${eventId}, which run "${event.runId}" lacks`,
+        { status: 500 },
+      );
+    }
+    return parse<Record<string, unknown>>(json);
+  }
+
+  /** Map the append script's resume refusals to the SQL worlds' conflict. */
+  function rethrowResumeConflict(err: unknown, resumeId: string | undefined): void {
+    if (!resumeId || !(err instanceof Error) || !err.message.includes('resume claim conflict')) {
+      return;
+    }
+    const reuse = err.message.includes('another hook')
+      ? 'for a different hook'
+      : 'with a different payload';
+    throw new EntityConflictError(`hook_received resumeId "${resumeId}" already recorded ${reuse}`);
+  }
+
+  /** Append an event at the next free slot, allocated inside the Lua script
+   * at the commit. Returns the event under its committed id. With
+   * `requireKey` it refuses once that key is gone, reported through
+   * `onMissing`. With `resume` an earlier claim of the resume ID wins,
+   * returned as stored. */
+  async function appendEventAtNextSlot(
+    event: Omit<StoredEventShape, 'eventId'>,
+    opts?: {
+      rejectIfRunTerminal?: boolean;
+      requireKey?: { key: string; onMissing: () => Promise<never> };
+      /** Delete this hook in the same script. */
+      dispose?: { hookKey: string; tokenKey: string; indexKey: string; hookId: string };
+      resume?: ResumeClaim;
+      fence?: string;
+    },
+  ): Promise<StoredEventShape | Record<string, unknown>> {
+    const placeholder = eventIdPlaceholder();
+    const payload = { ...event, eventId: placeholder };
+    let reply: unknown;
+    try {
+      reply = await redis.eval<string[], unknown>(
+        LUA_APPEND_EVENT,
+        [
+          eventsIndexKey(event.runId),
+          event.correlationId
+            ? eventsByCorrelationKey(event.runId, event.correlationId)
+            : '__unused__',
+          runKey(event.runId),
+          opts?.requireKey?.key ?? opts?.dispose?.hookKey ?? '__unused__',
+          hookResumesKey(event.runId),
+          inBandFenceKey(event.runId),
+        ],
+        [
+          eventKeyPrefix(event.runId),
+          stringify(payload),
+          placeholder,
+          event.correlationId ? '1' : '0',
+          '',
+          '',
+          opts?.rejectIfRunTerminal ? '1' : '0',
+          opts?.requireKey ? '1' : '0',
+          opts?.dispose?.tokenKey ?? '',
+          opts?.dispose?.indexKey ?? '',
+          opts?.dispose?.hookId ?? '',
+          ...resumeClaimArgs(opts?.resume),
+          opts?.fence ?? '',
+        ],
+      );
+    } catch (err) {
+      rethrowResumeConflict(err, opts?.resume?.resumeId);
+      if (
+        opts?.requireKey &&
+        err instanceof Error &&
+        err.message.includes('guarded entity missing')
+      ) {
+        return opts.requireKey.onMissing();
+      }
+      if (err instanceof Error && err.message.includes('post-terminal append rejected')) {
+        throw new EntityConflictError(
+          `Cannot append ${event.eventType} to run "${event.runId}" in a terminal state`,
+        );
+      }
+      throw err;
+    }
+    return settleAppend(event, reply);
+  }
+
+  /** The token's current owner and what the create should do about it, or
+   * undefined when the owner moved between reads (the caller re-plans). */
+  const startHookRefusedKey = (runId: string) => `${keyPrefix}start_hook:refused:${runId}`;
+
+  /** A start Hook request, checked and shaped for the run-create script. */
+  interface StartHookAdmission {
+    token: string;
+    hookId: string;
+    /** What run.startHook and the stored run_created carry. */
+    echo: { token: string; hookId: string; tokenRetentionUntil?: Date };
+    hookJson: string;
+  }
+
+  function prepareStartHook(
+    runId: string,
+    request: unknown,
+    specVersion: number,
+    now: Date,
+  ): StartHookAdmission {
+    const parsed = StartHookSchema.safeParse(request);
+    const hookId = startHookId(runId);
+    if (
+      !parsed.success ||
+      !parsed.data.token ||
+      (parsed.data.hookId !== undefined && parsed.data.hookId !== hookId) ||
+      (parsed.data.tokenRetentionUntil?.getTime() ?? 0) > now.getTime() + HOOK_RETENTION_LIMIT_MS
+    ) {
+      throw startHookRejected('Invalid start Hook or retention beyond the limit', 'invalid');
+    }
+    const { token, tokenRetentionUntil, metadata } = parsed.data;
+    const retention = tokenRetentionUntil ? { tokenRetentionUntil } : {};
+    const hook: Hook = {
+      runId,
+      hookId,
+      token,
+      ownerId: '',
+      projectId: '',
+      environment: '',
+      metadata,
+      isWebhook: false,
+      specVersion,
+      createdAt: now,
+      ...retention,
+    };
+    return {
+      token,
+      hookId,
+      echo: { token, hookId, ...retention },
+      hookJson: stringify(storedHook(hook)),
+    };
+  }
+
+  /** KEYS of the run-create script. */
+  function runCreationKeys(
+    runId: string,
+    workflowName: string,
+    correlationId: string | undefined,
+    admission: StartHookAdmission | undefined,
+  ): string[] {
+    return [
+      runKey(runId),
+      runsIndexKey(),
+      runsByNameKey(workflowName),
+      runsByStatusKey('pending'),
+      eventsIndexKey(runId),
+      correlationId ? eventsByCorrelationKey(runId, correlationId) : '__unused__',
+      admission ? hookKey(admission.hookId) : '__unused__',
+      admission ? hooksByTokenKey(admission.token) : '__unused__',
+      admission ? hooksIndexKey(runId) : '__unused__',
+      admission ? startHookRefusedKey(runId) : '__unused__',
+      inBandFenceKey(runId),
+    ];
+  }
+
+  /** The start Hook ARGV tail of the run-create script. */
+  function startHookArgs(admission: StartHookAdmission | undefined): string[] {
+    return admission
+      ? [
+          admission.hookJson,
+          admission.hookId,
+          hookKey(''),
+          runKey(''),
+          hooksIndexKey(''),
+          String(START_HOOK_DECISION_TTL_MS),
+          '',
+        ]
+      : ['', '', '', '', '', '', ''];
+  }
+
+  async function planHookCreate(
+    token: string,
+    hookId: string,
+    force: boolean | undefined,
+    nowMs: number,
+  ): Promise<HookCreatePlan | undefined> {
+    const ownerHookId = tokenClaimHookId(await redis.get<unknown>(hooksByTokenKey(token)));
+    if (!ownerHookId || ownerHookId === hookId) {
+      return { mode: 'create', expectedHookId: ownerHookId ?? '', refused: false };
+    }
+    const ownerJson = await redis.get<unknown>(hookKey(ownerHookId));
+    if (ownerJson == null) return undefined;
+    const ownerHook = parse<StoredHook>(ownerJson);
+    const runJson = await redis.get<unknown>(runKey(ownerHook.runId));
+    const run = runJson == null ? undefined : parse<WorkflowRun>(runJson);
+    const state = ownerState(ownerHook, run, nowMs);
+    const refused =
+      force === true &&
+      state === 'live' &&
+      (run?.specVersion ?? 0) < SPEC_VERSION_SUPPORTS_HOOK_FORCE_CLAIM;
+    const mode =
+      force === true ? (refused ? 'conflict' : 'claim') : state === 'free' ? 'replace' : 'conflict';
+    return {
+      mode,
+      expectedHookId: ownerHookId,
+      owner: { hookId: ownerHookId, runId: ownerHook.runId, run, state },
+      refused,
+    };
+  }
+
+  /** Refuse a delivery to a hook that no longer exists. A hook taken by a
+   * force claim answers with its successor so the caller can follow it. */
+  async function missingHook(runId: string, hookId: string): Promise<never> {
+    const [lastId] = await redis.zrange<string[]>(eventsByCorrelationKey(runId, hookId), 0, 0, {
+      rev: true,
+    });
+    const lastJson = lastId ? await redis.get<unknown>(eventKey(runId, lastId)) : null;
+    const last = lastJson == null ? undefined : parse<Partial<Event>>(lastJson);
+    if (last?.eventType === 'hook_disposed' && last.eventData?.forceClaimedBy) {
+      const { forceClaimedBy, token } = last.eventData;
+      const successorId = token
+        ? tokenClaimHookId(await redis.get<unknown>(hooksByTokenKey(token)))
+        : null;
+      const successorJson = successorId ? await redis.get<unknown>(hookKey(successorId)) : null;
+      const successor = successorJson == null ? undefined : parse<Hook>(successorJson);
+      throw new HookForceClaimedError(
+        token ?? '',
+        successor?.runId ?? forceClaimedBy.runId,
+        successor?.hookId ?? forceClaimedBy.hookId,
+      );
+    }
+    throw new HookNotFoundError(hookId);
+  }
+
+  /** Append a legacy (`wevt_` ULID) event with a time-based score. Only
+   * pre-slot runs (specVersion < SPEC_VERSION_SUPPORTS_SLOT_IDENTITY) take
+   * this path. */
+  async function appendLegacyEvent(
+    event: StoredEventShape,
+    resume?: ResumeClaim,
+  ): Promise<StoredEventShape | Record<string, unknown>> {
+    let reply: unknown;
+    try {
+      reply = await redis.eval<string[], unknown>(
+        LUA_APPEND_EVENT,
+        [
+          eventsIndexKey(event.runId),
+          event.correlationId
+            ? eventsByCorrelationKey(event.runId, event.correlationId)
+            : '__unused__',
+          '__unused__',
+          '__unused__',
+          hookResumesKey(event.runId),
+          inBandFenceKey(event.runId),
+        ],
+        [
+          eventKeyPrefix(event.runId),
+          stringify(event),
+          'UNUSEDPLACEHOLDER',
+          event.correlationId ? '1' : '0',
+          event.eventId,
+          eventIdTime(event.eventId).toString(),
+          '0',
+          '0',
+          '',
+          '',
+          '',
+          ...resumeClaimArgs(resume),
+          '',
+        ],
+      );
+    } catch (err) {
+      rethrowResumeConflict(err, resume?.resumeId);
+      throw err;
+    }
+    return settleAppend(event, reply);
+  }
+
+  function purgedRun(run: Record<string, unknown>, expiredAt: Date): Record<string, unknown> {
+    const {
+      input: _input,
+      output: _output,
+      error: _error,
+      dynamicWorkflowCode: _code,
+      ...rest
+    } = run;
+    return { ...rest, expiredAt };
+  }
+
+  /** Whether a finishing run asked for its user data to be deleted. An
+   * unsupported value keeps the data and says so (upstream parity). */
+  function purgesOnFinish(runId: string, attributes: Record<string, string> | undefined): boolean {
+    const retention = readRunRetention(attributes);
+    if (retention.unsupported) {
+      console.warn(
+        `[workflow] run "${runId}" requested retention "${retention.raw}", ` +
+          (retention.wellFormed
+            ? 'a duration this World cannot scale yet (only "0" is implemented)'
+            : 'which this World does not recognize') +
+          '; keeping the data.',
+      );
+    }
+    return retention.mode === 'none';
   }
 
   /**
-   * Probe the event log for an existing hook_created event for this
-   * (runId, hookId). Used by the legacy-claim recovery path to detect
-   * "already published" before appending; legacy token claims (plain
-   * hookId, no eventId) cannot arbitrate publication on their own.
+   * Commit a run transition and its event in one EVAL. Terminal transitions
+   * also release hooks and waits and, with zero retention, purge the run's
+   * user data in the same execution. Returns null on a CAS mismatch so the
+   * caller re-reads.
    */
-  async function findHookCreatedEventId(runId: string, hookId: string): Promise<string | null> {
-    const eventIds = await redis.zrange<string[]>(eventsByCorrelationKey(hookId), 0, -1);
-    for (const eid of eventIds) {
-      const data = await redis.get<string>(eventKey(eid));
-      if (!data) {
-        continue;
-      }
-      const event = parse<Event>(data);
-      if (event.eventType === 'hook_created' && event.runId === runId) {
-        return eid;
-      }
-    }
-    return null;
-  }
-
-  /** Move a run between status indexes in one guarded, atomic EVAL. `guard`
-   * carries the caller's `stateUpdatedAt` so a stale lifecycle event can never
-   * mark the run terminal. */
-  async function transitionRunStatus(
-    runId: string,
-    oldStatus: string,
-    newStatus: string,
-    updatedRun: unknown,
-    at: Date,
-    guard = '',
-  ): Promise<void> {
-    const result = await redis.eval<string[], [number, string]>(
-      LUA_TRANSITION_RUN_STATUS,
-      [runKey(runId), runsByStatusKey(oldStatus), runsByStatusKey(newStatus), runStateKey(runId)],
-      [stringify(updatedRun), runId, at.getTime().toString(), guard],
-    );
-    if (result[0] === LUA_PRECONDITION_FAILED) {
-      throwPreconditionFailed(runId, Number(guard), String(result[1]));
-    }
-  }
-
-  /** Append an event and its index entries in one guarded, atomic EVAL. `guard`
-   * is `''` on paths that already checked it, so the check runs exactly once
-   * per create. */
-  async function appendEvent(
-    runId: string,
-    id: string,
-    event: unknown,
-    correlationId: string | undefined,
-    guard = '',
-    markerAdvance = '',
-  ): Promise<void> {
-    const result = await redis.eval<string[], [number, string]>(
-      LUA_APPEND_EVENT,
+  async function commitRunTransition(args: {
+    runId: string;
+    digest: string;
+    updatedRun: Record<string, unknown>;
+    oldStatus: string;
+    newStatus: string;
+    now: Date;
+    /** Undefined records no event: a pre-slot run's ULID log takes none. */
+    event: Omit<StoredEventShape, 'eventId'> | undefined;
+    purged?: Record<string, unknown>;
+    fence?: string;
+  }): Promise<StoredEventShape | null | undefined> {
+    const { runId, now } = args;
+    const placeholder = eventIdPlaceholder();
+    const terminal = isTerminalWorkflowRunStatus(args.newStatus);
+    const [status, eventId] = await redis.eval<string[], [number, string]>(
+      LUA_RUN_TRANSITION_WITH_EVENT,
       [
-        eventKey(id),
+        runKey(runId),
+        runsByStatusKey(args.oldStatus),
+        runsByStatusKey(args.newStatus),
         eventsIndexKey(runId),
-        correlationId ? eventsByCorrelationKey(correlationId) : '__unused__',
-        runStateKey(runId),
+        hooksIndexKey(runId),
+        waitsIndexKey(runId),
+        runExpiredKey(runId),
+        stepsIndexKey(runId),
+        streamsByRunKey(runId),
+        `${keyPrefix}snapshot:${runId}`,
+        hookResumesKey(runId),
+        inBandFenceKey(runId),
       ],
       [
-        stringify(event),
-        id,
-        String(eventIdTime(id)),
-        correlationId ? '1' : '0',
-        guard,
-        markerAdvance,
+        args.digest,
+        stringify(args.updatedRun),
+        runId,
+        now.getTime().toString(),
+        args.event ? stringify({ ...args.event, eventId: placeholder }) : '',
+        placeholder,
+        eventKeyPrefix(runId),
+        terminal ? '1' : '0',
+        args.purged ? stringify(args.purged) : '',
+        hookKey(''),
+        hooksByTokenKey(''),
+        waitKey(runId, ''),
+        stepKey(runId, ''),
+        `${keyPrefix}stream:${runId}:`,
+        args.fence ?? '',
       ],
     );
-    if (result[0] === LUA_PRECONDITION_FAILED) {
-      throwPreconditionFailed(runId, Number(guard), String(result[1]));
+    if (status === -1) {
+      throw new WorkflowRunNotFoundError(runId);
     }
+    if (status === 0) {
+      return null;
+    }
+    if (!args.event) return undefined;
+    return { ...args.event, eventId: String(eventId) };
   }
 
-  async function cleanupHooks(runId: string): Promise<void> {
-    const indexKey = hooksIndexKey(runId);
-    const hookIds = await redis.zrange<string[]>(indexKey, 0, -1);
+  /**
+   * Apply a terminal run transition (completed/failed/cancelled) and its
+   * event atomically, with CAS semantics: concurrent terminal events cannot
+   * overwrite each other, and the status indexes stay consistent.
+   * Returns the updated run (before any zero-retention purge, as upstream
+   * does) and the committed event. With no event committed
+   * (cancelled-on-cancelled, or no run entity) the caller appends it.
+   */
+  async function applyTerminalRunTransition(
+    runId: string,
+    eventType: 'run_completed' | 'run_failed' | 'run_cancelled',
+    newStatus: 'completed' | 'failed' | 'cancelled',
+    now: Date,
+    event: Omit<StoredEventShape, 'eventId'>,
+    fence: string,
+    mutate: () => Record<string, unknown>,
+  ): Promise<{ run?: WorkflowRun; event?: StoredEventShape }> {
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+      const existing = await readWithDigest<WorkflowRun>(redis, runKey(runId));
+      // No run entity: the caller still logs the event (upstream parity).
+      if (!existing) return {};
 
-    for (const hookId of hookIds) {
-      const hookData = await redis.get<string>(hookKey(hookId));
-      if (hookData) {
-        const hook = parse<Hook>(hookData);
-        await redis.del(hookKey(hookId));
-        await redis.del(hooksByTokenKey(hook.token));
+      if (isTerminalWorkflowRunStatus(existing.value.status)) {
+        if (eventType === 'run_cancelled' && existing.value.status === 'cancelled') {
+          // Idempotent: cancelling an already-cancelled run returns the
+          // current state (the caller still records the event).
+          return { run: WorkflowRunSchema.parse(compact(existing.value)) };
+        }
+        throw new EntityConflictError(
+          `Cannot transition run from terminal state "${existing.value.status}"`,
+        );
+      }
+
+      const updatedRun = {
+        ...existing.value,
+        ...mutate(),
+        status: newStatus,
+        completedAt: now,
+        updatedAt: now,
+      };
+      const committed = await commitRunTransition({
+        runId,
+        digest: existing.digest,
+        updatedRun,
+        oldStatus: existing.value.status,
+        newStatus,
+        now,
+        event,
+        purged: purgesOnFinish(runId, existing.value.attributes)
+          ? purgedRun(updatedRun, now)
+          : undefined,
+        fence,
+      });
+      if (committed) {
+        return { run: WorkflowRunSchema.parse(compact(updatedRun)), event: committed };
       }
     }
-    await redis.del(indexKey);
+    throw new WorkflowWorldError(`Concurrent update contention on run "${runId}"`, {
+      status: 500,
+    });
   }
 
+  /**
+   * Apply a step transition and its event atomically, with CAS semantics.
+   * `build` may throw (e.g. TooEarlyError for retryAfter gating); a fresh
+   * terminal state on any iteration rejects with EntityConflictError so
+   * replays and concurrent transitions cannot resurrect or overwrite a
+   * finished step. On a run whose data was purged the script stores the
+   * step and event without user data, and that is what is returned.
+   */
+  async function applyStepUpdate(
+    runId: string,
+    stepId: string,
+    now: Date,
+    event: Omit<StoredEventShape, 'eventId'>,
+    opts: { refuseIfRunTerminal: boolean; fence: string },
+    build: (existing: Step) => Record<string, unknown>,
+  ): Promise<{ step: Step; event: StoredEventShape }> {
+    const { eventData: _eventData, ...scrubbedEvent } = event;
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+      const existingRead = await readWithDigest<Step>(redis, stepKey(runId, stepId));
+      if (!existingRead) {
+        throw new WorkflowWorldError(`Step "${stepId}" not found`, { status: 404 });
+      }
+      const existing = StepSchema.parse(compact(existingRead.value));
+
+      if (isTerminalStepStatus(existing.status)) {
+        throw new EntityConflictError(`Cannot modify step in terminal state "${existing.status}"`);
+      }
+
+      const updatedStep = { ...existing, ...build(existing), updatedAt: now };
+      const { input: _input, output: _output, error: _error, ...scrubbedStep } = updatedStep;
+      const placeholder = eventIdPlaceholder();
+      const [status, eventId] = await redis.eval<string[], [number, string]>(
+        LUA_STEP_TRANSITION_WITH_EVENT,
+        [
+          stepKey(runId, stepId),
+          eventsIndexKey(runId),
+          eventsByCorrelationKey(runId, stepId),
+          runExpiredKey(runId),
+          ...terminalStatusKeys(),
+          inBandFenceKey(runId),
+        ],
+        [
+          existingRead.digest,
+          stringify(updatedStep),
+          stringify(scrubbedStep),
+          stringify({ ...event, eventId: placeholder }),
+          stringify({ ...scrubbedEvent, eventId: placeholder }),
+          placeholder,
+          eventKeyPrefix(runId),
+          runId,
+          opts.refuseIfRunTerminal ? '1' : '0',
+          opts.fence,
+        ],
+      );
+      if (status === -2) {
+        throw new RunExpiredError(`Cannot start step on run "${runId}" in a terminal state`);
+      }
+      if (status === -1) {
+        throw new WorkflowWorldError(`Step "${stepId}" not found`, { status: 404 });
+      }
+      if (status === 1 || status === 2) {
+        const id = String(eventId);
+        return status === 1
+          ? { step: StepSchema.parse(compact(updatedStep)), event: { ...event, eventId: id } }
+          : {
+              step: StepSchema.parse(compact(scrubbedStep)),
+              event: { ...scrubbedEvent, eventId: id },
+            };
+      }
+    }
+    throw new WorkflowWorldError(`Concurrent update contention on step "${stepId}"`, {
+      status: 500,
+    });
+  }
+
+  /**
+   * Handle events for pre-slot runs: true legacy runs (specVersion <= 1) and
+   * v4 event-sourced runs (specVersion 2..5). Both keep `wevt_` ULID logs, so
+   * appends here mint ULIDs and unsupported event types refuse loudly.
+   */
   async function handleLegacyEvent(
     runId: string,
-    eventId: string,
-    data: any,
+    data: CreateEventRequest | RunCreatedEventRequest,
     currentRun: { status: string; specVersion?: number },
-    params?: { resolveData?: ResolveData },
+    params?: CreateEventParams,
   ): Promise<EventResult> {
     const resolveData = params?.resolveData ?? 'all';
 
     switch (data.eventType) {
       case 'run_cancelled': {
         const now = new Date();
-        const existingData = await redis.get<string>(runKey(runId));
-        if (existingData) {
-          const existing = parse<WorkflowRun>(existingData);
+        for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+          const existing = await readWithDigest<WorkflowRun>(redis, runKey(runId));
+          if (!existing) return {};
+          if (existing.value.status === 'cancelled') {
+            const parsed = WorkflowRunSchema.parse(compact(existing.value));
+            return { run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun };
+          }
           const updatedRun = {
-            ...existing,
+            ...existing.value,
             status: 'cancelled' as const,
             completedAt: now,
             updatedAt: now,
           };
-          // Legacy runs (specVersion < 2) predate the optimistic-concurrency
-          // guard, so neither the guard nor the state marker applies here.
-          await transitionRunStatus(runId, existing.status, 'cancelled', updatedRun, now);
-
-          await cleanupHooks(runId);
-
-          const parsed = WorkflowRunSchema.parse(compact(updatedRun));
-          return {
-            run: filterRunData(parsed, resolveData) as WorkflowRun,
-          };
+          // A pre-slot log takes no slot event, so the CAS, index move and
+          // hook and wait release commit in one script with no event.
+          const committed = await commitRunTransition({
+            runId,
+            digest: existing.digest,
+            updatedRun,
+            oldStatus: existing.value.status,
+            newStatus: 'cancelled',
+            now,
+            event: undefined,
+          });
+          if (committed !== null) {
+            const parsed = WorkflowRunSchema.parse(compact(updatedRun));
+            return { run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun };
+          }
         }
-        return {};
+        throw new WorkflowWorldError(`Concurrent update contention on run "${runId}"`, {
+          status: 500,
+        });
       }
 
       case 'wait_completed':
       case 'hook_received': {
-        const createdAt = new Date();
-        const event: Event = {
+        // Legacy: store the event only (no entity mutation). Legacy runs keep
+        // ULID event ids, so the log's identity scheme stays uniform.
+        const resume = resumeClaimOf(data, params);
+        const event = {
           ...data,
           runId,
-          eventId,
-          createdAt,
-          specVersion: SPEC_VERSION_CURRENT,
+          eventId: `wevt_${ulid()}`,
+          createdAt: new Date(),
+          specVersion: declaredSpecVersion,
+          ...(resume ? { resumeId: resume.resumeId } : {}),
         };
-
-        await appendEvent(runId, eventId, event, data.correlationId);
-
-        const parsed = EventSchema.parse(event);
-        return { event: stripEventDataRefs(parsed, resolveData) };
+        const stored = await appendLegacyEvent(event, resume);
+        const [parsed] = await parseRunEvents(runId, [{ ...stored }]);
+        return { event: resolveEventData(parsed, resolveData) };
       }
 
       default:
         throw new Error(
-          `Event type '${data.eventType}' not supported for legacy runs ` +
-            `(specVersion: ${currentRun.specVersion || 'undefined'}). ` +
-            `Please upgrade @workflow packages.`,
+          `Event type '${data.eventType}' not supported for pre-slot run "${runId}" ` +
+            `(specVersion: ${currentRun.specVersion ?? 'undefined'}). ` +
+            `Its ULID event log cannot be replayed by this runtime; ` +
+            `drain the run on the build that created it.`,
         );
     }
   }
 
-  return {
-    async create(
-      runId: string | null,
-      data: CreateEventRequest | RunCreatedEventRequest,
-      params?: CreateEventParams,
-    ): Promise<EventResult> {
-      let eventId = `wevt_${ulid()}`;
-      // When a retry adopts a canonical eventId persisted by a prior
-      // (crashed or concurrent) attempt, the event's createdAt is derived
-      // from that ULID so converging writers produce consistent content.
-      let adoptedEventCreatedAt: Date | undefined;
-      const now = new Date();
+  /** The run's fence counters, or undefined for a pre-slot or empty log. */
+  async function readSnapshot(runId: string): Promise<EventLogSnapshot | undefined> {
+    const [tail, score, count] = await redis.eval<string[], [unknown, unknown, unknown]>(
+      LUA_READ_SNAPSHOT,
+      [eventsIndexKey(runId), inBandFenceKey(runId)],
+      [],
+    );
+    if (typeof tail !== 'string' || !tail.startsWith('evnt_')) return undefined;
+    const seq = Number(score);
+    const seqInBand = count === '' ? IN_BAND_SEQ_AT_RUN_CREATION : Number(count);
+    if (!Number.isSafeInteger(seq) || !Number.isSafeInteger(seqInBand)) {
+      throw new Error(
+        `Run "${runId}" has unreadable fence counters (${String(score)}, ${String(count)})`,
+      );
+    }
+    return { seq, seqInBand };
+  }
 
-      // `stateUpdatedAt` is the ULID time of the newest event the runtime had
-      // loaded. Absent -> the guard is disabled and the create falls open.
-      const stateUpdatedAt = params?.stateUpdatedAt;
-      const guard = stateUpdatedAt === undefined ? '' : String(stateUpdatedAt);
-      // Cleared once a path has evaluated `guard` atomically alongside its own
-      // entity write, so the event append below does not re-check it (a second
-      // check could reject after the entity was already mutated).
-      let residualGuard = guard;
-      // Only externally-originated events advance the marker (see
-      // EXTERNALLY_ORIGINATED_EVENT_TYPES). Resolved at append time because
-      // `eventId` may be replaced by an adopted canonical id.
-      const markerAdvanceFor = (id: string) =>
-        stateUpdatedAt === undefined && EXTERNALLY_ORIGINATED_EVENT_TYPES.has(data.eventType)
-          ? String(eventIdTime(id))
-          : '';
-
-      let effectiveRunId: string;
-      if (data.eventType === 'run_created' && (!runId || runId === '')) {
-        effectiveRunId = `wrun_${ulid()}`;
-      } else if (!runId) {
-        throw new Error('runId is required for non-run_created events');
+  /**
+   * Decide a rate call against the key and commit the outcome with the key's
+   * new arrival time in one script, deciding again whenever another commit
+   * moved the key or the call first.
+   */
+  async function commitRateEvent(
+    runId: string,
+    request: RateRequest,
+    fence: string,
+    createdAt: Date,
+    specVersion: number,
+  ): Promise<StoredEventShape> {
+    const corrKey = eventsByCorrelationKey(runId, request.correlationId);
+    const stamp = { fence, createdAt, specVersion };
+    for (let attempt = 0; attempt < MAX_RATE_ATTEMPTS; attempt++) {
+      if (attempt > 1) await sleep(Math.random() * Math.min(50, 5 * 2 ** (attempt - 2)));
+      const [latest] = await redis.zrange<string[]>(corrKey, 0, 0, { rev: true });
+      const nowMs = Date.now();
+      let decide: (tatUs: number | undefined) => RateDecision;
+      let rateKey: string;
+      if (request.eventType === 'rate_created') {
+        if (latest) throw new EntityConflictError('The rate limit call was already recorded');
+        assertRateKeyAllowed(request.eventData);
+        rateKey = request.eventData.key;
+        decide = (tatUs) => decideReservation(request.eventData, tatUs, 0, createdAt, nowMs);
       } else {
-        effectiveRunId = runId;
-      }
-
-      const effectiveSpecVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
-
-      let run: WorkflowRun | undefined;
-      let step: Step | undefined;
-      let hook: Hook | undefined;
-
-      const isRunTerminal = (status: string) =>
-        ['completed', 'failed', 'cancelled'].includes(status);
-      const isStepTerminal = (status: string) =>
-        ['completed', 'failed', 'cancelled'].includes(status);
-
-      let currentRun: {
-        status: string;
-        specVersion?: number;
-      } | null = null;
-      // The run body from the validation read, reused by every branch below.
-      // Each re-read here is a billed HTTP request on this transport, not just
-      // a round trip.
-      let existingRun: WorkflowRun | null = null;
-      const skipRunValidationEvents = ['step_completed', 'step_retrying'];
-      if (data.eventType !== 'run_created' && !skipRunValidationEvents.includes(data.eventType)) {
-        const runData = await redis.get<string>(runKey(effectiveRunId));
-        if (runData) {
-          existingRun = parse<WorkflowRun>(runData);
-          currentRun = {
-            status: existingRun.status,
-            specVersion: existingRun.specVersion,
-          };
+        const createdSlot = parseCreatedSlot(request);
+        const createdId = slotToEventId(createdSlot);
+        const raw = await redis.get<unknown>(eventKey(runId, createdId));
+        const created =
+          raw == null ? undefined : EventSchema.parse(compact(parse<Record<string, unknown>>(raw)));
+        const wake = decideWake(request, createdSlot, created, latest !== createdId, nowMs);
+        if (wake.kind === 'settled') {
+          const event = await commitRate(
+            runId,
+            request,
+            wake.decision,
+            latest,
+            undefined,
+            '',
+            stamp,
+          );
+          if (event) return event;
+          continue;
         }
+        rateKey = wake.reservation.key;
+        decide = (tatUs) =>
+          decideReservation(wake.reservation, tatUs, wake.lateWakes, createdAt, nowMs);
       }
+      const tatKey = `${keyPrefix}rate:${rateKeyDigest(rateKey)}`;
+      const stored = await redis.get<string | number>(tatKey);
+      const tat = stored == null ? '' : String(stored);
+      const decision = decide(tat === '' ? undefined : Number(tat));
+      const event = await commitRate(runId, request, decision, latest, tatKey, tat, stamp);
+      if (event) return event;
+    }
+    throw new Error(
+      `Rate limit call "${request.correlationId}" kept losing its key to other calls`,
+    );
+  }
 
-      // ============================================================
-      // RESILIENT START: Bootstrap run from run_started eventData
-      // ============================================================
+  async function commitRate(
+    runId: string,
+    request: RateRequest,
+    decision: RateDecision,
+    latest: string | undefined,
+    tatKey: string | undefined,
+    tat: string,
+    stamp: { fence: string; createdAt: Date; specVersion: number },
+  ): Promise<StoredEventShape | null> {
+    const placeholder = eventIdPlaceholder();
+    const event = {
+      ...decision.event,
+      correlationId: request.correlationId,
+      runId,
+      createdAt: stamp.createdAt,
+      specVersion: stamp.specVersion,
+    };
+    let result: [number, string];
+    try {
+      result = await redis.eval<string[], [number, string]>(
+        LUA_RATE_EVENT,
+        [
+          eventsIndexKey(runId),
+          eventsByCorrelationKey(runId, request.correlationId),
+          runKey(runId),
+          tatKey ?? '__unused__',
+          inBandFenceKey(runId),
+        ],
+        [
+          eventKeyPrefix(runId),
+          stringify({ ...event, eventId: placeholder }),
+          placeholder,
+          latest ?? '',
+          tat,
+          decision.tatUs === undefined ? '' : String(decision.tatUs),
+          // A lapsed arrival time decides like none, so the key expires then.
+          decision.tatUs === undefined ? '' : String(Math.ceil(decision.tatUs / 1000) + 1),
+          stamp.fence,
+        ],
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('post-terminal append rejected')) {
+        throw new EntityConflictError(
+          `Cannot append ${event.eventType} to run "${runId}" in a terminal state`,
+        );
+      }
+      throw err;
+    }
+    return result[0] === 1 ? { ...event, eventId: String(result[1]) } : null;
+  }
+
+  /** Map a script's stale-count reply to the error that names the counters. */
+  async function rethrowSuperseded(runId: string | null, err: unknown): Promise<never> {
+    if (runId && err instanceof Error && err.message.includes(IN_BAND_SUPERSEDED_REPLY)) {
+      throw new InBandSupersededError(
+        `The in-band writer for run "${runId}" was superseded`,
+        await readSnapshot(runId),
+      );
+    }
+    throw err;
+  }
+
+  /** A no-op in-band write still answers to the fence. */
+  async function assertInBandCurrent(runId: string, fence: string): Promise<void> {
+    if (fence === '') return;
+    const current = await redis.get<string | number>(inBandFenceKey(runId));
+    if (String(current ?? IN_BAND_SEQ_AT_RUN_CREATION) !== fence) {
+      await rethrowSuperseded(runId, new Error(IN_BAND_SUPERSEDED_REPLY));
+    }
+  }
+
+  /** Read one page of a run's event log, `events.list` semantics. */
+  async function listEvents(params: ListEventsParams): Promise<PaginatedResponse<Event>> {
+    const limit = params?.pagination?.limit ?? 100;
+    const sortOrder = params.pagination?.sortOrder || 'asc';
+    const fromCursor = params?.pagination?.cursor;
+
+    // Read before the page, so the counters never run ahead of it.
+    const snapshot = await readSnapshot(params.runId);
+    const indexKey = eventsIndexKey(params.runId);
+    const start = fromCursor ? await resolveCursorRank(redis, indexKey, fromCursor, sortOrder) : 0;
+    const eventIds = await fetchEventIds(indexKey, start, limit, sortOrder);
+
+    const events = await getManyEvents(params.runId, eventIds);
+    const values = events.slice(0, limit);
+    const hasMore = events.length > limit;
+
+    const resolveData = params?.resolveData ?? 'all';
+    return {
+      data: values.map((event) => resolveEventData(event, resolveData)),
+      cursor: values.at(-1)?.eventId ?? null,
+      hasMore,
+      ...(snapshot ? { snapshot } : {}),
+    };
+  }
+
+  /** Load a run's full event log for the run_started preload. */
+  async function preloadAllEvents(
+    runId: string,
+    resolveData: EventsResolveData,
+  ): Promise<{ events: Event[]; cursor: string | null; hasMore: false }> {
+    const allEventIds = await redis.zrange<string[]>(eventsIndexKey(runId), 0, -1);
+    if (allEventIds.length === 0) {
+      return { events: [], cursor: null, hasMore: false };
+    }
+    const events = (await getManyEvents(runId, allEventIds)).map((event) =>
+      resolveEventData(event, resolveData),
+    );
+    return { events, cursor: events.at(-1)?.eventId ?? null, hasMore: false };
+  }
+
+  /**
+   * The report half of bump-and-report: when the committed slot exceeds
+   * `eventCount + 1`, return the events occupying the skipped span so the
+   * writer learns its snapshot was stale without the write being rejected.
+   * `cursor` is the last reported event, as on an `events.list` page.
+   */
+  async function reportSkippedSlots(
+    result: EventResult,
+    askedFor: number,
+    resolveData: EventsResolveData,
+  ): Promise<EventResult> {
+    if (!result.event) {
+      return result;
+    }
+    const committedSlot = eventIdToSlot(result.event.eventId);
+    // eventCount 0 is a legitimate empty-log snapshot expecting slot
+    // FIRST_EVENT_SLOT, so the span must still be reported; only clamp
+    // negatives. (Deliberate divergence from world-local, which drops the
+    // report at 0 in violation of the bump-and-report contract.)
+    const heldEvents = Math.max(0, askedFor);
+    if (committedSlot === null || committedSlot <= heldEvents + 1) {
+      return result;
+    }
+    const span = committedSlot - heldEvents - 1;
+    const runId = result.event.runId;
+    const skippedIds = await redis.zrange<string[]>(
+      eventsIndexKey(runId),
+      heldEvents + FIRST_EVENT_SLOT,
+      committedSlot - 1,
+      { byScore: true },
+    );
+    const events = (await getManyEvents(runId, skippedIds)).map((event) =>
+      resolveEventData(event, resolveData),
+    );
+    return {
+      ...result,
+      events,
+      // A report of what was skipped, not a page read to the end.
+      cursor: null,
+      hasMore: events.length < span,
+    };
+  }
+
+  async function createImpl(
+    runId: string | null,
+    data: CreateEventRequest | RunCreatedEventRequest,
+    params?: CreateEventParams,
+  ): Promise<EventResult> {
+    const now = params?.occurredAt ?? new Date();
+    const resolveData = params?.resolveData ?? 'all';
+    // The expected in-band count every append script checks ('' = none).
+    const fence =
+      params?.inBand && data.eventType !== 'run_created' ? String(params.expectedSeqInBand) : '';
+
+    // For run_created events, generate runId server-side if null or empty
+    let effectiveRunId: string;
+    if (data.eventType === 'run_created' && (!runId || runId === '')) {
+      effectiveRunId = `wrun_${ulid()}`;
+    } else if (!runId) {
+      throw new Error('runId is required for non-run_created events');
+    } else {
+      effectiveRunId = runId;
+    }
+
+    const effectiveSpecVersion = data.specVersion ?? declaredSpecVersion;
+    if (effectiveSpecVersion > SPEC_VERSION_RATE_LIMITS) {
+      throw new RunNotSupportedError(effectiveSpecVersion, SPEC_VERSION_RATE_LIMITS);
+    }
+
+    // Track entity created/updated for EventResult
+    let run: WorkflowRun | undefined;
+    let step: Step | undefined;
+    let hook: Hook | undefined;
+    let wait: Wait | undefined;
+    // Set when a lazy step_started atomically created its step: the runtime's
+    // exactly-once inline-execution ownership signal.
+    let stepCreatedLazily = false;
+
+    // ============================================================
+    // VALIDATION: Terminal state and event ordering checks
+    // ============================================================
+
+    let currentRun: {
+      status: string;
+      specVersion?: number;
+    } | null = null;
+    // The digested run from the validation read, kept so the branches below
+    // can reuse it instead of issuing a second billed request for the same
+    // key. CAS retries still re-read, since a retry needs a fresh snapshot.
+    let validationRun: DigestedRead<WorkflowRun> | null = null;
+    if (data.eventType !== 'run_created' && !SKIP_RUN_VALIDATION.has(data.eventType)) {
+      validationRun = await readWithDigest<WorkflowRun>(redis, runKey(effectiveRunId));
+      if (validationRun) {
+        currentRun = {
+          status: validationRun.value.status,
+          specVersion: validationRun.value.specVersion,
+        };
+      }
+    }
+
+    // This world only creates slot-identity runs. Seeding an `evnt_` log
+    // under a pre-slot stamp would trip the identity guard one append later,
+    // so refuse at creation instead. Existing pre-slot runs are unaffected:
+    // they route to the legacy path below.
+    if (
+      (data.eventType === 'run_created' || (data.eventType === 'run_started' && !currentRun)) &&
+      isPreSlotSpecVersion(effectiveSpecVersion)
+    ) {
+      throw new WorkflowWorldError(
+        `Cannot create run "${effectiveRunId}" with pre-slot specVersion ` +
+          `${effectiveSpecVersion}: this world only creates slot-identity runs ` +
+          `(specVersion >= ${SPEC_VERSION_SUPPORTS_SLOT_IDENTITY})`,
+        { status: 400 },
+      );
+    }
+
+    // The queued copy of an admitted start must name the start Hook its run
+    // was admitted with.
+    if (data.eventType === 'run_started' && validationRun && data.eventData?.startHook) {
+      if (validationRun.value.startHook?.token !== data.eventData.startHook.token) {
+        throw startHookRejected('No matching start Hook admission', 'token_mismatch');
+      }
+    }
+
+    // ============================================================
+    // RESILIENT START: Bootstrap run from run_started eventData
+    // ============================================================
+    if (data.eventType === 'run_started' && !currentRun && 'eventData' in data && data.eventData) {
+      const runInputData = data.eventData;
       if (
-        data.eventType === 'run_started' &&
-        !currentRun &&
-        'eventData' in data &&
-        data.eventData
+        runInputData.deploymentId &&
+        runInputData.workflowName &&
+        runInputData.input !== undefined
       ) {
-        const runInputData = (data as any).eventData as {
-          deploymentId?: string;
-          workflowName?: string;
-          input?: any;
-          executionContext?: any;
-        };
-        if (
-          runInputData.deploymentId &&
-          runInputData.workflowName &&
-          runInputData.input !== undefined
-        ) {
-          const newRun = {
-            runId: effectiveRunId,
-            deploymentId: runInputData.deploymentId,
-            workflowName: runInputData.workflowName,
-            specVersion: effectiveSpecVersion,
-            input: runInputData.input,
-            executionContext: runInputData.executionContext,
-            status: 'pending' as const,
-            output: undefined,
-            error: undefined,
-            completedAt: undefined,
-            startedAt: undefined,
-            createdAt: now,
-            updatedAt: now,
-          };
-          // Use SETNX for idempotent creation
-          const wasCreated = await redis.setnx(runKey(effectiveRunId), stringify(newRun));
-          if (wasCreated === 1) {
-            // Index the new run
-            const score = now.getTime();
-            await redis.zadd(runsIndexKey(), { score, member: effectiveRunId });
-            await redis.zadd(runsByNameKey(runInputData.workflowName), {
-              score,
-              member: effectiveRunId,
-            });
-            await redis.zadd(runsByStatusKey('pending'), { score, member: effectiveRunId });
-            // Create synthetic run_created event
-            // Backdate ahead of the run_started that bootstrapped it: the log
-            // sorts by eventId time, and a run is created before it starts.
-            const runCreatedEventId = `wevt_${ulidAt(eventIdTime(eventId) - 1)}`;
-            const runCreatedEvent = {
-              eventType: 'run_created' as const,
-              eventData: {
-                deploymentId: runInputData.deploymentId,
-                workflowName: runInputData.workflowName,
-                input: runInputData.input,
-                executionContext: runInputData.executionContext,
-              },
-              runId: effectiveRunId,
-              eventId: runCreatedEventId,
-              createdAt: now,
-              specVersion: effectiveSpecVersion,
-            };
-            await redis.set(eventKey(runCreatedEventId), stringify(runCreatedEvent));
-            await redis.zadd(eventsIndexKey(effectiveRunId), {
-              score: eventIdTime(runCreatedEventId),
-              member: runCreatedEventId,
-            });
-            currentRun = { status: 'pending', specVersion: effectiveSpecVersion };
-            existingRun = newRun as WorkflowRun;
-          } else {
-            // Run already exists: re-read state
-            const runData = await redis.get<string>(runKey(effectiveRunId));
-            if (runData) {
-              const parsed = parse<WorkflowRun>(runData);
-              currentRun = { status: parsed.status, specVersion: parsed.specVersion };
-              existingRun = parsed;
-            }
+        refuseUndeclaredStartFields(runInputData);
+        validateAttributeChanges(
+          Object.entries(runInputData.attributes ?? {}).map(([key, value]) => ({ key, value })),
+          { allowReservedAttributes: runInputData.allowReservedAttributes === true },
+        );
+        let admission: StartHookAdmission | undefined;
+        if (runInputData.startHook !== undefined) {
+          admission = prepareStartHook(
+            effectiveRunId,
+            runInputData.startHook,
+            effectiveSpecVersion,
+            now,
+          );
+          if (startCandidateExpired(effectiveRunId, now.getTime())) {
+            throw startHookRejected('Start Hook candidate is too old', 'expired');
           }
         }
-      }
-
-      if (currentRun) {
-        if (requiresNewerWorld(currentRun.specVersion)) {
-          throw new (await import('@workflow/errors')).RunNotSupportedError(
-            currentRun.specVersion!,
-            SPEC_VERSION_CURRENT,
-          );
-        }
-
-        if (isLegacySpecVersion(currentRun.specVersion)) {
-          return handleLegacyEvent(effectiveRunId, eventId, data, currentRun, params);
-        }
-      }
-
-      if (currentRun && isRunTerminal(currentRun.status)) {
-        const runTerminalEvents = ['run_started', 'run_completed', 'run_failed'];
-
-        if (data.eventType === 'run_cancelled' && currentRun.status === 'cancelled') {
-          const fullRunData = existingRun;
-
-          const createdAt = new Date();
-          const event = {
-            ...data,
-            runId: effectiveRunId,
-            eventId,
-            createdAt,
-            specVersion: effectiveSpecVersion,
-          };
-          await redis.set(eventKey(eventId), stringify(event));
-          const score = eventIdTime(eventId);
-          await redis.zadd(eventsIndexKey(effectiveRunId), { score, member: eventId });
-
-          const parsed = EventSchema.parse(event);
-          const resolveData = params?.resolveData ?? 'all';
-          return {
-            event: stripEventDataRefs(parsed, resolveData),
-            run: fullRunData ? (parse<WorkflowRun>(fullRunData) as WorkflowRun) : undefined,
-          };
-        }
-
-        // For run_started on terminal runs, use RunExpiredError so the
-        // runtime knows to exit without retrying.
-        if (data.eventType === 'run_started') {
-          throw new RunExpiredError(
-            `Workflow run "${effectiveRunId}" is already in terminal state "${currentRun.status}"`,
-          );
-        }
-
-        // Other run state transitions are not allowed on terminal runs
-        if (runTerminalEvents.includes(data.eventType) || data.eventType === 'run_cancelled') {
-          throw new EntityConflictError(
-            `Cannot transition run from terminal state "${currentRun.status}"`,
-          );
-        }
-
-        // Creating new entities on terminal runs is not allowed
-        if (data.eventType === 'step_created' || data.eventType === 'hook_created') {
-          throw new EntityConflictError(
-            `Cannot create new entities on run in terminal state "${currentRun.status}"`,
-          );
-        }
-      }
-
-      // Held whole so the mutation branches below reuse it rather than
-      // re-fetching the step (including its input) on a billed request.
-      let validatedStep: Step | null = null;
-      const stepEventsNeedingValidation = ['step_started', 'step_retrying'];
-      if (stepEventsNeedingValidation.includes(data.eventType) && data.correlationId) {
-        const stepData = await redis.get<string>(stepKey(effectiveRunId, data.correlationId));
-        if (stepData) {
-          validatedStep = parse<Step>(stepData);
-        }
-
-        if (!validatedStep) {
-          throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, { status: 404 });
-        }
-
-        // Core detects this by name via EntityConflictError.is() and skips
-        // the step + re-enqueues the workflow.
-        if (isStepTerminal(validatedStep.status)) {
-          throw new EntityConflictError(
-            `Cannot modify step in terminal state "${validatedStep.status}"`,
-          );
-        }
-
-        if (currentRun && isRunTerminal(currentRun.status)) {
-          if (validatedStep.status !== 'running') {
-            throw new RunExpiredError(
-              `Cannot modify non-running step on run in terminal state "${currentRun.status}"`,
-            );
-          }
-        }
-      }
-
-      // The body is kept so `hook_disposed` need not re-read it for the token.
-      let validatedHook: Hook | null = null;
-      const hookEventsRequiringExistence = ['hook_disposed', 'hook_received'];
-      if (hookEventsRequiringExistence.includes(data.eventType) && data.correlationId) {
-        const existingHook = await redis.get<string>(hookKey(data.correlationId));
-        if (!existingHook) {
-          throw new HookNotFoundError(data.correlationId);
-        }
-        validatedHook = parse<Hook>(existingHook);
-      }
-
-      if (data.eventType === 'run_created') {
-        const eventData = (data as any).eventData as {
-          deploymentId: string;
-          workflowName: string;
-          input: any[];
-          executionContext?: Record<string, any>;
-        };
-
         const newRun = {
           runId: effectiveRunId,
-          deploymentId: eventData.deploymentId,
-          workflowName: eventData.workflowName,
+          deploymentId: runInputData.deploymentId,
+          workflowName: runInputData.workflowName,
           specVersion: effectiveSpecVersion,
-          input: eventData.input,
-          executionContext: eventData.executionContext,
+          input: runInputData.input,
+          executionContext: runInputData.executionContext,
           status: 'pending' as const,
           output: undefined,
           error: undefined,
           completedAt: undefined,
           startedAt: undefined,
+          attributes: runInputData.attributes ?? {},
+          encryptionPublicKey: runInputData.encryptionPublicKey,
+          dynamicWorkflowCode: runInputData.dynamicWorkflowCode,
+          ...(admission ? { startHook: admission.echo } : {}),
           createdAt: now,
           updatedAt: now,
         };
-
-        const wasCreated = await redis.setnx(runKey(effectiveRunId), stringify(newRun));
-
-        // Duplicate run_created (e.g. the resilient-start bootstrap won the
-        // race, or a duplicate start with a client-provided runId). Throw
-        // instead of appending a second run_created event; core catches
-        // EntityConflictError from start() as the benign "run already
-        // exists" signal, and a duplicate event would corrupt the log.
-        if (wasCreated !== 1) {
-          throw new EntityConflictError(`Workflow run "${effectiveRunId}" already exists`);
-        }
-
-        const score = now.getTime();
-        await redis.zadd(runsIndexKey(), { score, member: effectiveRunId });
-        await redis.zadd(runsByNameKey(eventData.workflowName), {
-          score,
-          member: effectiveRunId,
-        });
-        await redis.zadd(runsByStatusKey('pending'), { score, member: effectiveRunId });
-
-        run = WorkflowRunSchema.parse(compact(newRun));
-      }
-
-      if (data.eventType === 'run_started') {
-        // Core reads the per-run event ceiling only from the run_started response, so
-        // omitting it here would drop the limit on every replay after the first.
-        if (currentRun?.status === 'running') {
-          // Resume path, hit on every re-invocation.
-          if (existingRun) {
-            run = WorkflowRunSchema.parse(compact(existingRun));
-          }
-          const resolveData = params?.resolveData ?? 'all';
-          return {
-            run: run ? (filterRunData(run, resolveData) as WorkflowRun) : undefined,
-            ...(run ? { maxEvents: maxEventsPerRun } : {}),
-          };
-        }
-
-        if (!existingRun) {
-          // No run entity and no runInput bootstrap above; surface a
-          // retryable not-found instead of logging an orphan run_started
-          // event. QStash will retry once run_created lands.
-          throw new WorkflowRunNotFoundError(effectiveRunId);
-        }
-        const existing = existingRun;
-        const updatedRun = {
-          ...existing,
-          status: 'running' as const,
-          startedAt: now,
-          updatedAt: now,
-        };
-        await transitionRunStatus(effectiveRunId, existing.status, 'running', updatedRun, now);
-
-        run = WorkflowRunSchema.parse(compact(updatedRun));
-      }
-
-      if (data.eventType === 'run_completed') {
-        const eventData = (data as any).eventData as { output?: any };
-        if (!existingRun) {
-          throw new WorkflowRunNotFoundError(effectiveRunId);
-        }
-        const existing = existingRun;
-        const updatedRun = {
-          ...existing,
-          status: 'completed' as const,
-          output: eventData.output,
-          completedAt: now,
-          updatedAt: now,
-        };
-        // The guard is evaluated inside the transition script so a stale
-        // completion can never mark the run terminal; core turns the resulting
-        // 412 into an immediate re-invoke with a fresh replay.
-        await transitionRunStatus(
-          effectiveRunId,
-          existing.status,
-          'completed',
-          updatedRun,
-          now,
-          guard,
-        );
-        residualGuard = '';
-
-        await cleanupHooks(effectiveRunId);
-
-        run = WorkflowRunSchema.parse(compact(updatedRun));
-      }
-
-      if (data.eventType === 'run_failed') {
-        const eventData = (data as any).eventData as {
-          error: any;
-          errorCode?: string;
-        };
-        const errorMessage =
-          typeof eventData.error === 'string'
-            ? eventData.error
-            : (eventData.error?.message ?? 'Unknown error');
-
-        if (!existingRun) {
-          throw new WorkflowRunNotFoundError(effectiveRunId);
-        }
-        const existing = existingRun;
-        const updatedRun = {
-          ...existing,
-          status: 'failed' as const,
-          error: {
-            message: errorMessage,
-            stack: eventData.error?.stack,
-            code: eventData.errorCode,
+        // Synthetic run_created event, written atomically with the run
+        // entity: exactly one run_created event lands regardless of how the
+        // run_created/run_started race resolves. It takes the earlier slot,
+        // so it replays first.
+        const placeholder = eventIdPlaceholder();
+        const runCreatedEvent = {
+          eventType: 'run_created' as const,
+          eventData: {
+            deploymentId: runInputData.deploymentId,
+            workflowName: runInputData.workflowName,
+            input: runInputData.input,
+            executionContext: runInputData.executionContext,
+            attributes: runInputData.attributes,
+            allowReservedAttributes: runInputData.allowReservedAttributes,
+            encryptionPublicKey: runInputData.encryptionPublicKey,
+            ...(admission ? { startHook: admission.echo } : {}),
           },
-          completedAt: now,
-          updatedAt: now,
-        };
-        await transitionRunStatus(
-          effectiveRunId,
-          existing.status,
-          'failed',
-          updatedRun,
-          now,
-          guard,
-        );
-        residualGuard = '';
-
-        await cleanupHooks(effectiveRunId);
-
-        run = WorkflowRunSchema.parse(compact(updatedRun));
-      }
-
-      if (data.eventType === 'run_cancelled') {
-        if (!existingRun) {
-          throw new WorkflowRunNotFoundError(effectiveRunId);
-        }
-        const existing = existingRun;
-        const updatedRun = {
-          ...existing,
-          status: 'cancelled' as const,
-          completedAt: now,
-          updatedAt: now,
-        };
-        await transitionRunStatus(
-          effectiveRunId,
-          existing.status,
-          'cancelled',
-          updatedRun,
-          now,
-          guard,
-        );
-        residualGuard = '';
-
-        await cleanupHooks(effectiveRunId);
-
-        run = WorkflowRunSchema.parse(compact(updatedRun));
-      }
-
-      if (data.eventType === 'step_created') {
-        const eventData = (data as any).eventData as {
-          stepName: string;
-          input: any;
-        };
-
-        const newStep = {
           runId: effectiveRunId,
-          stepId: data.correlationId!,
-          stepName: eventData.stepName,
-          input: eventData.input,
-          status: 'pending' as const,
-          attempt: 0,
-          specVersion: effectiveSpecVersion,
+          eventId: placeholder,
           createdAt: now,
-          updatedAt: now,
+          specVersion: effectiveSpecVersion,
         };
-
-        const wasCreated = await redis.setnx(
-          stepKey(effectiveRunId, data.correlationId!),
-          stringify(newStep),
+        const result = await redis.eval<string[], [number, unknown, string]>(
+          LUA_CREATE_RUN_WITH_EVENT,
+          runCreationKeys(effectiveRunId, runInputData.workflowName, undefined, admission),
+          [
+            stringify(newRun),
+            effectiveRunId,
+            now.getTime().toString(),
+            stringify(runCreatedEvent),
+            placeholder,
+            '0',
+            eventKeyPrefix(effectiveRunId),
+            ...startHookArgs(admission),
+          ],
         );
+        if (result[0] === 3 && admission) {
+          throw new HookConflictError(admission.token, String(result[1]), { kind: 'start' });
+        }
+        if (result[0] === 1) {
+          currentRun = { status: 'pending', specVersion: effectiveSpecVersion };
+          validationRun = null;
+        } else {
+          // Run already exists: adopt the state returned by the script. The
+          // digest is unknown here, so CAS paths below re-read before writing.
+          const parsed = parse<WorkflowRun>(result[1]);
+          currentRun = { status: parsed.status, specVersion: parsed.specVersion };
+          validationRun = null;
+        }
+      }
+    }
 
-        // Always add to index (ZADD is idempotent)
-        await redis.zadd(stepsIndexKey(effectiveRunId), {
-          score: now.getTime(),
-          member: data.correlationId!,
+    // Match the first-party worlds: these events reject on a non-existent run
+    // rather than persisting an orphan event.
+    if (
+      !currentRun &&
+      (data.eventType === 'run_failed' ||
+        data.eventType === 'attr_set' ||
+        data.eventType === 'run_started')
+    ) {
+      throw new WorkflowRunNotFoundError(effectiveRunId);
+    }
+
+    // ============================================================
+    // VERSION COMPATIBILITY: Check run spec version
+    // ============================================================
+    if (currentRun) {
+      if ((currentRun.specVersion ?? 0) > SPEC_VERSION_RATE_LIMITS) {
+        throw new RunNotSupportedError(currentRun.specVersion ?? 0, SPEC_VERSION_RATE_LIMITS);
+      }
+
+      // Route on the pre-slot boundary, not the legacy one: v4 stamped spec
+      // 2..5 on ULID-logged runs, and slot mode would corrupt those logs.
+      if (isPreSlotSpecVersion(currentRun.specVersion)) {
+        return handleLegacyEvent(effectiveRunId, data, currentRun, params);
+      }
+    }
+
+    // Requests are untyped on the wire; the World alone decides failures.
+    const requestedType: string = data.eventType;
+    if (requestedType === 'rate_failed') {
+      throw new WorkflowWorldError('Only the World can write rate_failed', { status: 400 });
+    }
+    if (data.eventType === 'rate_created' || data.eventType === 'rate_acquired') {
+      if (fence === '' || (currentRun?.specVersion ?? 0) < SPEC_VERSION_RATE_LIMITS) {
+        throw new WorkflowWorldError('Rate events require an in-band write on a spec 10 run', {
+          status: 400,
+        });
+      }
+      const event = await commitRateEvent(effectiveRunId, data, fence, now, effectiveSpecVersion);
+      return { event: resolveEventData(EventSchema.parse(event), resolveData) };
+    }
+
+    // Lazy step start: a step_started carrying step-creation data (stepName +
+    // input) may arrive with no prior step_created and creates the step on
+    // the fly, mirroring the resilient run_started path.
+    const createsChildEntity = isChildEntityCreationEvent(data);
+    const lazyStepStart = createsChildEntity && data.eventType === 'step_started';
+
+    // Run terminal state validation
+    if (currentRun && isTerminalWorkflowRunStatus(currentRun.status)) {
+      // Idempotent operation: run_cancelled on already cancelled run is allowed
+      if (data.eventType === 'run_cancelled' && currentRun.status === 'cancelled') {
+        const fullRun =
+          validationRun ?? (await readWithDigest<WorkflowRun>(redis, runKey(effectiveRunId)));
+
+        // Create the event (still record it)
+        const stored = await appendEventAtNextSlot({
+          ...data,
+          runId: effectiveRunId,
+          createdAt: new Date(),
+          specVersion: effectiveSpecVersion,
         });
 
-        if (wasCreated === 1) {
-          step = StepSchema.parse(compact(newStep));
-        } else {
-          // Entity already exists: duplicate delivery or crash orphan.
-          // Which one is decided by the creation-event claim below.
-          const existingData = await redis.get<string>(
-            stepKey(effectiveRunId, data.correlationId!),
-          );
-          if (existingData) {
-            step = StepSchema.parse(compact(parse<Step>(existingData)));
-          }
-        }
-
-        // Claim the step_created event slot. Exactly one delivery may append
-        // the event; a real duplicate (event already in the log) throws
-        // EntityConflictError, which core catches as "step already exists,
-        // continuing". A crash orphan (entity written, event lost) adopts
-        // the canonical eventId and completes the partial write.
-        const claimKey = creationEventClaimKey(effectiveRunId, data.correlationId!, 'step_created');
-        const claimedEvent = await claimCreationEventSlot(claimKey, eventId);
-        if (!claimedEvent) {
-          const canonicalEventId = String(await redis.get(claimKey));
-          const existingEvent = await redis.get(eventKey(canonicalEventId));
-          if (existingEvent) {
-            throw new EntityConflictError(`Step "${data.correlationId}" already exists`);
-          }
-          eventId = canonicalEventId;
-          adoptedEventCreatedAt = ulidToDate(canonicalEventId.replace(/^wevt_/, '')) ?? undefined;
-        }
-      }
-
-      // wait_created has no entity in this world — the creation-event claim
-      // is the only dedup surface. Same split as step_created above: a real
-      // duplicate (event already in the log) throws EntityConflictError,
-      // which core catches as "wait already exists, continuing"; a crash
-      // orphan (claim written, event lost) adopts the canonical eventId and
-      // completes the partial write.
-      if (data.eventType === 'wait_created') {
-        const claimKey = creationEventClaimKey(effectiveRunId, data.correlationId!, 'wait_created');
-        const claimedEvent = await claimCreationEventSlot(claimKey, eventId);
-        if (!claimedEvent) {
-          const canonicalEventId = String(await redis.get(claimKey));
-          const existingEvent = await redis.get(eventKey(canonicalEventId));
-          if (existingEvent) {
-            throw new EntityConflictError(`Wait "${data.correlationId}" already exists`);
-          }
-          eventId = canonicalEventId;
-          adoptedEventCreatedAt = ulidToDate(canonicalEventId.replace(/^wevt_/, '')) ?? undefined;
-        }
-      }
-
-      if (data.eventType === 'step_started') {
-        // Retried steps may be scheduled for later. Core converts
-        // TooEarlyError into a { timeoutSeconds } redelivery signal.
-        if (validatedStep?.retryAfter && validatedStep.retryAfter.getTime() > Date.now()) {
-          throw new TooEarlyError(
-            `Cannot start step "${data.correlationId}": retryAfter timestamp has not been reached yet`,
-            {
-              retryAfter: Math.ceil((validatedStep.retryAfter.getTime() - Date.now()) / 1000),
-            },
-          );
-        }
-
-        const isFirstStart = !validatedStep?.startedAt;
-        const existing = validatedStep;
-        if (existing) {
-          const updatedStep = {
-            ...existing,
-            status: 'running' as const,
-            attempt: existing.attempt + 1,
-            ...(isFirstStart ? { startedAt: now } : {}),
-            // Clear retryAfter now that the step has started
-            retryAfter: undefined,
-            updatedAt: now,
-          };
-          await redis.set(stepKey(effectiveRunId, data.correlationId!), stringify(updatedStep));
-          step = StepSchema.parse(compact(updatedStep));
-        }
-      }
-
-      if (data.eventType === 'step_completed') {
-        const eventData = (data as any).eventData as { result?: any };
-        const existingData = await redis.get<string>(stepKey(effectiveRunId, data.correlationId!));
-        if (existingData) {
-          const existing = parse<Step>(existingData);
-          if (['completed', 'failed', 'cancelled'].includes(existing.status)) {
-            throw new EntityConflictError(
-              `Cannot modify step in terminal state "${existing.status}"`,
-            );
-          }
-          const updatedStep = {
-            ...existing,
-            status: 'completed' as const,
-            output: eventData.result,
-            completedAt: now,
-            updatedAt: now,
-          };
-          await redis.set(stepKey(effectiveRunId, data.correlationId!), stringify(updatedStep));
-          step = StepSchema.parse(compact(updatedStep));
-        } else {
-          throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, { status: 404 });
-        }
-      }
-
-      if (data.eventType === 'step_failed') {
-        const eventData = (data as any).eventData as {
-          error?: any;
-          stack?: string;
+        const parsed = EventSchema.parse(stored);
+        return {
+          event: resolveEventData(parsed, resolveData),
+          run: fullRun
+            ? (filterRunData(
+                WorkflowRunSchema.parse(compact(fullRun.value)),
+                entityResolveData(resolveData),
+              ) as WorkflowRun)
+            : undefined,
+          maxEvents: maxEventsPerRun,
         };
-        const errorMessage =
-          typeof eventData.error === 'string'
-            ? eventData.error
-            : (eventData.error?.message ?? 'Unknown error');
-
-        const existingData = await redis.get<string>(stepKey(effectiveRunId, data.correlationId!));
-        if (existingData) {
-          const existing = parse<Step>(existingData);
-          if (['completed', 'failed', 'cancelled'].includes(existing.status)) {
-            throw new EntityConflictError(
-              `Cannot modify step in terminal state "${existing.status}"`,
-            );
-          }
-          const updatedStep = {
-            ...existing,
-            status: 'failed' as const,
-            error: {
-              message: errorMessage,
-              stack: eventData.stack,
-            },
-            completedAt: now,
-            updatedAt: now,
-          };
-          await redis.set(stepKey(effectiveRunId, data.correlationId!), stringify(updatedStep));
-          step = StepSchema.parse(compact(updatedStep));
-        } else {
-          throw new WorkflowWorldError(`Step "${data.correlationId}" not found`, { status: 404 });
-        }
       }
 
-      if (data.eventType === 'step_retrying') {
-        const eventData = (data as any).eventData as {
-          error?: any;
-          stack?: string;
-          retryAfter?: Date;
-        };
-        const errorMessage =
-          typeof eventData.error === 'string'
-            ? eventData.error
-            : (eventData.error?.message ?? 'Unknown error');
+      refuseOnTerminalRun(data, effectiveRunId, currentRun.status);
+    }
 
-        const existingData = await redis.get<string>(stepKey(effectiveRunId, data.correlationId!));
-        if (existingData) {
-          const existing = parse<Step>(existingData);
-          const updatedStep = {
-            ...existing,
-            status: 'pending' as const,
-            error: {
-              message: errorMessage,
-              stack: eventData.stack,
-            },
-            retryAfter: eventData.retryAfter,
-            updatedAt: now,
-          };
-          await redis.set(stepKey(effectiveRunId, data.correlationId!), stringify(updatedStep));
-          step = StepSchema.parse(compact(updatedStep));
-        }
+    // Step-related event validation (ordering and terminal state)
+    let validatedStep: Step | null = null;
+    const stepEventRequiresExistingStep =
+      isStepEventType(data.eventType) && data.eventType !== 'step_created';
+    if (stepEventRequiresExistingStep && data.correlationId) {
+      const stepData = await redis.get<string>(stepKey(effectiveRunId, data.correlationId));
+      if (stepData) {
+        validatedStep = StepSchema.parse(compact(parse<Step>(stepData)));
       }
 
-      if (data.eventType === 'hook_created') {
-        const eventData = (data as any).eventData as {
-          token: string;
-          metadata?: any;
-          isWebhook?: boolean;
-        };
-        const hookId = data.correlationId!;
-        const tokenKey = hooksByTokenKey(eventData.token);
+      refuseStepEvent(data, data.correlationId, validatedStep, lazyStepStart, currentRun?.status);
+    }
 
-        const buildHook = (): Hook => ({
-          runId: effectiveRunId,
-          hookId,
-          token: eventData.token,
-          ownerId: '',
-          projectId: '',
-          environment: '',
-          metadata: eventData.metadata,
-          // Persist isWebhook so core's resumeWebhook can reject hooks
-          // created via createHook() (isWebhook === false).
-          isWebhook: eventData.isWebhook ?? false,
-          specVersion: effectiveSpecVersion,
-          createdAt: now,
-        });
+    // Hook-related event validation (ordering). A keyed delivery skips it:
+    // its retry answers from the resume claim even after the hook is gone,
+    // and the append script still refuses a fresh one to a missing hook.
+    const resume = resumeClaimOf(data, params);
+    if (!resume && isHookEventRequiringExistence(data.eventType) && data.correlationId) {
+      const existingHook = await redis.get(hookKey(data.correlationId));
+      if (!existingHook) {
+        await missingHook(effectiveRunId, data.correlationId);
+      }
+    }
 
-        // Atomically claim the token (first writer wins). The claim records
-        // the owning (runId, hookId) and the canonical hook_created eventId
-        // so duplicate deliveries and crash-recovery retries converge on a
-        // single event in the log.
-        const tokenClaimed = await redis.setnx(
-          tokenKey,
-          stringify({ runId: effectiveRunId, hookId, eventId }),
-        );
+    // ============================================================
+    // Entity creation events: entity + creation event are written in one
+    // atomic Lua script. Duplicates reject with EntityConflictError (which
+    // the runtime treats as benign) instead of appending a second creation
+    // event and corrupting the log.
+    // ============================================================
 
-        if (tokenClaimed === 1) {
-          const newHook = buildHook();
-          await redis.setnx(hookKey(hookId), stringify(newHook));
-          await redis.zadd(hooksIndexKey(effectiveRunId), {
-            score: now.getTime(),
-            member: hookId,
-          });
-          hook = HookSchema.parse(compact(newHook));
-        } else {
-          const claim = parseHookTokenClaim(await redis.get(tokenKey));
-          let claimRunId = claim?.runId;
-          if (claim && claimRunId === undefined) {
-            // Legacy claim (plain hookId): resolve ownership from the entity.
-            const claimedHookData = await redis.get<string>(hookKey(claim.hookId));
-            if (claimedHookData) {
-              claimRunId = parse<Hook>(claimedHookData).runId;
-            }
-          }
-
-          if (claim && claim.hookId === hookId && claimRunId === effectiveRunId) {
-            // Same (runId, hookId): duplicate delivery or crash orphan.
-            if (claim.eventId) {
-              const existingEvent = await redis.get(eventKey(claim.eventId));
-              if (existingEvent) {
-                // Real duplicate: the event is already in the log. Core
-                // catches EntityConflictError and continues.
-                throw new EntityConflictError(`Hook "${hookId}" already created`);
-              }
-              // Crash orphan: claim/entity landed but the event write was
-              // lost. Adopt the canonical eventId and complete the write.
-              eventId = claim.eventId;
-              adoptedEventCreatedAt = ulidToDate(claim.eventId.replace(/^wevt_/, '')) ?? undefined;
-            } else {
-              // Legacy claim without a canonical eventId: probe the log.
-              const existingEventId = await findHookCreatedEventId(effectiveRunId, hookId);
-              if (existingEventId) {
-                throw new EntityConflictError(`Hook "${hookId}" already created`);
-              }
-              // Upgrade the claim with this retry's eventId via an atomic
-              // CAS: only one concurrent upgrader may win. A plain SET here
-              // let two racers install different canonical eventIds (last
-              // writer wins) and double-append hook_created. The loser
-              // adopts the winner's eventId instead.
-              const upgraded = await redis.eval<string[], number>(
-                LUA_UPGRADE_LEGACY_TOKEN_CLAIM,
-                [tokenKey],
-                [stringify({ runId: effectiveRunId, hookId, eventId })],
-              );
-              if (upgraded !== 1) {
-                const winner = parseHookTokenClaim(await redis.get(tokenKey));
-                if (!winner?.eventId) {
-                  // The claim vanished or is unreadable mid-arbitration;
-                  // reject rather than risk a duplicate append.
-                  throw new EntityConflictError(`Hook "${hookId}" already created`);
-                }
-                const existingEvent = await redis.get(eventKey(winner.eventId));
-                if (existingEvent) {
-                  throw new EntityConflictError(`Hook "${hookId}" already created`);
-                }
-                eventId = winner.eventId;
-                adoptedEventCreatedAt =
-                  ulidToDate(winner.eventId.replace(/^wevt_/, '')) ?? undefined;
-              }
-            }
-
-            const existingData = await redis.get<string>(hookKey(hookId));
-            if (existingData) {
-              hook = HookSchema.parse(compact(parse<Hook>(existingData)));
-            } else {
-              const newHook = buildHook();
-              await redis.setnx(hookKey(hookId), stringify(newHook));
-              hook = HookSchema.parse(compact(newHook));
-            }
-            await redis.zadd(hooksIndexKey(effectiveRunId), {
-              score: now.getTime(),
-              member: hookId,
-            });
-          } else {
-            // Cross-run conflict: a different (runId, hookId) holds this
-            // token. Persist a hook_conflict event (with conflictingRunId
-            // when known) so the workflow fails gracefully on await.
-            const conflictEventData = {
-              token: eventData.token,
-              ...(claimRunId ? { conflictingRunId: claimRunId } : {}),
-            };
-            const createdAt = new Date();
-            const conflictEvent = {
-              eventType: 'hook_conflict' as const,
-              correlationId: data.correlationId,
-              eventData: conflictEventData,
-              runId: effectiveRunId,
-              eventId,
-              createdAt,
-              specVersion: effectiveSpecVersion,
-            };
-
-            await appendEvent(
-              effectiveRunId,
-              eventId,
-              conflictEvent,
-              data.correlationId,
-              residualGuard,
-            );
-
-            const parsedConflict = EventSchema.parse(conflictEvent);
-            const resolveData = params?.resolveData ?? 'all';
-            return {
-              event: stripEventDataRefs(parsedConflict, resolveData),
-              run,
-              step,
-              hook: undefined,
-            };
-          }
-        }
+    // Handle run_created event: create the run entity + event atomically
+    if (data.eventType === 'run_created') {
+      const eventData = data.eventData;
+      refuseUndeclaredStartFields(eventData);
+      validateAttributeChanges(
+        Object.entries(eventData.attributes ?? {}).map(([key, value]) => ({ key, value })),
+        { allowReservedAttributes: eventData.allowReservedAttributes === true },
+      );
+      // The orphan bound answers first, even for a decided candidate: start()
+      // retries only with a new candidate, so nothing waits on it past there.
+      const admission =
+        eventData.startHook === undefined
+          ? undefined
+          : prepareStartHook(effectiveRunId, eventData.startHook, effectiveSpecVersion, now);
+      if (admission && startCandidateExpired(effectiveRunId, now.getTime())) {
+        throw startHookRejected('Start Hook candidate is too old', 'expired');
       }
 
-      if (data.eventType === 'hook_disposed' && data.correlationId) {
-        const existingHook = validatedHook;
-        if (existingHook) {
-          await redis.del(hookKey(data.correlationId));
-          await redis.del(hooksByTokenKey(existingHook.token));
-          await redis.zrem(hooksIndexKey(effectiveRunId), data.correlationId);
-        }
-      }
-
-      const createdAt = adoptedEventCreatedAt ?? new Date();
+      const newRun = {
+        runId: effectiveRunId,
+        deploymentId: eventData.deploymentId,
+        workflowName: eventData.workflowName,
+        specVersion: effectiveSpecVersion,
+        input: eventData.input,
+        executionContext: eventData.executionContext,
+        status: 'pending' as const,
+        output: undefined,
+        error: undefined,
+        completedAt: undefined,
+        startedAt: undefined,
+        attributes: eventData.attributes ?? {},
+        encryptionPublicKey: eventData.encryptionPublicKey,
+        // Kept on the run only: every replay reads it from runs.get, and a
+        // second copy in the log would double what retention has to purge.
+        dynamicWorkflowCode: eventData.dynamicWorkflowCode,
+        ...(admission ? { startHook: admission.echo } : {}),
+        createdAt: now,
+        updatedAt: now,
+      };
+      const {
+        dynamicWorkflowCode: _code,
+        startHook: _startHook,
+        ...eventDataWithoutCode
+      } = eventData;
+      const placeholder = eventIdPlaceholder();
       const event = {
         ...data,
+        // The start Hook's metadata lives on the Hook, not in the log.
+        eventData: admission
+          ? { ...eventDataWithoutCode, startHook: admission.echo }
+          : eventDataWithoutCode,
         runId: effectiveRunId,
-        eventId,
-        createdAt,
+        eventId: placeholder,
+        createdAt: now,
         specVersion: effectiveSpecVersion,
       };
 
-      // Strip eventData from run_started events before storage
-      if (data.eventType === 'run_started') {
-        delete (event as any).eventData;
-      }
-
-      await appendEvent(
-        effectiveRunId,
-        eventId,
-        event,
-        data.correlationId,
-        residualGuard,
-        markerAdvanceFor(eventId),
+      const result = await redis.eval<string[], [number, unknown, string]>(
+        LUA_CREATE_RUN_WITH_EVENT,
+        runCreationKeys(effectiveRunId, eventData.workflowName, data.correlationId, admission),
+        [
+          stringify(newRun),
+          effectiveRunId,
+          now.getTime().toString(),
+          stringify(event),
+          placeholder,
+          data.correlationId ? '1' : '0',
+          eventKeyPrefix(effectiveRunId),
+          ...startHookArgs(admission),
+        ],
       );
 
-      const parsed = EventSchema.parse(event);
-      const resolveData = params?.resolveData ?? 'all';
+      if (result[0] === 3 && admission) {
+        throw new HookConflictError(admission.token, String(result[1]), { kind: 'start' });
+      }
+      if (result[0] === 0) {
+        // An admitted candidate's retry gets its run back: the start Hook
+        // decision for it is the run itself.
+        const existing = parse<WorkflowRun>(result[1]);
+        if (admission && existing.startHook?.token === admission.token) {
+          return { run: WorkflowRunSchema.parse(compact(existing)), maxEvents: maxEventsPerRun };
+        }
+        throw new EntityConflictError(`Workflow run "${effectiveRunId}" already exists`);
+      }
 
-      // Preload all events for run_started to reduce TTFB
-      let allEvents: Event[] | undefined;
-      if (data.eventType === 'run_started' && run) {
-        const allEventIds = await redis.zrange<string[]>(eventsIndexKey(effectiveRunId), 0, -1);
-        if (allEventIds.length > 0) {
-          const eventsList = (await getManyEvents(allEventIds)).map((e) => {
-            const p = EventSchema.parse(compact(e));
-            return stripEventDataRefs(p, resolveData);
+      const storedEvent = { ...event, eventId: String(result[2]) };
+      run = WorkflowRunSchema.parse(compact(newRun));
+      const parsed = EventSchema.parse(storedEvent);
+      return { event: resolveEventData(parsed, resolveData), run, maxEvents: maxEventsPerRun };
+    }
+
+    // Handle step_created event: create step entity + event atomically
+    if (data.eventType === 'step_created') {
+      const eventData = data.eventData;
+
+      const newStep = newStepEntity(
+        effectiveRunId,
+        data.correlationId,
+        eventData,
+        effectiveSpecVersion,
+        now,
+        false,
+      );
+      const placeholder = eventIdPlaceholder();
+      const event = {
+        ...data,
+        runId: effectiveRunId,
+        eventId: placeholder,
+        createdAt: now,
+        specVersion: effectiveSpecVersion,
+      };
+
+      const result = await redis.eval<string[], [number, unknown, string, string]>(
+        LUA_CREATE_STEP_WITH_EVENT,
+        [
+          stepKey(effectiveRunId, data.correlationId),
+          stepsIndexKey(effectiveRunId),
+          eventsIndexKey(effectiveRunId),
+          eventsByCorrelationKey(effectiveRunId, data.correlationId),
+          ...terminalStatusKeys(),
+          inBandFenceKey(effectiveRunId),
+        ],
+        [
+          stringify(newStep),
+          data.correlationId,
+          now.getTime().toString(),
+          stringify(event),
+          placeholder,
+          eventKeyPrefix(effectiveRunId),
+          '',
+          '',
+          effectiveRunId,
+          fence,
+        ],
+      );
+
+      if (result[0] === 2) {
+        throw new EntityConflictError(
+          `Cannot create new entities on run "${effectiveRunId}" in a terminal state`,
+        );
+      }
+      if (result[0] === 0) {
+        throw new EntityConflictError(`Step "${data.correlationId}" already exists`);
+      }
+
+      const storedEvent = { ...event, eventId: String(result[2]) };
+      step = StepSchema.parse(compact(newStep));
+      const parsed = EventSchema.parse(storedEvent);
+      return { event: resolveEventData(parsed, resolveData), step };
+    }
+
+    // Handle hook_created event: claim token + create hook entity + event
+    // atomically
+    if (data.eventType === 'hook_created') {
+      const eventData = data.eventData;
+      refuseRetentionBeyondLimit(eventData.tokenRetentionUntil, now.getTime());
+      if (isStartHookId(effectiveRunId, data.correlationId)) {
+        throw new WorkflowWorldError('The start Hook id is reserved', { status: 400 });
+      }
+
+      const newHook: Hook = {
+        runId: effectiveRunId,
+        hookId: data.correlationId,
+        token: eventData.token,
+        ownerId: '',
+        projectId: '',
+        environment: '',
+        metadata: eventData.metadata,
+        // Persist isWebhook so core's resumeWebhook can reject hooks
+        // created via createHook() (isWebhook === false).
+        isWebhook: eventData.isWebhook ?? false,
+        specVersion: effectiveSpecVersion,
+        createdAt: now,
+        ...(eventData.isSystem !== undefined ? { isSystem: eventData.isSystem } : {}),
+        ...(eventData.isWebhook !== undefined ? { isWebhook: eventData.isWebhook } : {}),
+        ...(eventData.tokenRetentionUntil
+          ? { tokenRetentionUntil: eventData.tokenRetentionUntil }
+          : {}),
+      };
+      const placeholder = eventIdPlaceholder();
+      const event = {
+        ...data,
+        runId: effectiveRunId,
+        eventId: placeholder,
+        createdAt: now,
+        specVersion: effectiveSpecVersion,
+      };
+
+      for (let attempt = 0; attempt < HOOK_CLAIM_ATTEMPTS; attempt++) {
+        const nowMs = Date.now();
+        const plan = await planHookCreate(
+          eventData.token,
+          data.correlationId,
+          eventData.force,
+          nowMs,
+        );
+        if (!plan) continue;
+        const owner = plan.owner;
+        const claimedFrom: HookClaimedFrom | undefined =
+          plan.mode === 'claim' && owner
+            ? compact({
+                runId: owner.runId,
+                hookId: owner.hookId,
+                workflowName: owner.run?.workflowName,
+                deploymentId: owner.run?.deploymentId,
+                runSpecVersion: owner.run?.specVersion,
+              })
+            : undefined;
+        const committed =
+          plan.mode === 'conflict' && owner
+            ? {
+                eventType: 'hook_conflict' as const,
+                correlationId: data.correlationId,
+                eventData: {
+                  token: eventData.token,
+                  conflictingRunId: owner.runId,
+                  ...(plan.refused ? { forceRefusedReason: 'victim-spec-version' as const } : {}),
+                },
+                runId: effectiveRunId,
+                eventId: placeholder,
+                createdAt: now,
+                specVersion: effectiveSpecVersion,
+              }
+            : claimedFrom
+              ? { ...event, eventData: { ...eventData, forceClaimedFrom: claimedFrom } }
+              : event;
+        const disposal =
+          plan.mode === 'claim' && owner
+            ? {
+                eventType: 'hook_disposed' as const,
+                correlationId: owner.hookId,
+                eventData: {
+                  token: eventData.token,
+                  forceClaimedBy: { runId: effectiveRunId, hookId: data.correlationId },
+                },
+                runId: owner.runId,
+                eventId: placeholder,
+                createdAt: now,
+                specVersion: owner.run?.specVersion ?? effectiveSpecVersion,
+              }
+            : undefined;
+        const ownerRunId = owner?.runId ?? effectiveRunId;
+        const ownerKeys = owner
+          ? [
+              hookKey(owner.hookId),
+              runKey(ownerRunId),
+              hooksIndexKey(ownerRunId),
+              eventsIndexKey(ownerRunId),
+              eventsByCorrelationKey(ownerRunId, owner.hookId),
+            ]
+          : Array.from({ length: 5 }, () => '__unused__');
+        const createdHook = claimedFrom ? { ...newHook, claimedFrom } : newHook;
+        const result = await redis.eval<string[], [number, unknown, string]>(
+          LUA_CREATE_HOOK_WITH_EVENT,
+          [
+            hookKey(data.correlationId),
+            hooksByTokenKey(eventData.token),
+            hooksIndexKey(effectiveRunId),
+            eventsIndexKey(effectiveRunId),
+            eventsByCorrelationKey(effectiveRunId, data.correlationId),
+            ...ownerKeys,
+            inBandFenceKey(effectiveRunId),
+          ],
+          [
+            stringify(storedHook(createdHook)),
+            data.correlationId,
+            now.getTime().toString(),
+            stringify(committed),
+            placeholder,
+            eventKeyPrefix(effectiveRunId),
+            plan.mode,
+            plan.expectedHookId,
+            owner?.state ?? '',
+            disposal ? stringify(disposal) : '',
+            eventKeyPrefix(ownerRunId),
+            nowMs.toString(),
+            fence,
+          ],
+        );
+        if (result[0] === 3) continue;
+
+        if (result[0] === 0) {
+          // Same (runId, hookId) already fully created: entity and event are
+          // written atomically, so the event is already in the log. The
+          // runtime's concurrent-replay path swallows this.
+          throw new EntityConflictError(`Hook "${data.correlationId}" already created`);
+        }
+
+        const parsed = EventSchema.parse({ ...committed, eventId: String(result[2]) });
+        if (result[0] === 2) {
+          return { event: resolveEventData(parsed, resolveData), hook: undefined };
+        }
+        hook = HookSchema.parse(compact(createdHook));
+        return { event: resolveEventData(parsed, resolveData), hook };
+      }
+      throw new WorkflowWorldError(
+        `Hook token for "${data.correlationId}" changed owner ${HOOK_CLAIM_ATTEMPTS} times while it was being claimed`,
+      );
+    }
+
+    // Handle wait_created event: create wait entity + event atomically
+    if (data.eventType === 'wait_created') {
+      const eventData = data.eventData;
+      const newWait = newWaitEntity(
+        effectiveRunId,
+        data.correlationId,
+        eventData.resumeAt,
+        effectiveSpecVersion,
+        now,
+      );
+      const placeholder = eventIdPlaceholder();
+      const event = {
+        ...data,
+        runId: effectiveRunId,
+        eventId: placeholder,
+        createdAt: now,
+        specVersion: effectiveSpecVersion,
+      };
+
+      const result = await redis
+        .eval<string[], [number, unknown, string]>(
+          LUA_CREATE_WAIT_WITH_EVENT,
+          [
+            waitKey(effectiveRunId, data.correlationId),
+            waitsIndexKey(effectiveRunId),
+            eventsIndexKey(effectiveRunId),
+            eventsByCorrelationKey(effectiveRunId, data.correlationId),
+            runKey(effectiveRunId),
+            inBandFenceKey(effectiveRunId),
+          ],
+          [
+            stringify(newWait),
+            data.correlationId,
+            now.getTime().toString(),
+            stringify(event),
+            placeholder,
+            eventKeyPrefix(effectiveRunId),
+            fence,
+          ],
+        )
+        .catch((err: unknown) => {
+          if (err instanceof Error && err.message.includes('post-terminal append rejected')) {
+            throw new EntityConflictError(
+              `Cannot create new entities on run in terminal state (${err.message})`,
+            );
+          }
+          throw err;
+        });
+
+      if (result[0] === 0) {
+        throw new EntityConflictError(`Wait "${data.correlationId}" already exists`);
+      }
+
+      const storedEvent = { ...event, eventId: String(result[2]) };
+      wait = WaitSchema.parse(compact(newWait));
+      const parsed = EventSchema.parse(storedEvent);
+      return { event: resolveEventData(parsed, resolveData), wait };
+    }
+
+    if (
+      data.eventType === 'wait_completed' &&
+      (currentRun?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR &&
+      params?.inBand !== true
+    ) {
+      throw new WorkflowWorldError('Only the run orchestrator can complete this wait', {
+        status: 409,
+        code: 'wait-completion-in-band-only',
+      });
+    }
+
+    // A single-orchestrator run's completion is decided from the log, so it
+    // still lands after the run's end deleted the wait entity.
+    if (
+      data.eventType === 'wait_completed' &&
+      (currentRun?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR
+    ) {
+      for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+        const existingRead = await readWithDigest<Wait>(
+          redis,
+          waitKey(effectiveRunId, data.correlationId),
+        );
+        const updatedWait = existingRead
+          ? {
+              ...WaitSchema.parse(compact(existingRead.value)),
+              status: 'completed' as const,
+              completedAt: now,
+              updatedAt: now,
+            }
+          : undefined;
+        const placeholder = eventIdPlaceholder();
+        const event = {
+          ...data,
+          runId: effectiveRunId,
+          eventId: placeholder,
+          createdAt: now,
+          specVersion: effectiveSpecVersion,
+        };
+        const result = await redis.eval<string[], [number, string]>(
+          LUA_COMPLETE_WAIT_FROM_LOG,
+          [
+            waitKey(effectiveRunId, data.correlationId),
+            eventsIndexKey(effectiveRunId),
+            eventsByCorrelationKey(effectiveRunId, data.correlationId),
+            inBandFenceKey(effectiveRunId),
+          ],
+          [
+            existingRead?.digest ?? '',
+            updatedWait ? stringify(updatedWait) : '',
+            stringify(event),
+            placeholder,
+            eventKeyPrefix(effectiveRunId),
+            fence,
+          ],
+        );
+        if (result[0] === 1) {
+          if (updatedWait) wait = WaitSchema.parse(compact(updatedWait));
+          const parsed = EventSchema.parse({ ...event, eventId: String(result[1]) });
+          return { event: resolveEventData(parsed, resolveData), ...(wait && { wait }) };
+        }
+        if (result[0] === 0) {
+          throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
+        }
+        if (result[0] === -1) {
+          throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, { status: 404 });
+        }
+      }
+      throw new WorkflowWorldError(`Concurrent update contention on wait "${data.correlationId}"`, {
+        status: 500,
+      });
+    }
+
+    // Handle wait_completed event: transition wait + event atomically,
+    // rejecting duplicates so concurrent replays cannot append a second
+    // wait_completed event for the same correlationId.
+    if (data.eventType === 'wait_completed') {
+      for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+        const existingRead = await readWithDigest<Wait>(
+          redis,
+          waitKey(effectiveRunId, data.correlationId),
+        );
+        if (!existingRead) {
+          throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, {
+            status: 404,
           });
-          allEvents = eventsList;
+        }
+        const existing = WaitSchema.parse(compact(existingRead.value));
+        if (existing.status === 'completed') {
+          throw new EntityConflictError(`Wait "${data.correlationId}" already completed`);
+        }
+
+        const updatedWait = {
+          ...existing,
+          status: 'completed' as const,
+          completedAt: now,
+          updatedAt: now,
+        };
+        const placeholder = eventIdPlaceholder();
+        const event = {
+          ...data,
+          runId: effectiveRunId,
+          eventId: placeholder,
+          createdAt: now,
+          specVersion: effectiveSpecVersion,
+        };
+
+        const result = await redis.eval<string[], [number, string]>(
+          LUA_CAS_COMPLETE_WAIT_WITH_EVENT,
+          [
+            waitKey(effectiveRunId, data.correlationId),
+            eventsIndexKey(effectiveRunId),
+            eventsByCorrelationKey(effectiveRunId, data.correlationId),
+            runKey(effectiveRunId),
+            inBandFenceKey(effectiveRunId),
+          ],
+          [
+            existingRead.digest,
+            stringify(updatedWait),
+            stringify(event),
+            placeholder,
+            eventKeyPrefix(effectiveRunId),
+            fence,
+          ],
+        );
+
+        if (result[0] === 1) {
+          const storedEvent = { ...event, eventId: String(result[1]) };
+          wait = WaitSchema.parse(compact(updatedWait));
+          const parsed = EventSchema.parse(storedEvent);
+          return { event: resolveEventData(parsed, resolveData), wait };
+        }
+        if (result[0] === -2) {
+          // Commit-time terminal fence: the run went terminal after the
+          // validation read, so the delivery must not land behind it.
+          // EntityConflictError, not RunExpiredError: core's wakeUpRun counts
+          // only EntityConflictError as a benign refusal and turns anything
+          // else into an AggregateError for the caller.
+          throw new EntityConflictError(
+            `Cannot complete wait "${data.correlationId}" on run in terminal state "${result[1]}"`,
+          );
+        }
+        if (result[0] === -1) {
+          throw new WorkflowWorldError(`Wait "${data.correlationId}" not found`, {
+            status: 404,
+          });
+        }
+        // CAS mismatch: re-read (a concurrent completion will surface as
+        // EntityConflictError on the next iteration).
+      }
+      throw new WorkflowWorldError(`Concurrent update contention on wait "${data.correlationId}"`, {
+        status: 500,
+      });
+    }
+
+    // ============================================================
+    // Entity transition events: the entity change and its event commit in
+    // one EVAL. Events without an entity change are appended at the end.
+    // ============================================================
+
+    const eventBody: Omit<StoredEventShape, 'eventId'> = {
+      ...data,
+      runId: effectiveRunId,
+      createdAt: now,
+      specVersion: effectiveSpecVersion,
+      ...(resume ? { resumeId: resume.resumeId } : {}),
+    };
+    // run_started carries the run's input for the resilient start path only.
+    if (data.eventType === 'run_started' && 'eventData' in eventBody) {
+      delete eventBody.eventData;
+    }
+    let committedEvent: StoredEventShape | undefined;
+
+    // Handle run_started event: transition run to running via CAS
+    if (data.eventType === 'run_started') {
+      // Core reads the per-run event ceiling only from the run_started response, so
+      // omitting it here would drop the limit on every replay after the first.
+      if (currentRun?.status === 'running') {
+        // Resume path, hit on every re-invocation: reuse the validation read.
+        // Idempotent: no duplicate event is appended.
+        const existing =
+          validationRun ?? (await readWithDigest<WorkflowRun>(redis, runKey(effectiveRunId)));
+        if (!existing) {
+          throw new WorkflowRunNotFoundError(effectiveRunId);
+        }
+        const parsed = WorkflowRunSchema.parse(compact(existing.value));
+        if (params?.skipPreload) {
+          return {
+            run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun,
+            maxEvents: maxEventsPerRun,
+          };
+        }
+        const preloaded = await preloadAllEvents(effectiveRunId, resolveData);
+        return {
+          run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun,
+          events: preloaded.events,
+          cursor: preloaded.cursor,
+          hasMore: preloaded.hasMore,
+          maxEvents: maxEventsPerRun,
+        };
+      }
+
+      for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS && !run; attempt++) {
+        const existing =
+          attempt === 0 && validationRun
+            ? validationRun
+            : await readWithDigest<WorkflowRun>(redis, runKey(effectiveRunId));
+        if (!existing) {
+          throw new WorkflowRunNotFoundError(effectiveRunId);
+        }
+        if (existing.value.status === 'running') {
+          await assertInBandCurrent(effectiveRunId, fence);
+          const parsed = WorkflowRunSchema.parse(compact(existing.value));
+          if (params?.skipPreload) {
+            return {
+              run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun,
+              maxEvents: maxEventsPerRun,
+            };
+          }
+          const preloaded = await preloadAllEvents(effectiveRunId, resolveData);
+          return {
+            run: filterRunData(parsed, entityResolveData(resolveData)) as WorkflowRun,
+            events: preloaded.events,
+            cursor: preloaded.cursor,
+            hasMore: preloaded.hasMore,
+            maxEvents: maxEventsPerRun,
+          };
+        }
+        if (isTerminalWorkflowRunStatus(existing.value.status)) {
+          throw new RunExpiredError(
+            `Workflow run "${effectiveRunId}" is already in terminal state "${existing.value.status}"`,
+          );
+        }
+
+        const updatedRun = {
+          ...existing.value,
+          status: 'running' as const,
+          startedAt: existing.value.startedAt ?? now,
+          output: undefined,
+          error: undefined,
+          completedAt: undefined,
+          updatedAt: now,
+        };
+        committedEvent =
+          (await commitRunTransition({
+            runId: effectiveRunId,
+            digest: existing.digest,
+            updatedRun,
+            oldStatus: existing.value.status,
+            newStatus: 'running',
+            now,
+            event: eventBody,
+            fence,
+          })) ?? undefined;
+        if (committedEvent) {
+          run = WorkflowRunSchema.parse(compact(updatedRun));
+        }
+      }
+      if (!run) {
+        throw new WorkflowWorldError(`Concurrent update contention on run "${effectiveRunId}"`, {
+          status: 500,
+        });
+      }
+    }
+
+    // run_completed / run_failed: CAS transition + cleanup hooks/waits. A
+    // run_failed error payload is serialized data and is stored verbatim.
+    if (data.eventType === 'run_completed' || data.eventType === 'run_failed') {
+      ({ run, event: committedEvent } = await applyTerminalRunTransition(
+        effectiveRunId,
+        data.eventType,
+        data.eventType === 'run_completed' ? 'completed' : 'failed',
+        now,
+        eventBody,
+        fence,
+        () => terminalRunFields(data),
+      ));
+    }
+
+    // Handle run_cancelled event: CAS transition + cleanup hooks/waits
+    if (data.eventType === 'run_cancelled') {
+      ({ run, event: committedEvent } = await applyTerminalRunTransition(
+        effectiveRunId,
+        'run_cancelled',
+        'cancelled',
+        now,
+        eventBody,
+        fence,
+        () => ({
+          output: undefined,
+          error: undefined,
+        }),
+      ));
+    }
+
+    // Handle attr_set event: merge the changes onto the run entity AND append
+    // the event in one fused script (see LUA_CAS_ATTR_SET_WITH_EVENT). The
+    // committed event doubles as the replay dedup marker, so a crash or CAS
+    // failure leaves no half-state and a retry is never a false duplicate.
+    if (data.eventType === 'attr_set') {
+      const eventData = data.eventData;
+      validateAttributeEventDataSize(eventData);
+      const dedupByCorrelation =
+        Boolean(data.correlationId) && eventData.writer.type === 'workflow';
+      for (let attempt = 0; ; attempt++) {
+        if (attempt >= MAX_CAS_ATTEMPTS) {
+          throw new WorkflowWorldError(`Concurrent update contention on run "${effectiveRunId}"`, {
+            status: 500,
+          });
+        }
+        const existing = await readWithDigest<WorkflowRun>(redis, runKey(effectiveRunId));
+        if (!existing) {
+          throw new WorkflowRunNotFoundError(effectiveRunId);
+        }
+        validateAttributeChanges(eventData.changes, {
+          existingKeys: Object.keys(existing.value.attributes ?? {}),
+          allowReservedAttributes: eventData.allowReservedAttributes === true,
+        });
+        const updated = {
+          ...existing.value,
+          attributes: applyAttributeChanges(existing.value.attributes ?? {}, eventData.changes),
+          updatedAt: now,
+        };
+        const placeholder = eventIdPlaceholder();
+        const event = {
+          ...data,
+          runId: effectiveRunId,
+          eventId: placeholder,
+          createdAt: now,
+          specVersion: effectiveSpecVersion,
+        };
+        const result = await redis.eval<string[], [number, string]>(
+          LUA_CAS_ATTR_SET_WITH_EVENT,
+          [
+            runKey(effectiveRunId),
+            eventsIndexKey(effectiveRunId),
+            data.correlationId
+              ? eventsByCorrelationKey(effectiveRunId, data.correlationId)
+              : '__unused__',
+            inBandFenceKey(effectiveRunId),
+          ],
+          [
+            existing.digest,
+            stringify(updated),
+            stringify(event),
+            placeholder,
+            eventKeyPrefix(effectiveRunId),
+            data.correlationId ? '1' : '0',
+            dedupByCorrelation ? '1' : '0',
+            fence,
+          ],
+        );
+        if (result[0] === -1) {
+          throw new WorkflowRunNotFoundError(effectiveRunId);
+        }
+        if (result[0] === 2) {
+          throw new EntityConflictError(`Attribute event "${data.correlationId}" already exists`);
+        }
+        if (result[0] === 1) {
+          const storedEvent = { ...event, eventId: String(result[1]) };
+          run = WorkflowRunSchema.parse(compact(updated));
+          const parsedEvent = EventSchema.parse(storedEvent);
+          return {
+            event: resolveEventData(parsedEvent, resolveData),
+            run,
+            maxEvents: maxEventsPerRun,
+          };
+        }
+        // CAS mismatch: nothing was written or claimed; re-read and re-apply.
+      }
+    }
+
+    // Handle step_started event: increment attempt, set status to 'running'.
+    // The lazy path first creates the step (SETNX is the exactly-once
+    // ownership claim) plus a synthetic step_created event at the prior slot.
+    if (data.eventType === 'step_started' && data.correlationId) {
+      const stepId = data.correlationId;
+      if (!validatedStep && lazyStepStart) {
+        const lazyData = data.eventData as { stepName: string; input: unknown };
+        // Created already started: the claim, the synthetic step_created,
+        // and the step_started commit in one script.
+        const newStep = newStepEntity(
+          effectiveRunId,
+          stepId,
+          lazyData,
+          effectiveSpecVersion,
+          now,
+          true,
+        );
+        const placeholder = eventIdPlaceholder();
+        const stepCreatedEvent = {
+          eventType: 'step_created' as const,
+          runId: effectiveRunId,
+          eventId: placeholder,
+          createdAt: now,
+          specVersion: effectiveSpecVersion,
+          correlationId: stepId,
+          eventData: { stepName: lazyData.stepName, input: lazyData.input },
+        };
+        // The input lives on step_created alone; replay reads it there. A
+        // spec 9 run logs only the step_started, which keeps the input.
+        const creationOnStart = (currentRun?.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR;
+        const { input: _lazyInput, ...startedData } = data.eventData ?? {};
+        const startedEvent = creationOnStart ? eventBody : { ...eventBody, eventData: startedData };
+        const startedPlaceholder = eventIdPlaceholder();
+        const result = await redis.eval<string[], [number, unknown, string, string]>(
+          LUA_CREATE_STEP_WITH_EVENT,
+          [
+            stepKey(effectiveRunId, stepId),
+            stepsIndexKey(effectiveRunId),
+            eventsIndexKey(effectiveRunId),
+            eventsByCorrelationKey(effectiveRunId, stepId),
+            ...terminalStatusKeys(),
+            inBandFenceKey(effectiveRunId),
+          ],
+          [
+            stringify(newStep),
+            stepId,
+            now.getTime().toString(),
+            stringify(
+              creationOnStart ? { ...startedEvent, eventId: placeholder } : stepCreatedEvent,
+            ),
+            placeholder,
+            eventKeyPrefix(effectiveRunId),
+            creationOnStart ? '' : stringify({ ...startedEvent, eventId: startedPlaceholder }),
+            startedPlaceholder,
+            effectiveRunId,
+            fence,
+          ],
+        );
+        if (result[0] === 2) {
+          throw new EntityConflictError(
+            `Cannot create new entities on run "${effectiveRunId}" in a terminal state`,
+          );
+        }
+        if (result[0] === 0) {
+          // A concurrent handler won the create claim: the runtime maps this
+          // to `skipped`, so the loser never runs the step body.
+          throw new EntityConflictError(`Step "${stepId}" already created`);
+        }
+        committedEvent = {
+          ...startedEvent,
+          eventId: String(creationOnStart ? result[2] : result[3]),
+        };
+        step = StepSchema.parse(compact(newStep));
+        stepCreatedLazily = true;
+      } else {
+        ({ step, event: committedEvent } = await applyStepUpdate(
+          effectiveRunId,
+          stepId,
+          now,
+          eventBody,
+          { refuseIfRunTerminal: true, fence },
+          (existing) => stepUpdateFields(data, existing, now),
+        ));
+      }
+    }
+
+    // step_completed, step_failed and step_retrying patch the step in place.
+    if (
+      (data.eventType === 'step_completed' ||
+        data.eventType === 'step_failed' ||
+        data.eventType === 'step_retrying') &&
+      data.correlationId
+    ) {
+      ({ step, event: committedEvent } = await applyStepUpdate(
+        effectiveRunId,
+        data.correlationId,
+        now,
+        eventBody,
+        { refuseIfRunTerminal: false, fence },
+        (existing) => stepUpdateFields(data, existing, now),
+      ));
+    }
+
+    // hook_disposed deletes the hook in the script that logs it.
+    let dispose:
+      | { hookKey: string; tokenKey: string; indexKey: string; hookId: string }
+      | undefined;
+    if (data.eventType === 'hook_disposed' && data.correlationId) {
+      const hookData = await redis.get<string>(hookKey(data.correlationId));
+      if (hookData) {
+        dispose = {
+          hookKey: hookKey(data.correlationId),
+          tokenKey: hooksByTokenKey(parse<Hook>(hookData).token),
+          indexKey: hooksIndexKey(effectiveRunId),
+          hookId: data.correlationId,
+        };
+      }
+    }
+
+    // Store the event unless a transition above already committed it: the
+    // slot is allocated at the commit, so a terminal event dominates
+    // everything already in the log. Hook deliveries originate outside the
+    // run and can race a terminal transition past the validation reads, so
+    // the commit re-checks. hook_disposed is not refused on a terminal run:
+    // core issues it after termination.
+    const storedEvent =
+      committedEvent ??
+      (await appendEventAtNextSlot(eventBody, {
+        fence,
+        dispose,
+        resume,
+        rejectIfRunTerminal: data.eventType === 'hook_received',
+        ...(data.eventType === 'hook_received' && data.correlationId
+          ? {
+              requireKey: {
+                key: hookKey(data.correlationId),
+                onMissing: () => missingHook(effectiveRunId, data.correlationId),
+              },
+            }
+          : {}),
+      }));
+    const [parsed] = await parseRunEvents(effectiveRunId, [{ ...storedEvent }]);
+
+    // Preload all events for run_started to reduce TTFB
+    let eventPage: { events: Event[]; cursor: string | null; hasMore: boolean } | undefined;
+    if (data.eventType === 'run_started' && run && !params?.skipPreload) {
+      eventPage = await preloadAllEvents(effectiveRunId, resolveData);
+    }
+
+    const base: EventResult = {
+      event: resolveEventData(parsed, resolveData),
+      run,
+      step,
+      hook,
+      wait,
+      ...(stepCreatedLazily ? { stepCreated: true as const } : {}),
+      // Server-owned per-run event ceiling; the runtime enforces it. Only
+      // meaningful when a run entity is attached (run-lifecycle responses).
+      ...(run ? { maxEvents: maxEventsPerRun } : {}),
+    };
+    if (!eventPage) {
+      return base;
+    }
+    return {
+      ...base,
+      events: eventPage.events,
+      cursor: eventPage.cursor,
+      hasMore: eventPage.hasMore,
+    };
+  }
+
+  // ============================================================
+  // Event batches: JS decides every item against a snapshot it reads, and one
+  // wfApplyBatch execution commits the decisions only if nothing it read has
+  // moved. A moved read replans the whole batch.
+  // ============================================================
+
+  type BatchGuard = [kind: 'get' | 'top', key: string, expected: string];
+  type BatchOp =
+    | [kind: 'append', corrKey: string, event: number, scrubbed: number, placeholder: string]
+    | [kind: 'set', key: string, value: number, scrubbed: number]
+    | [kind: 'zadd', key: string, score: string, member: string]
+    | [kind: 'zrem', key: string, member: string]
+    | [kind: 'tat', key: string, value: string, expireAtMs: string]
+    | [kind: 'release']
+    | [kind: 'purge', purgedRun: number];
+
+  /** What a planned item answers with once its block commits. */
+  interface PlannedItem {
+    /** Position of the item's (last) append among the block's appends. */
+    append: number;
+    event: Omit<StoredEventShape, 'eventId'>;
+    scrubbedEvent: Omit<StoredEventShape, 'eventId'>;
+    step?: { full: Record<string, unknown>; scrubbed: Record<string, unknown> };
+    wait?: Record<string, unknown>;
+    run?: Record<string, unknown>;
+  }
+
+  /** A batch's reads (each recorded as a guard) and planned writes. */
+  class BatchPlan {
+    readonly guards = new Map<string, BatchGuard>();
+    readonly ops: BatchOp[] = [];
+    readonly payloads: string[] = [];
+    appends = 0;
+    /** Rate arrival-time keys, by the first item that decided against each. */
+    readonly rateKeys = new Map<string, number>();
+    private readonly read = new Map<string, unknown>();
+    private readonly readTops = new Map<string, string>();
+    private readonly readTypes = new Map<string, string[]>();
+    private written = new Map<string, unknown>();
+    private appended = new Map<string, string[]>();
+    private released = false;
+
+    constructor(readonly runId: string) {}
+
+    /** A key's value as the batch leaves it so far, unparsed or as the client decoded it. */
+    async get(key: string): Promise<unknown> {
+      if (this.written.has(key)) return this.written.get(key) ?? null;
+      if (this.released && key.startsWith(waitKey(this.runId, ''))) return null;
+      if (!this.read.has(key)) {
+        const read = await readWithDigest<unknown>(redis, key);
+        this.read.set(key, read ? read.value : null);
+        this.guards.set(`get:${key}`, ['get', key, read?.digest ?? '']);
+      }
+      return this.read.get(key) ?? null;
+    }
+
+    /** The latest event id of a correlation; '' none, a sentinel for this batch's. */
+    async latest(corrKey: string): Promise<string> {
+      let top = this.readTops.get(corrKey);
+      if (top === undefined) {
+        [top = ''] = await redis.zrange<string[]>(corrKey, 0, 0, { rev: true });
+        this.readTops.set(corrKey, top);
+        this.guards.set(`top:${corrKey}`, ['top', corrKey, top]);
+      }
+      return this.appended.get(corrKey)?.length ? BATCH_APPEND : top;
+    }
+
+    /** The event types logged under a correlation, this batch's included. */
+    async types(corrKey: string): Promise<string[]> {
+      await this.latest(corrKey);
+      let types = this.readTypes.get(corrKey);
+      if (!types) {
+        // Bodies are immutable once written; the top guard covers new ones.
+        const ids = await redis.zrange<string[]>(corrKey, 0, -1);
+        const bodies = ids.length
+          ? await redis.mget<unknown[]>(...ids.map((id) => eventKey(this.runId, id)))
+          : [];
+        types = bodies.map((body) => {
+          if (body === null || body === undefined)
+            throw new Error(`An event of "${corrKey}" is indexed but missing`);
+          return parse<{ eventType: string }>(body).eventType;
+        });
+        this.readTypes.set(corrKey, types);
+      }
+      return [...types, ...(this.appended.get(corrKey) ?? [])];
+    }
+
+    private payload(json: string): number {
+      this.payloads.push(json);
+      return BATCH_PAYLOAD_ARGV + this.payloads.length - 1;
+    }
+
+    set(key: string, value: Record<string, unknown>, scrubbed?: Record<string, unknown>): void {
+      const json = stringify(value);
+      this.ops.push([
+        'set',
+        key,
+        this.payload(json),
+        scrubbed ? this.payload(stringify(scrubbed)) : 0,
+      ]);
+      this.written.set(key, json);
+    }
+
+    zadd(key: string, score: number, member: string): void {
+      this.ops.push(['zadd', key, String(score), member]);
+    }
+
+    zrem(key: string, member: string): void {
+      this.ops.push(['zrem', key, member]);
+    }
+
+    tat(key: string, tatUs: number): void {
+      // A lapsed arrival time decides like none, so the key expires then.
+      this.ops.push(['tat', key, String(tatUs), String(Math.ceil(tatUs / 1000) + 1)]);
+      this.written.set(key, String(tatUs));
+    }
+
+    /** Append an event; returns its position among the block's appends. */
+    append(
+      correlationId: string | undefined,
+      event: Omit<StoredEventShape, 'eventId'>,
+      scrubbed?: Omit<StoredEventShape, 'eventId'>,
+    ): number {
+      const placeholder = eventIdPlaceholder();
+      const corrKey = correlationId ? eventsByCorrelationKey(this.runId, correlationId) : '';
+      this.ops.push([
+        'append',
+        corrKey,
+        this.payload(stringify({ ...event, eventId: placeholder })),
+        scrubbed ? this.payload(stringify({ ...scrubbed, eventId: placeholder })) : 0,
+        placeholder,
+      ]);
+      if (corrKey)
+        this.appended.set(corrKey, [...(this.appended.get(corrKey) ?? []), event.eventType]);
+      return this.appends++;
+    }
+
+    release(): void {
+      this.ops.push(['release']);
+      this.released = true;
+    }
+
+    purge(run: Record<string, unknown>): void {
+      this.ops.push(['purge', this.payload(stringify(run))]);
+    }
+
+    /** Undo the writes planned since `mark()`; reads (and their guards) stay. */
+    mark(): () => void {
+      const { ops, payloads, appends, released } = this;
+      const [opCount, payloadCount] = [ops.length, payloads.length];
+      const written = new Map(this.written);
+      const appended = new Map(this.appended);
+      return () => {
+        ops.length = opCount;
+        payloads.length = payloadCount;
+        this.appends = appends;
+        this.released = released;
+        this.written = written;
+        this.appended = appended;
+      };
+    }
+  }
+
+  /**
+   * Decide one batch item as its single `create` would, planning its writes.
+   * Throws the error the single write would have refused with.
+   */
+  async function planBatchItem(
+    plan: BatchPlan,
+    request: BatchEventRequest,
+    index: number,
+    inBand: boolean,
+  ): Promise<PlannedItem> {
+    const { runId } = plan;
+    const data = request.event;
+    const now = request.occurredAt ?? new Date();
+    const specVersion = data.specVersion ?? declaredSpecVersion;
+    if (specVersion > SPEC_VERSION_RATE_LIMITS) {
+      throw new RunNotSupportedError(specVersion, SPEC_VERSION_RATE_LIMITS);
+    }
+    const runJson = await plan.get(runKey(runId));
+    if (!runJson) throw new WorkflowRunNotFoundError(runId);
+    const run = parse<WorkflowRun>(runJson);
+    // The single path reads no run for these, so a finished run lets them land.
+    const runStatus = SKIP_RUN_VALIDATION.has(data.eventType) ? undefined : run.status;
+    const event: Omit<StoredEventShape, 'eventId'> = {
+      ...data,
+      runId,
+      createdAt: now,
+      specVersion,
+    };
+    const { eventData: _eventData, ...scrubbedEvent } = event;
+
+    if (data.eventType === 'rate_created' || data.eventType === 'rate_acquired') {
+      if (!inBand || (run.specVersion ?? 0) < SPEC_VERSION_RATE_LIMITS) {
+        throw new WorkflowWorldError('Rate events require an in-band write on a spec 10 run', {
+          status: 400,
+        });
+      }
+      return planRateItem(plan, data, run, now, specVersion, index);
+    }
+    if (runStatus !== undefined && isTerminalWorkflowRunStatus(runStatus)) {
+      refuseOnTerminalRun(data, runId, runStatus);
+    }
+
+    switch (data.eventType) {
+      case 'step_created': {
+        const key = stepKey(runId, data.correlationId);
+        if (await plan.get(key)) {
+          throw new EntityConflictError(`Step "${data.correlationId}" already exists`);
+        }
+        const step = newStepEntity(
+          runId,
+          data.correlationId,
+          data.eventData,
+          specVersion,
+          now,
+          false,
+        );
+        plan.set(key, step);
+        plan.zadd(stepsIndexKey(runId), now.getTime(), data.correlationId);
+        const append = plan.append(data.correlationId, event);
+        return { append, event, scrubbedEvent, step: { full: step, scrubbed: step } };
+      }
+      case 'step_started':
+      case 'step_completed':
+      case 'step_failed':
+      case 'step_retrying': {
+        const stepId = data.correlationId;
+        const key = stepKey(runId, stepId);
+        const raw = await plan.get(key);
+        const existing = raw ? StepSchema.parse(compact(parse<Step>(raw))) : null;
+        const lazy =
+          data.eventType === 'step_started' && isChildEntityCreationEvent(data) ? data : undefined;
+        refuseStepEvent(data, stepId, existing, lazy !== undefined, runStatus);
+        if (!existing && lazy) {
+          const creation = lazy.eventData;
+          const step = newStepEntity(runId, stepId, creation, specVersion, now, true);
+          plan.set(key, step);
+          plan.zadd(stepsIndexKey(runId), now.getTime(), stepId);
+          // Before spec 9 the input lives on a synthetic step_created; a spec 9
+          // run logs the step_started alone, input included.
+          let started = event;
+          if ((run.specVersion ?? 0) < SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+            plan.append(stepId, {
+              eventType: 'step_created',
+              runId,
+              createdAt: now,
+              specVersion,
+              correlationId: stepId,
+              eventData: { stepName: creation.stepName, input: creation.input },
+            });
+            const { input: _input, ...startedData } = creation;
+            started = { ...event, eventData: startedData };
+          }
+          const append = plan.append(stepId, started);
+          return { append, event: started, scrubbedEvent, step: { full: step, scrubbed: step } };
+        }
+        if (!existing) throw new Error(`Step "${stepId}" passed validation while missing`);
+        const updated = { ...existing, ...stepUpdateFields(data, existing, now), updatedAt: now };
+        const { input: _input, output: _output, error: _error, ...scrubbed } = updated;
+        plan.set(key, updated, scrubbed);
+        const append = plan.append(stepId, event, scrubbedEvent);
+        return { append, event, scrubbedEvent, step: { full: updated, scrubbed } };
+      }
+      case 'wait_created': {
+        const key = waitKey(runId, data.correlationId);
+        if (await plan.get(key)) {
+          throw new EntityConflictError(`Wait "${data.correlationId}" already exists`);
+        }
+        const wait = newWaitEntity(
+          runId,
+          data.correlationId,
+          data.eventData.resumeAt,
+          specVersion,
+          now,
+        );
+        plan.set(key, wait);
+        plan.zadd(waitsIndexKey(runId), now.getTime(), data.correlationId);
+        const append = plan.append(data.correlationId, event);
+        return { append, event, scrubbedEvent, wait };
+      }
+      case 'wait_completed': {
+        const waitId = data.correlationId;
+        const raw = await plan.get(waitKey(runId, waitId));
+        const existing = raw ? WaitSchema.parse(compact(parse<Wait>(raw))) : null;
+        let wait: Record<string, unknown> | undefined;
+        if ((run.specVersion ?? 0) >= SPEC_VERSION_SINGLE_ORCHESTRATOR) {
+          if (!inBand) {
+            throw new WorkflowWorldError('Only the run orchestrator can complete this wait', {
+              status: 409,
+              code: 'wait-completion-in-band-only',
+            });
+          }
+          // Decided from the log, so it lands after the run's end deleted the wait.
+          const types = await plan.types(eventsByCorrelationKey(runId, waitId));
+          if (types.includes('wait_completed')) {
+            throw new EntityConflictError(`Wait "${waitId}" already completed`);
+          }
+          if (!types.includes('wait_created')) {
+            throw new WorkflowWorldError(`Wait "${waitId}" not found`, { status: 404 });
+          }
         } else {
-          allEvents = [];
+          if (!existing)
+            throw new WorkflowWorldError(`Wait "${waitId}" not found`, { status: 404 });
+          if (existing.status === 'completed') {
+            throw new EntityConflictError(`Wait "${waitId}" already completed`);
+          }
+          if (isTerminalWorkflowRunStatus(run.status)) {
+            throw new EntityConflictError(
+              `Cannot complete wait "${waitId}" on run "${runId}" in a terminal state`,
+            );
+          }
+        }
+        if (existing) {
+          wait = { ...existing, status: 'completed' as const, completedAt: now, updatedAt: now };
+          plan.set(waitKey(runId, waitId), wait);
+        }
+        const append = plan.append(waitId, event);
+        return { append, event, scrubbedEvent, ...(wait && { wait }) };
+      }
+      case 'run_completed':
+      case 'run_failed': {
+        const status = data.eventType === 'run_completed' ? 'completed' : 'failed';
+        const updated = {
+          ...run,
+          ...terminalRunFields(data),
+          status,
+          completedAt: now,
+          updatedAt: now,
+        };
+        plan.set(runKey(runId), updated);
+        plan.zrem(runsByStatusKey(run.status), runId);
+        plan.zadd(runsByStatusKey(status), now.getTime(), runId);
+        const append = plan.append(undefined, event);
+        plan.release();
+        if (purgesOnFinish(runId, run.attributes)) plan.purge(purgedRun(updated, now));
+        return { append, event, scrubbedEvent, run: updated };
+      }
+      default:
+        throw new WorkflowWorldError(`Unsupported batch event "${data.eventType}"`, {
+          status: 400,
+        });
+    }
+  }
+
+  /** Decide a rate call against its key as `commitRateEvent` does. */
+  async function planRateItem(
+    plan: BatchPlan,
+    data: Extract<CreateEventRequest, { eventType: 'rate_created' | 'rate_acquired' }>,
+    run: WorkflowRun,
+    createdAt: Date,
+    specVersion: number,
+    index: number,
+  ): Promise<PlannedItem> {
+    const { runId } = plan;
+    const latest = await plan.latest(eventsByCorrelationKey(runId, data.correlationId));
+    const nowMs = Date.now();
+    let tatKey: string | undefined;
+    const readTat = async (key: string): Promise<number | undefined> => {
+      tatKey = `${keyPrefix}rate:${rateKeyDigest(key)}`;
+      if (!plan.rateKeys.has(tatKey)) plan.rateKeys.set(tatKey, index);
+      const tat = await plan.get(tatKey);
+      return tat === null ? undefined : Number(tat);
+    };
+    let decision: RateDecision;
+    if (data.eventType === 'rate_created') {
+      if (latest) throw new EntityConflictError('The rate limit call was already recorded');
+      assertRateKeyAllowed(data.eventData);
+      decision = decideReservation(
+        data.eventData,
+        await readTat(data.eventData.key),
+        0,
+        createdAt,
+        nowMs,
+      );
+    } else {
+      const createdSlot = parseCreatedSlot(data);
+      const createdId = slotToEventId(createdSlot);
+      // An event body never changes once written; the correlation guard covers the rest.
+      const raw = await redis.get<unknown>(eventKey(runId, createdId));
+      const created = raw
+        ? EventSchema.parse(compact(parse<Record<string, unknown>>(raw)))
+        : undefined;
+      const wake = decideWake(data, createdSlot, created, latest !== createdId, nowMs);
+      if (wake.kind === 'settled') {
+        decision = wake.decision;
+      } else {
+        decision = decideReservation(
+          wake.reservation,
+          await readTat(wake.reservation.key),
+          wake.lateWakes,
+          createdAt,
+          nowMs,
+        );
+      }
+    }
+    if (isTerminalWorkflowRunStatus(run.status)) {
+      throw new EntityConflictError(
+        `Cannot append ${data.eventType} to run "${runId}" in a terminal state`,
+      );
+    }
+    if (decision.tatUs !== undefined && tatKey) plan.tat(tatKey, decision.tatUs);
+    const event = {
+      ...decision.event,
+      correlationId: data.correlationId,
+      runId,
+      createdAt,
+      specVersion,
+    };
+    const { eventData: _eventData, ...scrubbedEvent } = event;
+    return { append: plan.append(data.correlationId, event), event, scrubbedEvent };
+  }
+
+  /**
+   * `events.createBatch`: plan the batch against what it reads, then commit
+   * the plan in one script that first re-checks every read. Another writer
+   * moving anything the plan read replans the batch; persistent contention on
+   * a rate key defers that and every later rate item (503, nothing reserved).
+   */
+  async function createBatch(
+    runId: string,
+    requests: BatchEventRequest[],
+    params?: CreateEventBatchParams,
+  ): Promise<EventBatchResult> {
+    const groups = groupBatchRequests(requests, params);
+    const inBand = params?.inBand === true;
+    const fence = inBand ? String(params?.expectedSeqInBand) : '';
+    const resolveData = params?.resolveData ?? 'all';
+    const rateConflicts = new Map<string, number>();
+    let deferFrom = Number.POSITIVE_INFINITY;
+    for (let attempt = 0; attempt < MAX_BATCH_ATTEMPTS; attempt++) {
+      if (attempt > 0) await sleep(Math.random() * Math.min(50, 5 * 2 ** Math.min(attempt - 1, 4)));
+      const plan = new BatchPlan(runId);
+      const runJson = await plan.get(runKey(runId));
+      if (!runJson) throw new WorkflowRunNotFoundError(runId);
+      const runSpec = parse<WorkflowRun>(runJson).specVersion ?? 0;
+      if (runSpec > SPEC_VERSION_RATE_LIMITS) {
+        throw new RunNotSupportedError(runSpec, SPEC_VERSION_RATE_LIMITS);
+      }
+      if (isPreSlotSpecVersion(runSpec)) {
+        throw new WorkflowWorldError(`Run "${runId}" predates event batches`, { status: 400 });
+      }
+
+      const outcomes: (PlannedItem | BatchEventItemResult)[] = [];
+      const refused = new Set<string>();
+      for (const group of groups) {
+        if (refused.has(group.key)) {
+          for (const { index } of group.items) outcomes[index] = EARLIER_POSITION_FAILED;
+          continue;
+        }
+        if (group.items[0] && group.items[0].index >= deferFrom) {
+          for (const { index } of group.items) outcomes[index] = RATE_DEFERRED;
+          continue;
+        }
+        const restore = plan.mark();
+        try {
+          for (const { index, request } of group.items) {
+            outcomes[index] = await planBatchItem(plan, request, index, inBand);
+          }
+        } catch (error: unknown) {
+          restore();
+          const refusal = refusedItem(error);
+          refused.add(group.key);
+          for (const { index } of group.items) outcomes[index] = refusal;
         }
       }
 
-      return {
-        event: stripEventDataRefs(parsed, resolveData),
-        run,
-        step,
-        hook,
-        events: allEvents,
-        // Server-owned per-run event ceiling; the runtime enforces it. Only
-        // meaningful when a run entity is attached (run-lifecycle responses).
-        ...(run ? { maxEvents: maxEventsPerRun } : {}),
-      };
-    },
+      const reply = await redis
+        .eval<string[], [0, string] | [1, ...(string | number)[]]>(
+          LUA_APPLY_BATCH,
+          [
+            eventsIndexKey(runId),
+            runKey(runId),
+            hooksIndexKey(runId),
+            waitsIndexKey(runId),
+            stepsIndexKey(runId),
+            streamsByRunKey(runId),
+            `${keyPrefix}snapshot:${runId}`,
+            hookResumesKey(runId),
+            runExpiredKey(runId),
+            inBandFenceKey(runId),
+          ],
+          [
+            JSON.stringify({ guards: [...plan.guards.values()], ops: plan.ops }),
+            eventKeyPrefix(runId),
+            String(Date.now()),
+            hookKey(''),
+            hooksByTokenKey(''),
+            waitKey(runId, ''),
+            stepKey(runId, ''),
+            `${keyPrefix}stream:${runId}:`,
+            ...plan.payloads,
+            fence,
+          ],
+        )
+        .catch((err: unknown) => rethrowSuperseded(runId, err));
 
-    async get(_runId: string, eventId: string): Promise<Event> {
-      const data = await redis.get<string>(eventKey(eventId));
+      if (reply[0] === 0) {
+        const moved = reply[1];
+        const from = plan.rateKeys.get(moved);
+        if (from !== undefined) {
+          const conflicts = (rateConflicts.get(moved) ?? 0) + 1;
+          rateConflicts.set(moved, conflicts);
+          if (conflicts >= RATE_DEFER_AFTER) deferFrom = Math.min(deferFrom, from);
+        }
+        continue;
+      }
+
+      const results: BatchEventItemResult[] = [];
+      for (const outcome of outcomes) {
+        if (!('append' in outcome)) {
+          results.push(outcome);
+          continue;
+        }
+        const eventId = reply[1 + outcome.append * 2];
+        const scrubbed = reply[2 + outcome.append * 2] === 1;
+        if (typeof eventId !== 'string') throw new Error('wfApplyBatch returned too few events');
+        const stored = { ...(scrubbed ? outcome.scrubbedEvent : outcome.event), eventId };
+        const [event] = await parseRunEvents(runId, [stored]);
+        if (!event) throw new Error(`Batch event "${eventId}" did not parse`);
+        results.push({
+          status: 200,
+          event: resolveEventData(event, resolveData),
+          ...(outcome.step && {
+            step: StepSchema.parse(compact(scrubbed ? outcome.step.scrubbed : outcome.step.full)),
+          }),
+          ...(outcome.wait && { wait: WaitSchema.parse(compact(outcome.wait)) }),
+          ...(outcome.run && { run: WorkflowRunSchema.parse(compact(outcome.run)) }),
+        });
+      }
+      const allocated = (reply.length - 1) / 2;
+      // The report spans up to the block's first slot, which a lazy start's
+      // synthetic step_created may hold rather than any item's own event.
+      const first = results.find((result) => result.event)?.event;
+      const blockStart = reply[1];
+      const report =
+        inBand && params?.eventCount !== undefined && first && typeof blockStart === 'string'
+          ? await reportSkippedSlots(
+              { event: { ...first, eventId: blockStart } },
+              params.eventCount,
+              resolveData,
+            )
+          : undefined;
+      return {
+        results,
+        allocated,
+        ...(report && { events: report.events, hasMore: report.hasMore }),
+      };
+    }
+    throw new WorkflowWorldError(`Concurrent update contention on run "${runId}" batch`, {
+      status: 500,
+    });
+  }
+
+  const create = (async (
+    runId: string | null,
+    data: CreateEventRequest | RunCreatedEventRequest,
+    params?: CreateEventParams,
+  ): Promise<EventResult> => {
+    if (
+      params?.inBand &&
+      data.eventType !== 'run_created' &&
+      !(Number.isSafeInteger(params.expectedSeqInBand) && (params.expectedSeqInBand ?? -1) >= 0)
+    ) {
+      throw new WorkflowWorldError(
+        'In-band writes require a run and a nonnegative expected sequence',
+        { status: 400 },
+      );
+    }
+    const result = await createImpl(runId, data, params).catch(async (err: unknown) => {
+      // Entity checks run before the script's fence check; a stale writer
+      // still learns it was superseded rather than the domain refusal.
+      if (runId && params?.inBand && data.eventType !== 'run_created') {
+        await assertInBandCurrent(runId, String(params.expectedSeqInBand));
+      }
+      return rethrowSuperseded(runId, err);
+    });
+    const resolveData = params?.resolveData ?? 'all';
+
+    // Inline-delta optimization: the delta of events strictly after
+    // `sinceCursor`, exactly what `events.list` would return right now. It
+    // wins over the skipped-slot report (it is a strict superset and the only
+    // one of the two that advances the caller's cursor), and applies to the
+    // hook_conflict a claimed-token create commits instead.
+    if (typeof params?.sinceCursor === 'string' && result.event) {
+      const page = await listEvents({
+        runId: result.event.runId,
+        pagination: { cursor: params.sinceCursor, sortOrder: 'asc' },
+        resolveData,
+      });
+      return { ...result, events: page.data, cursor: page.cursor, hasMore: page.hasMore };
+    }
+
+    if (params?.eventCount !== undefined && result.event && result.events === undefined) {
+      return reportSkippedSlots(result, params.eventCount, resolveData);
+    }
+
+    return result;
+  }) as Storage['events']['create'];
+
+  return {
+    create,
+    createBatch,
+
+    async get(runId: string, eventId: string, params?: GetEventParams): Promise<Event> {
+      const data = await redis.get<string>(eventKey(runId, eventId));
       if (!data) {
         throw new WorkflowWorldError(`Event not found: ${eventId}`, {
           status: 404,
         });
       }
-      return parse<Event>(data);
+      const [parsed] = await parseRunEvents(runId, [parse<Record<string, unknown>>(data)]);
+      return resolveEventData(parsed, params?.resolveData ?? 'all');
     },
 
-    async list(params: ListEventsParams): Promise<PaginatedResponse<Event>> {
-      const limit = params?.pagination?.limit ?? 100;
-      const sortOrder = params.pagination?.sortOrder || 'asc';
-      const fromCursor = params?.pagination?.cursor;
-
-      const indexKey = eventsIndexKey(params.runId);
-      const start = fromCursor
-        ? await resolveCursorRank(redis, indexKey, fromCursor, sortOrder)
-        : 0;
-
-      const eventIds = await redis.zrange<string[]>(indexKey, start, start + limit, {
-        rev: sortOrder === 'desc',
-      });
-
-      const events = await getManyEvents(eventIds);
-
-      const values = events.slice(0, limit);
-      const hasMore = events.length > limit;
-
-      const resolveData = params?.resolveData ?? 'all';
-      return {
-        data: values.map((v) => {
-          const parsed = EventSchema.parse(compact(v));
-          return stripEventDataRefs(parsed, resolveData);
-        }),
-        cursor: values.at(-1)?.eventId ?? null,
-        hasMore,
-      };
-    },
+    list: listEvents,
 
     async listByCorrelationId(
       params: ListEventsByCorrelationIdParams,
@@ -1486,45 +4677,21 @@ export function createEventsStorage(config: UpstashStorageConfig): Storage['even
       const sortOrder = params.pagination?.sortOrder || 'asc';
       const fromCursor = params?.pagination?.cursor;
 
-      const indexKey = eventsByCorrelationKey(params.correlationId);
+      // A correlation id identifies a step/hook/wait within its run, so the
+      // index is scoped by run.
+      const indexKey = eventsByCorrelationKey(params.runId, params.correlationId);
       const start = fromCursor
         ? await resolveCursorRank(redis, indexKey, fromCursor, sortOrder)
         : 0;
+      const eventIds = await fetchEventIds(indexKey, start, limit, sortOrder);
 
-      // A correlation id is unique within its run, so the global index can
-      // hold same-id events from sibling runs. Filter before the `limit`
-      // slice, or `hasMore` and the cursor describe the unfiltered set.
-      const runId = params.runId;
-      const events: Event[] = [];
-      let offset = start;
-      for (;;) {
-        const eventIds = await redis.zrange<string[]>(indexKey, offset, offset + limit, {
-          rev: sortOrder === 'desc',
-        });
-        if (eventIds.length === 0) {
-          break;
-        }
-        offset += eventIds.length;
-        const page = await getManyEvents(eventIds);
-        events.push(...(runId === undefined ? page : page.filter((e) => e.runId === runId)));
-        // Unscoped reads keep their original single round trip: the first page
-        // already holds `limit + 1` candidates, none of which are filtered
-        // out. A short page means the index is exhausted (mirrors the redis
-        // family's fetchEventPage termination).
-        if (runId === undefined || events.length > limit || eventIds.length <= limit) {
-          break;
-        }
-      }
-
+      const events = await getManyEvents(params.runId, eventIds);
       const values = events.slice(0, limit);
       const hasMore = events.length > limit;
 
       const resolveData = params?.resolveData ?? 'all';
       return {
-        data: values.map((v) => {
-          const parsed = EventSchema.parse(compact(v));
-          return stripEventDataRefs(parsed, resolveData);
-        }),
+        data: values.map((event) => resolveEventData(event, resolveData)),
         cursor: values.at(-1)?.eventId ?? null,
         hasMore,
       };
@@ -1541,41 +4708,20 @@ export function createStepsStorage(config: UpstashStorageConfig): Storage['steps
   const stepKey = (runId: string, stepId: string) => `${keyPrefix}step:${runId}:${stepId}`;
   const stepsIndexKey = (runId: string) => `${keyPrefix}steps:by_run:${runId}`;
 
-  async function getStepData(
-    key: string,
-    stepId: string,
-    params?: GetStepParams,
-  ): Promise<Step | StepWithoutData> {
-    const data = await redis.get<string>(key);
-
-    if (!data) {
-      throw new WorkflowWorldError(`Step not found: ${stepId}`, {
-        status: 404,
-      });
-    }
-
-    const step = parse<Step>(data);
-    const parsed = StepSchema.parse(compact(step));
-    const resolveData = params?.resolveData ?? 'all';
-    return filterStepData(parsed, resolveData);
-  }
-
   return {
-    get: (async (runId: string | undefined, stepId: string, params?: GetStepParams) => {
-      if (!runId) {
-        const pattern = `${keyPrefix}step:*:${stepId}`;
-        const keys = await redis.keys(pattern);
+    get: (async (runId: string, stepId: string, params?: GetStepParams) => {
+      const data = await redis.get<string>(stepKey(runId, stepId));
 
-        if (!keys || keys.length === 0) {
-          throw new WorkflowWorldError(`Step not found: ${stepId}`, {
-            status: 404,
-          });
-        }
-
-        return getStepData(keys[0], stepId, params);
+      if (!data) {
+        throw new WorkflowWorldError(`Step not found: ${stepId}`, {
+          status: 404,
+        });
       }
 
-      return getStepData(stepKey(runId, stepId), stepId, params);
+      const step = parse<Step>(data);
+      const parsed = StepSchema.parse(compact(step));
+      const resolveData = params?.resolveData ?? 'all';
+      return filterStepData(parsed, resolveData);
     }) as Storage['steps']['get'],
 
     list: (async (params: ListWorkflowRunStepsParams) => {
@@ -1590,9 +4736,12 @@ export function createStepsStorage(config: UpstashStorageConfig): Storage['steps
 
       const resolveData = params?.resolveData ?? 'all';
       const steps: (Step | StepWithoutData)[] = [];
-      for (const sid of stepIds) {
-        const data = await redis.get<string>(stepKey(params.runId, sid));
-        if (data) {
+      if (stepIds.length > 0) {
+        const bodies = await redis.mget<string[]>(
+          ...stepIds.map((sid) => stepKey(params.runId, sid)),
+        );
+        for (const data of bodies) {
+          if (data == null) continue;
           const step = parse<Step>(data);
           const parsed = StepSchema.parse(compact(step));
           steps.push(filterStepData(parsed, resolveData));
@@ -1629,18 +4778,27 @@ export function createHooksStorage(config: UpstashStorageConfig): Storage['hooks
         // or expired tokens surface as a 404, not an unrecognized 500.
         throw new HookNotFoundError(hookId);
       }
-      const hook = parse<Hook>(data);
+      const hook = parse<StoredHook>(data);
+      // A retained hook lapses at its retention end; the key expires on the
+      // server's clock, this read judges it on ours.
+      if (hook.retainUntilMs !== undefined && hook.retainUntilMs <= Date.now()) {
+        const runJson = await redis.get<unknown>(`${keyPrefix}run:${hook.runId}`);
+        const run = runJson == null ? undefined : parse<WorkflowRun>(runJson);
+        if (ownerState(hook, run, Date.now()) === 'free') {
+          throw new HookNotFoundError(hookId);
+        }
+      }
       const parsed = HookSchema.parse(compact(hook));
       const resolveData = params?.resolveData ?? 'all';
       return filterHookData(parsed, resolveData);
     },
 
     async getByToken(token: string, params?: GetHookParams): Promise<Hook> {
-      const claim = parseHookTokenClaim(await redis.get(hooksByTokenKey(token)));
-      if (!claim) {
+      const hookId = tokenClaimHookId(await redis.get(hooksByTokenKey(token)));
+      if (!hookId) {
         throw new HookNotFoundError(token);
       }
-      return this.get(claim.hookId, params);
+      return this.get(hookId, params);
     },
 
     async list(params: ListHooksParams): Promise<PaginatedResponse<Hook>> {
@@ -1658,10 +4816,21 @@ export function createHooksStorage(config: UpstashStorageConfig): Storage['hooks
       const hookIds = await redis.zrange<string[]>(indexKey, start, start + limit, { rev: true });
 
       const hooks: Hook[] = [];
-      for (const hId of hookIds) {
-        const data = await redis.get<string>(hookKeyFn(hId));
-        if (data) {
-          const hook = parse<Hook>(data);
+      if (hookIds.length > 0) {
+        const bodies = await redis.mget<string[]>(...hookIds.map(hookKeyFn));
+        let run: WorkflowRun | undefined;
+        let runRead = false;
+        for (const data of bodies) {
+          if (data == null) continue;
+          const hook = parse<StoredHook>(data);
+          if (hook.retainUntilMs !== undefined && hook.retainUntilMs <= Date.now()) {
+            if (!runRead) {
+              const runJson = await redis.get<unknown>(`${keyPrefix}run:${params.runId}`);
+              run = runJson == null ? undefined : parse<WorkflowRun>(runJson);
+              runRead = true;
+            }
+            if (ownerState(hook, run, Date.now()) === 'free') continue;
+          }
           const parsed = HookSchema.parse(compact(hook));
           const filtered = filterHookData(parsed, params?.resolveData ?? 'all');
           hooks.push(filtered);
