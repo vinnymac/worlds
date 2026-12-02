@@ -56,7 +56,9 @@ injection:
   The SQL worlds add a nullable unique key on (run_id, resume_id) in a new
   migration.
 - rateEventsInBatch with events.createBatch: world-mysql, world-mysql-redis,
-  world-postgres-redis and world-cloudflare. The others cannot admit a batch
+  world-postgres-redis, world-cloudflare, world-redis, world-redis-bullmq and
+  world-upstash. The redis family plans a batch in JS and commits it in one
+  script that rechecks every read. The others cannot admit a batch
   at consecutive slots in one atomic step and leave it undeclared; the
   runtime falls back to single writes, so no feature is lost.
 - maxConcurrency: the three SQL worlds, world-redis and world-redis-bullmq.
