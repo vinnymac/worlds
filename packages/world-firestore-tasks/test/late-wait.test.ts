@@ -1,5 +1,5 @@
 /** Late wait completion on terminal single-orchestrator runs (Firestore emulator). */
-import { Firestore } from '@google-cloud/firestore';
+import { Firestore, type Transaction } from '@google-cloud/firestore';
 import type { StartedFirestoreEmulatorContainer } from '@testcontainers/gcloud';
 import { FirestoreEmulatorContainer } from '@testcontainers/gcloud';
 import { EntityConflictError } from '@workflow/errors';
@@ -176,33 +176,74 @@ describe('late wait completion (Firestore integration)', () => {
     expect(await slotsOf(runId, 'wait_completed')).toHaveLength(0);
   });
 
-  it('refuses a wait_created racing a terminal transition without leaving an event', async () => {
-    for (let i = 0; i < 5; i++) {
-      const runId = await createRun(SPEC_9);
-      await events.create(runId, { eventType: 'run_started' });
-      const fence = await inBand(runId);
-      const [created, ended] = await Promise.allSettled([
-        events.create(
-          runId,
-          {
-            eventType: 'wait_created',
-            correlationId: `raced-${i}`,
-            eventData: { resumeAt: new Date() },
-          },
-          fence,
-        ),
-        events.create(runId, { eventType: 'run_completed', eventData: { output: [] } }),
-      ]);
-      expect(ended.status).toBe('fulfilled');
-      const terminal = (await slotsOf(runId, 'run_completed'))[0];
-      const waits = await slotsOf(runId, 'wait_created');
-      if (created.status === 'fulfilled') {
-        expect(waits).toHaveLength(1);
-        expect(waits[0]).toBeLessThan(terminal);
-      } else {
-        expect(EntityConflictError.is(created.reason)).toBe(true);
-        expect(waits).toHaveLength(0);
-      }
-    }
+  /**
+   * A Firestore whose next transaction, once armed, stops inside its callback
+   * before the body reads anything, until released. Holding it after a read
+   * would hold a read lock, and the terminal writer would wait on it.
+   */
+  function pausableFirestore() {
+    let armed = false;
+    let reached: () => void = () => {};
+    let release: () => void = () => {};
+    const proxy = new Proxy(firestore, {
+      get(target, prop) {
+        if (prop !== 'runTransaction') {
+          const value = Reflect.get(target, prop, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        }
+        return (body: (tx: Transaction) => Promise<unknown>, options?: object) => {
+          return target.runTransaction(async (tx) => {
+            if (armed) {
+              armed = false;
+              const held = new Promise<void>((resolve) => {
+                release = resolve;
+              });
+              reached();
+              await held;
+            }
+            return body(tx);
+          }, options);
+        };
+      },
+    });
+    return {
+      firestore: proxy,
+      /** Resolves once the next transaction body is held before its commit. */
+      arm(): Promise<void> {
+        armed = true;
+        return new Promise<void>((resolve) => {
+          reached = resolve;
+        });
+      },
+      release: () => release(),
+    };
+  }
+
+  it('refuses a wait_created whose run ended after its transaction began', async () => {
+    const gate = pausableFirestore();
+    const racing = createStorage({ firestore: gate.firestore, deploymentId: 'late-wait' }).events;
+    const runId = await createRun(SPEC_9);
+    await events.create(runId, { eventType: 'run_started' });
+    const fence = await inBand(runId);
+
+    const held = gate.arm();
+    const created = racing.create(
+      runId,
+      { eventType: 'wait_created', correlationId: 'raced', eventData: { resumeAt: new Date() } },
+      fence,
+    );
+    const outcome = created.then(
+      () => 'committed' as const,
+      (error: unknown) => error,
+    );
+    await held;
+    await events.create(runId, { eventType: 'run_completed', eventData: { output: [] } });
+    gate.release();
+
+    const settled = await outcome;
+    expect(EntityConflictError.is(settled)).toBe(true);
+    // The one held transaction read the ended run and refused, so no event or wait was staged.
+    expect(await slotsOf(runId, 'wait_created')).toHaveLength(0);
+    expect(await slotsOf(runId, 'run_completed')).toHaveLength(1);
   });
 });
