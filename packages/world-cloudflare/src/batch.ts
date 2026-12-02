@@ -93,7 +93,7 @@ export async function runBatch(
       for (const [index, item] of batch.items.entries()) {
         const { event: data } = item;
         const target = data.correlationId ?? '';
-        if (refused.has(target) || (batch.params.inBand && refused.size)) {
+        if (refused.has(target)) {
           result.results.push({
             status: 409,
             error: 'batch-earlier-position-failed',

@@ -3,6 +3,32 @@ import { createWorld } from '../src/index.js';
 import { createMockEnv } from '../src/test-mocks.js';
 
 describe('rate reservations', () => {
+  it('keeps committing other entities after an in-band batch item is refused', async () => {
+    const world = createWorld({ env: createMockEnv() });
+    const { run } = await world.events.create(null, {
+      eventType: 'run_created',
+      specVersion: 10,
+      eventData: { workflowName: 'batch', deploymentId: 'd', input: [] },
+    });
+    if (!run || !world.events.createBatch) throw new Error('Missing batch support');
+    const result = await world.events.createBatch(
+      run.runId,
+      [
+        { event: { eventType: 'wait_completed' as const, correlationId: 'missing' } },
+        {
+          event: {
+            eventType: 'wait_created' as const,
+            correlationId: 'w',
+            eventData: { resumeAt: new Date() },
+          },
+        },
+      ],
+      { inBand: true, expectedSeqInBand: 1, eventCount: 1 }
+    );
+    expect(result.results[0]?.status).not.toBe(200);
+    expect(result.results[1]?.status).toBe(200);
+    expect(result.allocated).toBe(1);
+  });
   it('wastes a lost batch reservation and retries at the next rate interval', async () => {
     const env = createMockEnv();
     const world = createWorld({ env });
