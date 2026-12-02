@@ -1,4 +1,4 @@
-import type { Firestore, Query, Transaction } from '@google-cloud/firestore';
+import type { DocumentReference, Firestore, Query } from '@google-cloud/firestore';
 import { FieldPath, FieldValue } from '@google-cloud/firestore';
 import {
   EntityConflictError,
@@ -13,6 +13,7 @@ import {
   WorkflowWorldError,
 } from '@workflow/errors';
 import type {
+  BatchEventItemResult,
   EventsSubscribeOptions,
   SnapshotMetadata,
   CreateEventParams,
@@ -79,6 +80,8 @@ import {
   WaitSchema,
 } from '@workflow/world';
 import { monotonicFactory } from 'ulid';
+import { groupBatch, isRateItem, MAX_RATE_DECISIONS_PER_BATCH } from './batch.js';
+import { PlannedTransaction, type EventTx } from './event-tx.js';
 import { decideRateWrite, RATE_CALLS_SUBCOLLECTION } from './rate-limits.js';
 import { compact, debug } from './util.js';
 
@@ -633,7 +636,7 @@ export function createStorage(
    * nothing to repair. All reads happen before the first write.
    */
   async function admitStartHook(
-    tx: Transaction,
+    tx: EventTx,
     runId: string,
     request: StartHookRequest,
     runExists: boolean,
@@ -739,6 +742,19 @@ export function createStorage(
     }
 
     return stepFromDoc(doc.data() as FirebaseFirestore.DocumentData);
+  }
+
+  /** The run a batch has planned so far, as `getRun` would read it after the commit. */
+  function plannedRun(batch: { tx: PlannedTransaction }, ref: DocumentReference): WorkflowRun {
+    const planned = batch.tx.peek(ref);
+    if (!planned) throw new WorkflowRunNotFoundError(ref.id);
+    return runFromDoc(planned);
+  }
+
+  function plannedStep(batch: { tx: PlannedTransaction }, ref: DocumentReference): Step {
+    const planned = batch.tx.peek(ref);
+    if (!planned) throw new WorkflowWorldError(`Step not found: ${ref.id}`, { status: 404 });
+    return stepFromDoc(planned);
   }
 
   const SNAPSHOT_CHUNK_BYTES = 900_000;
@@ -1073,22 +1089,19 @@ export function createStorage(
    * writer learns its snapshot was stale without the write being rejected.
    * `cursor` stays null: the report is a lower bound, not a read position.
    */
-  async function reportSkippedSlots(
-    result: EventResult,
+  async function readSkippedSlots(
+    event: Event,
     askedFor: number,
     resolveData: EventsResolveData,
-  ): Promise<EventResult> {
-    if (!result.event) {
-      return result;
-    }
-    const committedSlot = eventIdToSlot(result.event.eventId);
+  ): Promise<{ events: Event[]; hasMore: boolean } | undefined> {
+    const committedSlot = eventIdToSlot(event.eventId);
     if (committedSlot === null || askedFor < FIRST_EVENT_SLOT || committedSlot <= askedFor + 1) {
-      return result;
+      return undefined;
     }
     const span = committedSlot - askedFor - 1;
     const snapshot = await firestore
       .collection('workflow_runs')
-      .doc(result.event.runId)
+      .doc(event.runId)
       .collection('events')
       .orderBy('eventId', 'asc')
       .startAt(slotToEventId(askedFor + 1))
@@ -1097,7 +1110,19 @@ export function createStorage(
     const events = snapshot.docs.map((doc) =>
       resolvePageEvent(eventFromDoc(doc.data()), resolveData),
     );
-    return { ...result, events, cursor: null, hasMore: events.length < span };
+    return { events, hasMore: events.length < span };
+  }
+
+  async function reportSkippedSlots(
+    result: EventResult,
+    askedFor: number,
+    resolveData: EventsResolveData,
+  ): Promise<EventResult> {
+    if (!result.event) {
+      return result;
+    }
+    const report = await readSkippedSlots(result.event, askedFor, resolveData);
+    return report ? { ...result, ...report, cursor: null } : result;
   }
 
   /** The in-band fence a create carries, or undefined for an out-of-band write. */
@@ -1117,10 +1142,49 @@ export function createStorage(
     return { expected };
   }
 
+  /**
+   * Max slot of a run's log, read outside any transaction: slot ids are
+   * fixed-width, so the lexicographically last event id is the max. Putting
+   * the query in a transaction's read set would read-lock the log tail and
+   * serialize every concurrent writer.
+   */
+  async function readMaxSlotOf(runId: string): Promise<number> {
+    const snap = await firestore
+      .collection('workflow_runs')
+      .doc(runId)
+      .collection('events')
+      .orderBy('eventId', 'desc')
+      .limit(1)
+      .get();
+    if (snap.empty) return FIRST_EVENT_SLOT - 1;
+    const lastId = snap.docs[0].id;
+    const slot = eventIdToSlot(lastId);
+    if (slot === null) {
+      throw new WorkflowWorldError(
+        `Event id is not slot-numbered: ${lastId}. Run "${runId}" predates slot identity and cannot accept new events.`,
+        { status: 500 },
+      );
+    }
+    return slot;
+  }
+
+  /**
+   * A batch plans its items against one transaction the driver owns. Each
+   * item still runs its single-write handler, which stages writes on the
+   * planned transaction and takes slots from the shared cursor; whatever must
+   * follow the commit is queued on `afterCommit`.
+   */
+  interface BatchContext {
+    tx: PlannedTransaction;
+    cursor: { next: number };
+    afterCommit: (() => Promise<void>)[];
+  }
+
   async function createImpl(
     runId: string | null,
     data: RunCreatedEventRequest | CreateEventRequest,
     params?: CreateEventParams,
+    batch?: BatchContext,
   ): Promise<EventResult> {
     // For run_created events, generate a runId if null
     const effectiveRunId = runId ?? (data.eventType === 'run_created' ? `wrun_${ulid()}` : '');
@@ -1191,17 +1255,16 @@ export function createStorage(
       readonly allocated: number;
     }
 
-    function makeAllocator(committedMaxSlot: number): SlotAllocator {
-      let next = committedMaxSlot;
+    function makeAllocator(cursor: { next: number }): SlotAllocator {
       let allocated = 0;
       return {
         get allocated() {
           return allocated;
         },
         allocate(overrides) {
-          next += 1;
+          cursor.next += 1;
           allocated += 1;
-          const eventId = slotToEventId(next);
+          const eventId = slotToEventId(cursor.next);
           const record: Record<string, unknown> = {
             runId: effectiveRunId,
             eventId,
@@ -1231,23 +1294,7 @@ export function createStorage(
       };
     }
 
-    /** Committed max slot: slot ids are fixed-width, so the
-     * lexicographically last event id is the max. Read outside the
-     * transaction; putting the query in the transaction read set would
-     * read-lock the log tail and serialize every concurrent writer. */
-    async function readMaxSlot(): Promise<number> {
-      const snap = await eventsCol.orderBy('eventId', 'desc').limit(1).get();
-      if (snap.empty) return FIRST_EVENT_SLOT - 1;
-      const lastId = snap.docs[0].id;
-      const slot = eventIdToSlot(lastId);
-      if (slot === null) {
-        throw new WorkflowWorldError(
-          `Event id is not slot-numbered: ${lastId}. Run "${effectiveRunId}" predates slot identity and cannot accept new events.`,
-          { status: 500 },
-        );
-      }
-      return slot;
-    }
+    const readMaxSlot = () => readMaxSlotOf(effectiveRunId);
 
     /**
      * Run one event-creating transaction. Each attempt re-reads the
@@ -1261,14 +1308,17 @@ export function createStorage(
      * than a couple writers deep.
      */
     async function runEventTransaction<T>(
-      fn: (tx: Transaction, allocator: SlotAllocator) => Promise<T>,
+      fn: (tx: EventTx, allocator: SlotAllocator) => Promise<T>,
     ): Promise<T> {
+      // In a batch the driver owns the transaction, the fence and the slot
+      // cursor; the handler only plans its writes.
+      if (batch) return fn(batch.tx, makeAllocator(batch.cursor));
       for (let attempt = 0; ; attempt++) {
         const baseSlot = await readMaxSlot();
         try {
           return await firestore.runTransaction(
             async (tx) => {
-              const allocator = makeAllocator(baseSlot);
+              const allocator = makeAllocator({ next: baseSlot });
               if (!fence) return fn(tx, allocator);
               // The count is on the run doc, read first and written last in
               // the same transaction, so of writers holding one count only
@@ -1313,7 +1363,7 @@ export function createStorage(
     // entity-free default case. specVersion is immutable once stamped, so a
     // plain read suffices; the per-case transactional guards stay as the
     // race-tight backstop.
-    if (data.eventType !== 'run_created') {
+    if (data.eventType !== 'run_created' && !batch) {
       const specSnap = await runRef.get();
       if (specSnap.exists) {
         assertSpecSupported((specSnap.data() as FirebaseFirestore.DocumentData).specVersion);
@@ -1694,8 +1744,12 @@ export function createStorage(
 
         // Cleanup hooks and waits when run reaches terminal state
         if (isRunTerminalEvent && !txResult.unchangedRun) {
-          await cleanupHooksAndWaits(effectiveRunId, true);
-          if (txResult.purged) await purgeRunData(effectiveRunId);
+          const cleanup = async () => {
+            await cleanupHooksAndWaits(effectiveRunId, true);
+            if (txResult.purged) await purgeRunData(effectiveRunId);
+          };
+          if (batch) batch.afterCommit.push(cleanup);
+          else await cleanup();
         }
 
         if (txResult.record === null) {
@@ -1705,7 +1759,9 @@ export function createStorage(
           result = {
             event: stripEventDataRefs(parseEventRecord(txResult.record), resolveData),
             run:
-              txResult.bootstrappedRun ?? txResult.unchangedRun ?? (await getRun(effectiveRunId)),
+              txResult.bootstrappedRun ??
+              txResult.unchangedRun ??
+              (batch ? plannedRun(batch, runRef) : await getRun(effectiveRunId)),
           };
         }
         break;
@@ -2034,7 +2090,7 @@ export function createStorage(
 
         result = {
           event: stripEventDataRefs(parseEventRecord(txOut.record), resolveData),
-          step: await getStep(effectiveRunId, correlationId),
+          step: batch ? plannedStep(batch, stepRef) : await getStep(effectiveRunId, correlationId),
           ...(txOut.stepCreated ? { stepCreated: true as const } : {}),
         };
         break;
@@ -2089,7 +2145,7 @@ export function createStorage(
         // victim's hook document is in the read set of any concurrent
         // hook_received, so exactly one of them wins the commit.
         const takeOverToken = async (
-          tx: Transaction,
+          tx: EventTx,
           allocator: SlotAllocator,
           existing: FirebaseFirestore.DocumentData,
         ): Promise<{ event: Event; hook?: Hook }> => {
@@ -2725,6 +2781,160 @@ export function createStorage(
     return result;
   }) as Storage['events']['create'];
 
+  const batchErrorStatus: Readonly<Record<string, number>> = {
+    AttributeValidationError: 400,
+    EntityConflictError: 409,
+    HookNotFoundError: 404,
+    RunNotSupportedError: 400,
+    TooEarlyError: 425,
+    WorkflowRunNotFoundError: 404,
+  };
+
+  /**
+   * Plan every item against one transaction and commit once, so the block
+   * takes consecutive slots with no other writer between its items. A refused
+   * item rolls back its own writes; later items of the same entity are then
+   * refused too. Each retry replans from scratch against the advanced log.
+   */
+  const createBatch: NonNullable<Storage['events']['createBatch']> = async (
+    runId,
+    requests,
+    params,
+  ) => {
+    const groups = groupBatch(requests, params);
+    const inBand = params?.inBand === true;
+    const expected = params?.expectedSeqInBand;
+    const resolveData = params?.resolveData ?? 'all';
+    const runRef = firestore.collection('workflow_runs').doc(runId);
+
+    for (let attempt = 0; ; attempt++) {
+      const baseSlot = await readMaxSlotOf(runId);
+      try {
+        const planned = await firestore.runTransaction(
+          async (tx) => {
+            const planner = new PlannedTransaction(tx);
+            const runSnap = await planner.get(runRef);
+            if (!runSnap.exists) throw new WorkflowRunNotFoundError(runId);
+            const runDoc = runSnap.data() as FirebaseFirestore.DocumentData;
+            assertSpecSupported(runDoc.specVersion);
+            const current: unknown = runDoc.seqInBand;
+            if (inBand && typeof current === 'number' && current !== expected) {
+              throw new InBandSupersededError(
+                `In-band write on run ${runId} expected seqInBand ${expected}, but the run is at ${current}. Another orchestrator wrote in-band events this one has not seen; stop writing and redeliver.`,
+                { seqInBand: current },
+              );
+            }
+
+            const ctx: BatchContext = { tx: planner, cursor: { next: baseSlot }, afterCommit: [] };
+            const results: BatchEventItemResult[] = [];
+            const refused = new Set<string>();
+            let admitted = 0;
+            let rateDecisions = 0;
+            let deferred = false;
+            let firstEvent: Event | undefined;
+            for (const group of groups) {
+              const key = group[0].event.correlationId ?? '';
+              if (refused.has(key)) {
+                for (const _ of group) {
+                  results.push({
+                    status: 409,
+                    error: 'batch-earlier-position-failed',
+                    message: 'An earlier write for this entity was refused',
+                  });
+                }
+                continue;
+              }
+              if (isRateItem(group[0])) {
+                deferred ||= rateDecisions >= MAX_RATE_DECISIONS_PER_BATCH;
+                rateDecisions += 1;
+                if (deferred) {
+                  results.push({
+                    status: 503,
+                    error: 'rate-batch-deferred',
+                    message: 'The batch reached its rate decision budget; send this item again',
+                  });
+                  continue;
+                }
+              }
+              const savepoint = planner.savepoint();
+              const slotMark = ctx.cursor.next;
+              const hookMark = ctx.afterCommit.length;
+              try {
+                const entries: BatchEventItemResult[] = [];
+                let groupAdmitted = 0;
+                for (const { event, occurredAt, stepCreatedAt, computeInstanceId } of group) {
+                  const before = ctx.cursor.next;
+                  const response = await createImpl(
+                    runId,
+                    event,
+                    {
+                      resolveData: params?.resolveData,
+                      inBand: params?.inBand,
+                      expectedSeqInBand: expected,
+                      requestId: params?.requestId,
+                      occurredAt,
+                      stepCreatedAt,
+                      computeInstanceId,
+                    },
+                    ctx,
+                  );
+                  if (!response.event) throw new EntityConflictError('Batch event did not append');
+                  if (ctx.cursor.next > before) {
+                    groupAdmitted += 1;
+                    firstEvent ??= response.event;
+                  }
+                  entries.push({
+                    status: 200,
+                    event: response.event,
+                    step: response.step,
+                    run: response.run,
+                    wait: response.wait,
+                  });
+                }
+                results.push(...entries);
+                admitted += groupAdmitted;
+              } catch (error: unknown) {
+                if (!(error instanceof Error)) throw error;
+                const worldError = WorkflowWorldError.is(error) ? error : undefined;
+                const status = worldError?.status ?? batchErrorStatus[error.name];
+                if (status === undefined || status >= 500) throw error;
+                planner.rollback(savepoint);
+                ctx.cursor.next = slotMark;
+                ctx.afterCommit.length = hookMark;
+                refused.add(key);
+                const code =
+                  worldError?.code ??
+                  (error.name === 'EntityConflictError' ? 'conflict' : error.name);
+                for (const _ of group)
+                  results.push({ status, message: error.message, error: code });
+              }
+            }
+            if (inBand && typeof current === 'number' && admitted > 0) {
+              planner.update(runRef, { seqInBand: current + admitted });
+            }
+            planner.flush();
+            return { results, admitted, firstEvent, afterCommit: ctx.afterCommit };
+          },
+          { maxAttempts: 1 },
+        );
+
+        for (const step of planned.afterCommit) await step();
+        const report =
+          inBand && params?.eventCount !== undefined && planned.firstEvent
+            ? await readSkippedSlots(planned.firstEvent, params.eventCount, resolveData)
+            : undefined;
+        return { results: planned.results, allocated: planned.admitted, ...report };
+      } catch (err) {
+        if (!isSlotContentionError(err) || attempt >= MAX_CREATE_ATTEMPTS) throw err;
+        if (attempt >= 3) {
+          await new Promise((resolve) =>
+            globalThis.setTimeout(resolve, Math.ceil(Math.random() * 25 * attempt)),
+          );
+        }
+      }
+    }
+  };
+
   const experimentalSetAttributes: NonNullable<
     Storage['runs']['experimentalSetAttributes']
   > = async (runId, changes, options) => {
@@ -2883,6 +3093,7 @@ export function createStorage(
 
     events: {
       create,
+      createBatch,
 
       subscribe(
         runId: string,
