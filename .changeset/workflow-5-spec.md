@@ -136,7 +136,7 @@ violation fails loudly instead of corrupting. Pre-slot runs either continue
 on their legacy path (SQL worlds via marker tables; redis family for
 continuation event types) or are refused with a descriptive error naming the
 run. SQL worlds ship schema migrations (world-mysql 0005 through
-0013, world-postgres-redis 0007 through 0014, world-mysql-redis 0008 through
+0014, world-postgres-redis 0007 through 0014, world-mysql-redis 0008 through
 0016), applied in order; world-upstash also
 renames the queue wire field from message to payload, so in-flight QStash
 messages need the same drain. world-redis-bullmq no longer consumes the old
