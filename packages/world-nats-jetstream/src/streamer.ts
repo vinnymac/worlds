@@ -28,6 +28,7 @@ import {
 } from '@nats-io/jetstream';
 import type { KV } from '@nats-io/kv';
 import { Kvm } from '@nats-io/kv';
+import { listKeys } from './kv-consumers.js';
 import { headers as createHeaders } from '@nats-io/transport-node';
 
 interface StreamerConfig {
@@ -324,13 +325,7 @@ export function createStreamer(
 
     async list(runId: string): Promise<string[]> {
       const bucket = await getStreamsByRunBucket();
-      // Drain the key listing before issuing gets: the keys() iterator drops
-      // buffered keys when the consumer awaits unrelated work between reads.
-      const keys: string[] = [];
-      const iter = await bucket.keys(`${runId}.>`);
-      for await (const key of iter) {
-        keys.push(key);
-      }
+      const keys = await listKeys(bucket, `${runId}.>`);
       const names: string[] = [];
       for (const key of keys) {
         const entry = await bucket.get(key);

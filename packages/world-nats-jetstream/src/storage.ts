@@ -82,6 +82,7 @@ import type { JetStreamClient } from '@nats-io/jetstream';
 import type { KV, KvEntry } from '@nats-io/kv';
 import { headers as createHeaders } from '@nats-io/transport-node';
 import { Kvm } from '@nats-io/kv';
+import { listKeys, watchKeys, type KvWatch } from './kv-consumers.js';
 import { monotonicFactory } from 'ulid';
 import { parse, stringify } from '@fantasticfour/shared';
 import { compact, debug } from './util.js';
@@ -150,15 +151,7 @@ async function getLiveEntry(bucket: Pick<KV, 'get'>, key: string): Promise<KvEnt
  * via their older PUT revisions), this yields exactly one entry per live key.
  */
 async function* listLiveEntries(bucket: KV): AsyncGenerator<KvEntry> {
-  // Drain the key listing before issuing any other KV requests: the keys()
-  // iterator is backed by a push subscription that drops buffered keys when
-  // the consumer awaits unrelated work between reads.
-  const keys: string[] = [];
-  const iter = await bucket.keys();
-  for await (const key of iter) {
-    keys.push(key);
-  }
-  for (const key of keys) {
+  for (const key of await listKeys(bucket)) {
     const entry = await getLiveEntry(bucket, key);
     if (entry) yield entry;
   }
@@ -301,8 +294,7 @@ function filterRunData(
  */
 async function collectIndexKeys(bucket: KV, prefix: string): Promise<string[]> {
   const results: string[] = [];
-  const keys = await bucket.keys(`${prefix}>`);
-  for await (const key of keys) {
+  for (const key of await listKeys(bucket, `${prefix}>`)) {
     if (key.startsWith(prefix)) {
       results.push(key.slice(prefix.length));
     }
@@ -651,7 +643,7 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
       params?.signal?.aborted
     )
       return current;
-    const watch = await runsBucket.watch({ key: id });
+    const watch = await watchKeys(runsBucket, id);
     const stop = () => watch.stop();
     const timer = setTimeout(stop, Math.max(0, deadline - Date.now()));
     params?.signal?.addEventListener('abort', stop, { once: true });
@@ -660,7 +652,7 @@ export function createRunsStorage(config: NatsStorageConfig): Storage['runs'] {
       for await (const entry of watch) {
         if (
           entry.operation !== 'PUT' ||
-          isTerminalWorkflowRunStatus(parse<WorkflowRun>(entry.string()).status)
+          isTerminalWorkflowRunStatus(parse<WorkflowRun>(kvValueToString(entry.value)).status)
         )
           break;
       }
@@ -1714,9 +1706,7 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     );
   }
   async function helpMatchingTransfers(filter: string) {
-    const keys: string[] = [];
-    for await (const key of await transferJournals.keys(filter)) keys.push(key);
-    for (const key of keys) {
+    for (const key of await listKeys(transferJournals, filter)) {
       const entry = await getLiveEntry(transferJournals, key);
       if (entry) await drive(parse<Transfer>(entry.string()));
     }
@@ -3126,20 +3116,17 @@ export function createEventsStorage(config: NatsStorageConfig): Storage['events'
     get,
     subscribe(runId, afterSlot, onEvent, options) {
       let active = true;
-      let watch: Awaited<ReturnType<KV['watch']>> | undefined;
+      let watch: KvWatch | undefined;
       const follow = async () => {
         if (!/^[a-zA-Z0-9_=/.-]+$/.test(runId)) throw new Error('Invalid run key');
         await initBuckets();
         if (!active) return;
-        watch = await eventsBucket.watch({
-          key: runId + '.>',
-          headers_only: true,
-          ignoreDeletes: true,
-        });
+        watch = await watchKeys(eventsBucket, runId + '.>', { headersOnly: true });
         try {
           if (!active) return;
           let slot = afterSlot;
           for await (const entry of watch) {
+            if (entry.operation !== 'PUT') continue;
             const last = eventIdToSlot(entry.key.slice(runId.length + 1));
             if (last === null) throw new Error('Subscription requires a slot-numbered log');
             while (slot < last && active) {
