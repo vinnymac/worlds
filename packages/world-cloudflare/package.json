@@ -54,17 +54,17 @@
     "ulid": "catalog:"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "0.19.1",
-    "@cloudflare/workers-types": "^5.20260818.1",
+    "@cloudflare/vitest-plugin": "1.11.1",
+    "@cloudflare/workers-types": "^5.20261207.1",
     "@fantasticfour/shared": "workspace:*",
     "@fantasticfour/testing": "workspace:*",
     "@types/node": "catalog:",
     "@workflow/world-testing": "catalog:",
-    "miniflare": "4.20260730.0",
+    "miniflare": "5.20261207.1",
     "tsdown": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
-    "wrangler": "4.116.0"
+    "wrangler": "4.172.1"
   },
-  "packageManager": "pnpm@11.22.0"
+  "packageManager": "pnpm@12.28.0"
 }

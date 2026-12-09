@@ -1,6 +1,6 @@
 # @fantasticfour/world-mysql
 
-Pure MySQL world implementation with zero external dependencies. Uses MySQL 8.0+ for storage, queueing, and streaming.
+Pure MySQL world implementation with zero external dependencies. Uses MySQL 8.4+ for storage, queueing, and streaming.
 
 ## Features
 
@@ -73,7 +73,7 @@ interface MysqlWorldConfig {
 
 ## Key Innovation
 
-Uses MySQL 8.0+ `SELECT ... FOR UPDATE SKIP LOCKED` for concurrent job queue processing:
+Uses `SELECT ... FOR UPDATE SKIP LOCKED` for concurrent job queue processing:
 
 ```sql
 SELECT * FROM workflow_jobs
@@ -112,17 +112,23 @@ Creates the following tables:
 
 ## Requirements
 
-**Critical**: MySQL 8.0.13+ required: `SKIP LOCKED` (8.0.1) plus functional
-index key parts and window functions (8.0.13), used by the
-`workflow_events_entity_creation_unique` migration. All tables pin
-`ROW_FORMAT=DYNAMIC`, so a server configured with
+**Critical**: MySQL 8.4 LTS or newer is supported, and CI runs 9.7 LTS. The
+technical floor is 8.0.13 (`SKIP LOCKED` from 8.0.1, plus functional index key
+parts and window functions from 8.0.13, used by the
+`workflow_events_entity_creation_unique` migration), but 8.0 is end of life.
+All tables pin `ROW_FORMAT=DYNAMIC`, so a server configured with
 `innodb_default_row_format=compact` works out of the box.
+
+MySQL 8.4+ authenticates with `caching_sha2_password` by default, and mysql2
+3.26+ will not fetch the server's RSA key over plain TCP. Connect over TLS
+(`?ssl={"rejectUnauthorized":true}`), or append `?allowPublicKeyRetrieval=true`
+to the URL only on a trusted network such as localhost.
 
 Compatible providers:
 
-- MySQL 8.0+
+- MySQL 8.4+
 - PlanetScale
-- AWS RDS for MySQL 8.0+
+- AWS RDS for MySQL 8.4+
 - Aiven MySQL
 - Google Cloud SQL for MySQL
 - Azure Database for MySQL

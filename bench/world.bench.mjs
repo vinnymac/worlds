@@ -37,7 +37,7 @@
 //
 // Local upstash-compatible endpoint (matches the package test setup):
 //   docker network create wfbench
-//   docker run -d --name wfbench-redis --network wfbench -p 6390:6379 redis:7-alpine
+//   docker run -d --name wfbench-redis --network wfbench -p 6390:6379 redis:8-alpine
 //   docker run -d --name wfbench-srh --network wfbench -p 8079:80 \
 //     -e SRH_MODE=env -e SRH_TOKEN=bench-token \
 //     -e SRH_CONNECTION_STRING=redis://wfbench-redis:6379 \

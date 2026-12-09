@@ -40,8 +40,8 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json"
   },
   "dependencies": {
-    "@google-cloud/firestore": "^9.0.1",
-    "@google-cloud/tasks": "^7.0.0",
+    "@google-cloud/firestore": "^9.4.1",
+    "@google-cloud/tasks": "^7.4.0",
     "@workflow/errors": "catalog:",
     "@workflow/utils": "catalog:",
     "@workflow/world": "catalog:",
@@ -50,14 +50,14 @@
   "devDependencies": {
     "@fantasticfour/shared": "workspace:*",
     "@fantasticfour/testing": "workspace:*",
-    "@testcontainers/gcloud": "12.1.0",
+    "@testcontainers/gcloud": "12.2.2",
     "@types/node": "catalog:",
     "@workflow/world-testing": "catalog:",
-    "axios": "1.19.0",
+    "axios": "1.22.0",
     "testcontainers": "catalog:",
     "tsdown": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"
   },
-  "packageManager": "pnpm@11.22.0"
+  "packageManager": "pnpm@12.28.0"
 }

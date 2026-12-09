@@ -16,13 +16,12 @@ if (process.platform === 'win32') {
     entry: path.join(PKG_DIR, 'dist/index.js'),
     boot: async () => {
       // MySQL 8.0 for SKIP LOCKED, same image the conformance spec uses.
-      const container = await new MySqlContainer('mysql:8.0')
+      const container = await new MySqlContainer('mysql:9.7')
         .withDatabase('main')
         .withUsername('testuser')
         .withRootPassword('root')
-        .withCommand(['--default-authentication-plugin=mysql_native_password'])
         .start();
-      const dbUrl = `mysql://root:root@${container.getHost()}:${container.getPort()}/main`;
+      const dbUrl = `mysql://root:root@${container.getHost()}:${container.getPort()}/main?allowPublicKeyRetrieval=true`;
       const env = { DATABASE_URL: dbUrl, WORKFLOW_MYSQL_URL: dbUrl };
       // Same migration path the conformance spec uses (applyMigrations).
       execFileSync(process.execPath, [path.join(PKG_DIR, 'dist/cli.js')], {

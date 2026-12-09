@@ -114,7 +114,7 @@ describe('adversarial v5 surfaces (Redis integration)', () => {
   }
 
   beforeAll(async () => {
-    container = await new RedisContainer('redis:7-alpine').start();
+    container = await new RedisContainer('redis:8-alpine').start();
     redis = new Redis(container.getConnectionUrl());
     events = createEventsStorage({ redis, keyPrefix });
     runs = createRunsStorage({ redis, keyPrefix });

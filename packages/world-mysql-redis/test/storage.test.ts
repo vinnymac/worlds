@@ -107,21 +107,20 @@ describe('Storage (MySQL + Redis integration)', () => {
 
   beforeAll(async () => {
     vi.stubEnv('WORKFLOW_SPEC_VERSION', '8');
-    mysqlContainer = await new MySqlContainer('mysql:8.0')
+    mysqlContainer = await new MySqlContainer('mysql:9.7')
       .withDatabase('main')
       .withUsername('testuser')
       .withRootPassword('root')
-      .withCommand(['--default-authentication-plugin=mysql_native_password'])
       .start();
 
-    dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main`;
+    dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main?allowPublicKeyRetrieval=true`;
     connection = await mysql.createConnection(dbUrl);
 
     await applyMigrations(connection);
     // Second run must be a no-op: the ledger skips every applied file.
     await applyMigrations(connection);
 
-    redisContainer = await new RedisContainer('redis:7-alpine').start();
+    redisContainer = await new RedisContainer('redis:8-alpine').start();
     redisUrl = `redis://${redisContainer.getHost()}:${redisContainer.getFirstMappedPort()}`;
     redisClient = new Redis(redisUrl);
 

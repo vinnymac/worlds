@@ -31,14 +31,13 @@ describe.skipIf(shouldSkipTests)('MySQL Queue internals', () => {
   let pool: mysql.Pool;
 
   beforeAll(async () => {
-    mysqlContainer = await new MySqlContainer('mysql:8.0')
+    mysqlContainer = await new MySqlContainer('mysql:9.7')
       .withDatabase('main')
       .withUsername('testuser')
       .withRootPassword('root')
-      .withCommand(['--default-authentication-plugin=mysql_native_password'])
       .start();
 
-    const dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main`;
+    const dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main?allowPublicKeyRetrieval=true`;
     pool = mysql.createPool(dbUrl);
     db = drizzle(pool, { schema, mode: 'default' });
 

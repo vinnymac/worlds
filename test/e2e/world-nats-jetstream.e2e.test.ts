@@ -12,7 +12,7 @@ if (process.platform === 'win32') {
     world: '@fantasticfour/world-nats-jetstream',
     entry: path.join(REPO_ROOT, 'packages/world-nats-jetstream/dist/index.js'),
     boot: async () => {
-      const container = await new GenericContainer('nats:2.10-alpine')
+      const container = await new GenericContainer('nats:2.15-alpine')
         .withCommand(['-js', '-m', '8222'])
         .withExposedPorts(4222, 8222)
         .withWaitStrategy(Wait.forLogMessage('Server is ready'))

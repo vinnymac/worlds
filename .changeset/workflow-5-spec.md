@@ -11,8 +11,8 @@
 '@fantasticfour/world-upstash': major
 ---
 
-Migrate every world to the stable Workflow 5 line (workflow 5.8.1,
-@workflow/world 5.4.1, @workflow/core 5.8.1).
+Migrate every world to the stable Workflow 5 line (workflow 5.9.2,
+@workflow/world 5.4.4, @workflow/core 5.9.2).
 
 Breaking changes shared by all worlds:
 

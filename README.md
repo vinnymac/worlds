@@ -38,7 +38,7 @@ dependency pins live in the `catalog` block of `pnpm-workspace.yaml`.
 
 - Node.js >= 24 (matches `engines`; the packaging suite uses `node:module`
   `registerHooks`, which is Node 24+)
-- pnpm >= 11
+- pnpm >= 12
 - Docker (for running tests with testcontainers)
 
 ### Setup

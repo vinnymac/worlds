@@ -44,7 +44,7 @@ describe('BullMQ queue audit', () => {
   const heldResponses: http.ServerResponse[] = [];
 
   beforeAll(async () => {
-    container = await new RedisContainer('redis:7-alpine').start();
+    container = await new RedisContainer('redis:8-alpine').start();
     redisUrl = container.getConnectionUrl();
 
     server = http.createServer((req, res) => {

@@ -13,4 +13,4 @@
  * two agree.
  */
 export const FIRESTORE_EMULATOR_IMAGE =
-  'gcr.io/google.com/cloudsdktool/google-cloud-cli:583.0.0-emulators';
+  'gcr.io/google.com/cloudsdktool/google-cloud-cli:595.0.0-emulators';

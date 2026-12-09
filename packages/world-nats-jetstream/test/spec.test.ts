@@ -12,7 +12,7 @@ if (process.platform === 'win32') {
   let container: Awaited<ReturnType<GenericContainer['start']>>;
 
   beforeAll(async () => {
-    container = await new GenericContainer('nats:2.10-alpine')
+    container = await new GenericContainer('nats:2.15-alpine')
       .withCommand(['-js', '-m', '8222'])
       .withExposedPorts(4222, 8222)
       .withWaitStrategy(Wait.forLogMessage('Server is ready'))

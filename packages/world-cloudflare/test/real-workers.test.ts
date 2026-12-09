@@ -1,6 +1,6 @@
 /**
  * Real Cloudflare Workers tests
- * These tests run in the Workers runtime using @cloudflare/vitest-pool-workers
+ * These tests run in the Workers runtime using @cloudflare/vitest-plugin
  * and test REAL Durable Objects with SQLite storage; the same applyEvent
  * transaction and streamer RPC protocol used in production.
  */
@@ -118,7 +118,7 @@ describe('Real Cloudflare Durable Objects', () => {
   });
 
   beforeEach(() => {
-    // vitest-pool-workers 0.18+ (vitest 4) no longer resets DO storage
+    // The Workers vitest integration no longer resets DO storage
     // between tests, so each test gets its own DO instance via a unique name.
     runId = `wrun_${crypto.randomUUID()}`;
     stub = getRunStub(runId);

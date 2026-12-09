@@ -211,7 +211,7 @@ event slot, the order replay reads it in:
 
 ```bash
 # Start Redis with Docker
-docker run -d -p 6379:6379 redis:7-alpine
+docker run -d -p 6379:6379 redis:8-alpine
 
 # Set environment
 export WORKFLOW_REDIS_URL="redis://localhost:6379"

@@ -25,7 +25,7 @@ if (process.platform === 'win32') {
     // Redis + serverless-redis-http give the world a real Upstash-compatible
     // REST endpoint; see test/storage.test.ts for the same arrangement.
     network = await new Network().start();
-    redisContainer = await new RedisContainer('redis:7-alpine')
+    redisContainer = await new RedisContainer('redis:8-alpine')
       .withNetwork(network)
       .withNetworkAliases('redis')
       .start();

@@ -22,17 +22,16 @@ if (shouldSkipTests) {
 
   beforeAll(async () => {
     // Start MySQL 8.0+ container (required for SKIP LOCKED support)
-    mysqlContainer = await new MySqlContainer('mysql:8.0')
+    mysqlContainer = await new MySqlContainer('mysql:9.7')
       .withDatabase('main')
       .withUsername('testuser')
       .withRootPassword('root')
-      .withCommand(['--default-authentication-plugin=mysql_native_password'])
       .start();
 
     console.log('[test beforeAll] MySQL container started');
 
     // Get connection URI
-    const dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main`;
+    const dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main?allowPublicKeyRetrieval=true`;
     process.env.DATABASE_URL = dbUrl;
 
     // Apply the real migrations so the test schema matches production setup

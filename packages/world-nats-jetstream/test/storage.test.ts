@@ -562,7 +562,7 @@ describe('Storage (NATS JetStream integration)', () => {
   }
 
   beforeAll(async () => {
-    container = await new GenericContainer('nats:2.10-alpine')
+    container = await new GenericContainer('nats:2.15-alpine')
       .withExposedPorts(4222)
       .withCommand(['-js'])
       .start();
@@ -1150,12 +1150,15 @@ describe('Storage (NATS JetStream integration)', () => {
         eventData: { resumeAt: new Date() },
       });
       const update = Bucket.prototype.update;
-      const fault = vi
-        .spyOn(Bucket.prototype, 'update')
-        .mockImplementation(function (this: Bucket, key, value, revision) {
-          if (this.bucket === 'test_waits') throw new Error('projection interrupted');
-          return update.call(this, key, value, revision);
-        });
+      const fault = vi.spyOn(Bucket.prototype, 'update').mockImplementation(function (
+        this: Bucket,
+        key,
+        value,
+        revision,
+      ) {
+        if (this.bucket === 'test_waits') throw new Error('projection interrupted');
+        return update.call(this, key, value, revision);
+      });
       const complete = () =>
         world.events.create(run.runId, {
           eventType: 'wait_completed',

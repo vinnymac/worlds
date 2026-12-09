@@ -108,7 +108,7 @@ describe('Storage (Upstash Redis integration)', () => {
     network = await new Network().start();
 
     // Start Redis container
-    redisContainer = await new RedisContainer('redis:7-alpine')
+    redisContainer = await new RedisContainer('redis:8-alpine')
       .withNetwork(network)
       .withNetworkAliases('redis')
       .start();

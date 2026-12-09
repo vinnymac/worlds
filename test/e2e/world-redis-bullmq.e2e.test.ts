@@ -12,7 +12,7 @@ if (process.platform === 'win32') {
     world: '@fantasticfour/world-redis-bullmq',
     entry: path.join(REPO_ROOT, 'packages/world-redis-bullmq/dist/index.js'),
     boot: async () => {
-      const container = await new RedisContainer('redis:7-alpine').start();
+      const container = await new RedisContainer('redis:8-alpine').start();
       const redisUrl = container.getConnectionUrl();
       return {
         env: { WORKFLOW_REDIS_URL: redisUrl, REDIS_URL: redisUrl },

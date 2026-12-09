@@ -7,7 +7,7 @@ Workflow SDK v5 storage and queue implementation for Cloudflare Workers. A SQLit
 Install the world and the application runtime with matching QuickJS binaries.
 
 ```sh
-pnpm add @fantasticfour/world-cloudflare workflow@5.8.1 @workflow/core@5.8.1 quickjs-wasi@3.7.0
+pnpm add @fantasticfour/world-cloudflare workflow@5.9.2 @workflow/core@5.9.2 quickjs-wasi@3.7.1
 pnpm add -D wrangler
 ```
 

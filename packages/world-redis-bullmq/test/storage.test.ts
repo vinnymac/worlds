@@ -77,7 +77,7 @@ describe('Storage (Redis integration)', () => {
 
   beforeAll(async () => {
     // Start Redis container
-    container = await new RedisContainer('redis:7-alpine').start();
+    container = await new RedisContainer('redis:8-alpine').start();
     const redisUrl = container.getConnectionUrl();
 
     // Initialize Redis client and storage

@@ -24,17 +24,16 @@ if (shouldSkipTests) {
 
   beforeAll(async () => {
     // Start MySQL container
-    mysqlContainer = await new MySqlContainer('mysql:8.0')
+    mysqlContainer = await new MySqlContainer('mysql:9.7')
       .withDatabase('main')
       .withUsername('testuser')
       .withRootPassword('root')
-      .withCommand(['--default-authentication-plugin=mysql_native_password'])
       .start();
 
     console.log('[test beforeAll] MySQL container started');
 
     // Get connection URI
-    const dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main`;
+    const dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main?allowPublicKeyRetrieval=true`;
     process.env.DATABASE_URL = dbUrl;
     process.env.WORKFLOW_MYSQL_URL = dbUrl;
 
@@ -47,7 +46,7 @@ if (shouldSkipTests) {
     console.log('[test beforeAll] MySQL schema applied');
 
     // Start Redis container
-    redisContainer = await new RedisContainer('redis:7-alpine').start();
+    redisContainer = await new RedisContainer('redis:8-alpine').start();
     const redisHost = redisContainer.getHost();
     const redisPort = redisContainer.getFirstMappedPort();
     const redisUrl = `redis://${redisHost}:${redisPort}`;

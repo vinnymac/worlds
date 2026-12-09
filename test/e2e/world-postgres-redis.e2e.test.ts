@@ -16,8 +16,8 @@ if (process.platform === 'win32') {
     world: '@fantasticfour/world-postgres-redis',
     entry: path.join(PKG_DIR, 'dist/index.js'),
     boot: async () => {
-      const postgres = await new PostgreSqlContainer('postgres:15-alpine').start();
-      const redis = await new RedisContainer('redis:7-alpine').start();
+      const postgres = await new PostgreSqlContainer('postgres:19-alpine').start();
+      const redis = await new RedisContainer('redis:8-alpine').start();
       const dbUrl = postgres.getConnectionUri();
       const redisUrl = `redis://${redis.getHost()}:${redis.getFirstMappedPort()}`;
       const env = {

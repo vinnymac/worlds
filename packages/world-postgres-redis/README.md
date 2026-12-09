@@ -25,7 +25,7 @@ pnpm add @fantasticfour/world-postgres-redis
 
 ## Supported PostgreSQL Providers
 
-This package works with any PostgreSQL 13+ database:
+This package works with any PostgreSQL 15+ database (CI runs 19):
 
 ### Neon (Serverless PostgreSQL)
 
@@ -179,8 +179,8 @@ WHERE w.status = 'running';
 
 ```bash
 # Start PostgreSQL and Redis with Docker
-docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:15-alpine
-docker run -d -p 6379:6379 redis:7-alpine
+docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:19-alpine
+docker run -d -p 6379:6379 redis:8-alpine
 
 # Set environment
 export WORKFLOW_POSTGRES_URL="postgresql://postgres:postgres@localhost:5432/workflows"

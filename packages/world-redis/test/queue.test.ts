@@ -73,7 +73,7 @@ describe('Queue (Redis integration)', () => {
   }
 
   beforeAll(async () => {
-    container = await new RedisContainer('redis:7-alpine').start();
+    container = await new RedisContainer('redis:8-alpine').start();
     redis = new Redis(container.getConnectionUrl());
 
     // The HTTP server routes requests through a real createQueueHandler so

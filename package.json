@@ -29,20 +29,20 @@
     "ci:publish": "pnpm build && changeset publish"
   },
   "devDependencies": {
-    "@changesets/cli": "^3.0.0",
-    "@testcontainers/azure-cosmosdb-emulator": "12.1.0",
-    "@testcontainers/gcloud": "12.1.0",
+    "@changesets/cli": "^3.1.0",
+    "@testcontainers/azure-cosmosdb-emulator": "12.2.2",
+    "@testcontainers/gcloud": "12.2.2",
     "@testcontainers/mysql": "catalog:",
     "@testcontainers/postgresql": "catalog:",
     "@testcontainers/redis": "catalog:",
     "@types/node": "catalog:",
     "@workflow/cli": "catalog:",
     "husky": "^9.1.7",
-    "lint-staged": "^17.3.0",
-    "oxfmt": "0.64.0",
-    "oxlint": "1.79.0",
+    "lint-staged": "^17.7.0",
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0",
     "testcontainers": "catalog:",
-    "turbo": "^2.10.11",
+    "turbo": "^2.11.14",
     "typescript": "7.0.2",
     "vitest": "catalog:",
     "workflow": "catalog:"
@@ -53,7 +53,7 @@
   },
   "engines": {
     "node": ">=24",
-    "pnpm": ">=11.0.0"
+    "pnpm": ">=12.0.0"
   },
-  "packageManager": "pnpm@11.22.0"
+  "packageManager": "pnpm@12.28.0"
 }

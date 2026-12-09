@@ -107,10 +107,15 @@ All tables use CBOR serialization for efficient binary storage with JSON fallbac
 
 ## Requirements
 
-- MySQL 8.0.13+ (functional indexes and window functions are required by the
-  schema migrations)
+- MySQL 8.4 LTS or newer (CI runs 9.7 LTS). The schema migrations need
+  functional indexes and window functions (8.0.13+), but 8.0 is end of life.
 - Redis 3.2+
-- Node.js 18+
+- Node.js 24+
+
+MySQL 8.4+ authenticates with `caching_sha2_password` by default, and mysql2
+3.26+ will not fetch the server's RSA key over plain TCP. Connect over TLS
+(`?ssl={"rejectUnauthorized":true}`), or append `?allowPublicKeyRetrieval=true`
+to the URL only on a trusted network such as localhost.
 
 ## License
 

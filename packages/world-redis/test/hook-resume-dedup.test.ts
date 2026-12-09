@@ -28,7 +28,7 @@ describe('hook resume deduplication (Redis integration)', () => {
   } satisfies CreateEventRequest;
 
   beforeAll(async () => {
-    container = await new RedisContainer('redis:7-alpine').start();
+    container = await new RedisContainer('redis:8-alpine').start();
     redis = new Redis(container.getConnectionUrl());
     runs = createRunsStorage({ redis, keyPrefix });
     events = createEventsStorage({ redis, keyPrefix });

@@ -70,7 +70,7 @@ if (process.platform === 'win32') {
     const queues: { close(): Promise<void> }[] = [];
 
     beforeAll(async () => {
-      container = await new RedisContainer('redis:7-alpine').start();
+      container = await new RedisContainer('redis:8-alpine').start();
       url = `redis://${container.getHost()}:${container.getFirstMappedPort()}`;
     }, 120_000);
 

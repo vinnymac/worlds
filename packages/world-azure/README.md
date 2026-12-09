@@ -222,8 +222,8 @@ Declared capabilities:
   and `rate_failed` are refused with 400. A retried in-band batch is refused with
   412; a retried plain batch answers 409 per item.
 
-- Not declared: `runs.cancelMany`. `@workflow/world-postgres` 5.5.1 has no
-  `cancelMany`, and the runtime's bulk cancel (`@workflow/core` 5.8.1
+- Not declared: `runs.cancelMany`. `@workflow/world-postgres` 5.6.1 has no
+  `cancelMany`, and the runtime's bulk cancel (`@workflow/core` 5.9.2
   `cancelRuns`) skips the wake that its single `cancelRun` sends to a spec 9 run,
   so the per-run loop is the correct one.
 

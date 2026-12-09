@@ -92,17 +92,16 @@ describe('Audit: adversarial world-mysql-redis probes', () => {
 
   beforeAll(async () => {
     vi.stubEnv('WORKFLOW_SPEC_VERSION', '8');
-    mysqlContainer = await new MySqlContainer('mysql:8.0')
+    mysqlContainer = await new MySqlContainer('mysql:9.7')
       .withDatabase('main')
       .withUsername('testuser')
       .withRootPassword('root')
-      .withCommand(['--default-authentication-plugin=mysql_native_password'])
       .start();
-    dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main`;
+    dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main?allowPublicKeyRetrieval=true`;
     connection = await mysql.createConnection(dbUrl);
     await applyMigrations(connection);
 
-    redisContainer = await new RedisContainer('redis:7-alpine').start();
+    redisContainer = await new RedisContainer('redis:8-alpine').start();
     redisUrl = `redis://${redisContainer.getHost()}:${redisContainer.getFirstMappedPort()}`;
 
     // Mirror the production pool construction in src/index.ts.

@@ -52,7 +52,7 @@ describe('stable v5 contract (Upstash Redis integration)', () => {
 
   beforeAll(async () => {
     network = await new Network().start();
-    redisContainer = await new RedisContainer('redis:7-alpine')
+    redisContainer = await new RedisContainer('redis:8-alpine')
       .withNetwork(network)
       .withNetworkAliases('redis')
       .start();

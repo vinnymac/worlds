@@ -16,14 +16,13 @@ if (process.platform === 'win32') {
     world: '@fantasticfour/world-mysql-redis',
     entry: path.join(PKG_DIR, 'dist/index.js'),
     boot: async () => {
-      const mysqlContainer = await new MySqlContainer('mysql:8.0')
+      const mysqlContainer = await new MySqlContainer('mysql:9.7')
         .withDatabase('main')
         .withUsername('testuser')
         .withRootPassword('root')
-        .withCommand(['--default-authentication-plugin=mysql_native_password'])
         .start();
-      const redis = await new RedisContainer('redis:7-alpine').start();
-      const dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main`;
+      const redis = await new RedisContainer('redis:8-alpine').start();
+      const dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main?allowPublicKeyRetrieval=true`;
       const redisUrl = `redis://${redis.getHost()}:${redis.getFirstMappedPort()}`;
       const env = {
         DATABASE_URL: dbUrl,

@@ -33,14 +33,14 @@ describe('Adversarial audit (Redis queue integration)', () => {
   const deliveries: Delivery[] = [];
 
   beforeAll(async () => {
-    pgContainer = await new PostgreSqlContainer('postgres:15-alpine').start();
+    pgContainer = await new PostgreSqlContainer('postgres:19-alpine').start();
     const dbUrl = pgContainer.getConnectionUri();
     execSync('pnpm db:push', {
       stdio: 'inherit',
       cwd: process.cwd(),
       env: { ...process.env, WORKFLOW_POSTGRES_URL: dbUrl, DATABASE_URL: dbUrl },
     });
-    redisContainer = await new RedisContainer('redis:7-alpine').start();
+    redisContainer = await new RedisContainer('redis:8-alpine').start();
     const redisUrl = `redis://${redisContainer.getHost()}:${redisContainer.getFirstMappedPort()}`;
 
     // Scripted endpoint: suspend-kind messages get one 503 {timeoutSeconds},

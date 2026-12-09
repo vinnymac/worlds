@@ -78,13 +78,12 @@ describe('Audit: adversarial v5 migration probes', () => {
 
   beforeAll(async () => {
     vi.stubEnv('WORKFLOW_SPEC_VERSION', '8');
-    container = await new MySqlContainer('mysql:8.0')
+    container = await new MySqlContainer('mysql:9.7')
       .withDatabase('main')
       .withUsername('testuser')
       .withRootPassword('root')
-      .withCommand(['--default-authentication-plugin=mysql_native_password'])
       .start();
-    dbUrl = `mysql://root:root@${container.getHost()}:${container.getPort()}/main`;
+    dbUrl = `mysql://root:root@${container.getHost()}:${container.getPort()}/main?allowPublicKeyRetrieval=true`;
     connection = await mysql.createConnection(dbUrl);
     await applyMigrations(connection);
     pool = mysql.createPool({ uri: dbUrl, connectionLimit: 30 });

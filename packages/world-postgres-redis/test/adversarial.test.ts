@@ -64,7 +64,7 @@ describe('Adversarial audit (Postgres integration)', () => {
 
   beforeAll(async () => {
     vi.stubEnv('WORKFLOW_SPEC_VERSION', '8');
-    container = await new PostgreSqlContainer('postgres:15-alpine').start();
+    container = await new PostgreSqlContainer('postgres:19-alpine').start();
     dbUrl = container.getConnectionUri();
     execSync('pnpm db:push', {
       stdio: 'inherit',

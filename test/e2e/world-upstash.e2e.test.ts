@@ -18,7 +18,7 @@ if (process.platform === 'win32') {
       // Redis + serverless-redis-http give the world a real Upstash-compatible
       // REST endpoint; same pair the conformance spec boots.
       const network = await new Network().start();
-      const redis = await new RedisContainer('redis:7-alpine')
+      const redis = await new RedisContainer('redis:8-alpine')
         .withNetwork(network)
         .withNetworkAliases('redis')
         .start();

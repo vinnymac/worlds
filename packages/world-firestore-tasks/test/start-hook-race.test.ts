@@ -51,21 +51,21 @@ describe('start Hook candidate race (Firestore integration)', () => {
     const runPath = `workflow_runs/${runId}`;
     const get = DocumentReference.prototype.get;
     let queued: Promise<unknown> | undefined;
-    vi.spyOn(DocumentReference.prototype, 'get').mockImplementation(
-      async function (this: DocumentReference) {
-        const snapshot = await get.call(this);
-        if (this.path === runPath && !queued) {
-          // The direct write has read "no run". The queued copy now creates it.
-          queued = storage.events.create(runId, {
-            eventType: 'run_started',
-            specVersion: 8,
-            eventData: candidateData(token),
-          });
-          await queued;
-        }
-        return snapshot;
-      },
-    );
+    vi.spyOn(DocumentReference.prototype, 'get').mockImplementation(async function (
+      this: DocumentReference,
+    ) {
+      const snapshot = await get.call(this);
+      if (this.path === runPath && !queued) {
+        // The direct write has read "no run". The queued copy now creates it.
+        queued = storage.events.create(runId, {
+          eventType: 'run_started',
+          specVersion: 8,
+          eventData: candidateData(token),
+        });
+        await queued;
+      }
+      return snapshot;
+    });
 
     const direct = await storage.events.create(runId, {
       eventType: 'run_created',

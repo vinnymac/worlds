@@ -400,7 +400,7 @@ describe('Storage (Postgres integration)', () => {
   beforeAll(async () => {
     vi.stubEnv('WORKFLOW_SPEC_VERSION', '8');
     // Start PostgreSQL container
-    container = await new PostgreSqlContainer('postgres:15-alpine').start();
+    container = await new PostgreSqlContainer('postgres:19-alpine').start();
     const dbUrl = container.getConnectionUri();
     process.env.DATABASE_URL = dbUrl;
     process.env.WORKFLOW_POSTGRES_URL = dbUrl;

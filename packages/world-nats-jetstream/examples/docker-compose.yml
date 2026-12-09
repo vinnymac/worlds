@@ -9,7 +9,7 @@
 
 services:
   nats-1:
-    image: nats:2.10-alpine
+    image: nats:2.15-alpine
     command: >
       -js
       --name nats-1
@@ -25,7 +25,7 @@ services:
       - nats-1-data:/data
 
   nats-2:
-    image: nats:2.10-alpine
+    image: nats:2.15-alpine
     command: >
       -js
       --name nats-2
@@ -41,7 +41,7 @@ services:
       - nats-2-data:/data
 
   nats-3:
-    image: nats:2.10-alpine
+    image: nats:2.15-alpine
     command: >
       -js
       --name nats-3

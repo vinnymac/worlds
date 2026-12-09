@@ -43,7 +43,7 @@ describe('stable v5 contract (Redis integration)', () => {
   const bytes = (...values: number[]) => new Uint8Array(values);
 
   beforeAll(async () => {
-    container = await new RedisContainer('redis:7-alpine').start();
+    container = await new RedisContainer('redis:8-alpine').start();
     redis = new Redis(container.getConnectionUrl());
     const config = { redis, keyPrefix };
     runs = createRunsStorage(config);

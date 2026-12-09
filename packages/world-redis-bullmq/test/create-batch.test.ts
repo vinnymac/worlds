@@ -28,7 +28,7 @@ describe('events.createBatch (Redis integration)', () => {
   const keyPrefix = 'workflow:batch:';
 
   beforeAll(async () => {
-    container = await new RedisContainer('redis:7-alpine').start();
+    container = await new RedisContainer('redis:8-alpine').start();
     redis = new Redis(container.getConnectionUrl());
     const config = { redis, keyPrefix };
     events = createEventsStorage(config);
