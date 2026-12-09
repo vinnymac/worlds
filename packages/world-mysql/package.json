@@ -77,8 +77,5 @@
     "typescript": "catalog:",
     "vitest": "catalog:"
   },
-  "volta": {
-    "extends": "../../package.json"
-  },
   "packageManager": "pnpm@11.22.0"
 }

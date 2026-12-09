@@ -42,8 +42,5 @@
       "optional": true
     }
   },
-  "volta": {
-    "extends": "../../package.json"
-  },
   "packageManager": "pnpm@11.22.0"
 }

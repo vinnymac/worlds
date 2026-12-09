@@ -55,9 +55,5 @@
     "node": ">=24",
     "pnpm": ">=11.0.0"
   },
-  "volta": {
-    "node": "24.18.0",
-    "pnpm": "11.22.0"
-  },
   "packageManager": "pnpm@11.22.0"
 }
