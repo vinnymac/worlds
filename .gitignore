@@ -69,8 +69,5 @@ target
 # SWC plugin cache
 .swc
 
-# Claude local settings
-.claude/settings.local.json
-
 # Local planning scratchpads, never committed
 plans/
