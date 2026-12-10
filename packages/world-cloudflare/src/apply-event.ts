@@ -1,25 +1,32 @@
+import { prepareRate, type RateResult, type RatePending } from './rate.js';
+import { admitCandidate, requestedStart, type Candidate } from './admission.js';
+import { deleteSnapshot } from './snapshots.js';
 /**
  * Transactional event-application core shared by the real WorkflowRunDO and
  * the in-memory test mocks.
  *
- * All guard checks, the event append, and the entity mutation happen against a
- * single {@link EventStore}. The Durable Object wraps a call to
- * {@link applyEvent} in `ctx.storage.transaction()`, so the whole operation is
- * atomic; the mocks run it against an in-memory store.
+ * All guard checks, the slot allocation, the event append, and the entity
+ * mutation happen against a single {@link EventStore}. The Durable Object
+ * wraps a call to {@link applyEvent} in `ctx.storage.transaction()`, so the
+ * whole operation is atomic; the mocks run it against an in-memory store.
+ *
+ * Event ids are v5 slots: `evnt_` + the event's dense 1-based position in the
+ * run's log, formatted by `slotToEventId`. The base slot is read from the
+ * store inside the same transaction that commits the append, so allocation is
+ * store-settled: no writer can take a slot without the transaction that
+ * appends its event.
  *
  * Guard semantics are ported from the upstream `@workflow/world-local` /
- * `@workflow/world-postgres` reference implementations (4.2.x contract):
+ * `@workflow/world-postgres` reference implementations (5.x contract):
  * - run_started on a terminal run -> RunExpiredError
  * - terminal transitions on a terminal run -> EntityConflictError
  * - run_cancelled is idempotent on an already-cancelled run
- * - duplicate step_created / hook_created -> EntityConflictError
+ * - duplicate step/hook/wait creation -> EntityConflictError
  * - step events on a terminal step -> EntityConflictError
  * - step_started before step.retryAfter -> TooEarlyError
- * - error/output/completedAt are cleared whenever a run re-enters a
- *   non-final status (WorkflowRunSchema is a discriminated union)
- * - a create carrying a `stateUpdatedAt` snapshot older than the run's
- *   externally-originated state marker -> PreconditionFailedError (4.3.1
- *   optimistic-concurrency guard)
+ * - attr_set on a terminal run -> EntityConflictError
+ * - a stale `eventCount` never rejects a write: the event commits at the next
+ *   free slot and the skipped span is reported (bump-and-report)
  *
  * Errors are returned as structured outcomes (never thrown) because custom
  * error classes do not survive the Durable Object RPC boundary with their
@@ -28,36 +35,47 @@
  */
 
 import type {
+  AttributeChange,
   CreateEventRequest,
   Event,
   Hook,
   RunCreatedEventRequest,
   Step,
+  Wait,
   WorkflowRun,
 } from '@workflow/world';
 import {
+  applyAttributeChanges,
+  purgesUserDataOnFinish,
+  type DeleteRunDataResult,
+  validateAttributeEventDataSize,
   EventSchema,
+  eventIdToSlot,
+  FIRST_EVENT_SLOT,
   HookSchema,
+  isChildEntityCreationEvent,
+  isRateEventType,
   isLegacySpecVersion,
+  isStartHookId,
   isTerminalStepStatus,
   isTerminalWorkflowRunStatus,
-  requiresNewerWorld,
-  SPEC_VERSION_CURRENT,
+  mintedSpecVersion,
+  SPEC_VERSION_SINGLE_ORCHESTRATOR,
+  SPEC_VERSION_RATE_LIMITS,
+  slotToEventId,
   StepSchema,
-  ulidToDate,
+  validateAttributeChanges,
+  WaitSchema,
   WorkflowRunSchema,
 } from '@workflow/world';
 import { compact } from './util.js';
 
 /** Storage key for the run entity. */
 const RUN_KEY = 'run';
-/** Key prefixes for per-entity storage. ULID-suffixed keys list in order. */
+/** Key prefixes for per-entity storage. Slot-numbered event ids are
+ * zero-padded, so lexicographic key order equals positional order. */
 export const EVENT_KEY_PREFIX = 'event:';
 export const STEP_KEY_PREFIX = 'step:';
-// Waits have no entity in this world; the marker key exists only so a
-// redelivered wait_created conflicts instead of appending a second
-// creation event (events are keyed by eventId, so the log itself cannot
-// dedupe by correlationId).
 export const WAIT_KEY_PREFIX = 'wait:';
 export const HOOK_KEY_PREFIX = 'hook:';
 /**
@@ -67,14 +85,9 @@ export const HOOK_KEY_PREFIX = 'hook:';
  * rejected as a duplicate instead of resurrecting the hook.
  */
 const HOOK_EVENT_MARKER_PREFIX = 'hookevent:';
-/** Per-run concurrency marker: ULID time (epoch ms) of the most recent
- * externally-originated event. See {@link EXTERNAL_EVENT_TYPES}. */
-const STATE_MARKER_KEY = 'statemarker';
-
-/** Event types that advance the state marker when created outside a replay.
- * Narrow by design: core also omits `stateUpdatedAt` on `run_created` /
- * `run_started` / `run_failed`, and advancing there would reject replays. */
-const EXTERNAL_EVENT_TYPES: ReadonlySet<string> = new Set(['hook_received', 'step_completed']);
+/** Dedup claim for workflow-writer attr_set events, keyed by correlationId,
+ * so a replayed attr_set cannot apply (or log) twice. */
+const ATTR_EVENT_MARKER_PREFIX = 'attrevent:';
 
 export interface EventStoreListOptions {
   prefix: string;
@@ -107,21 +120,51 @@ export interface ApplyEventRequest {
    * Current holder of the hook token per the global KV token index
    * (hook_created only). `null` means the token is unclaimed.
    */
+  claimedFrom?: Hook['claimedFrom'];
+  forceRefusedReason?: 'victim-spec-version';
   tokenHolder?: { runId: string; hookId: string } | null;
-  /** `CreateEventParams.stateUpdatedAt`: epoch ms of the newest event the
-   * caller had loaded. Present only on replay-context creates; absent creates
-   * are treated as externally originated and fail open. */
-  stateUpdatedAt?: number;
+  /** `CreateEventParams.eventCount`: how many events the writer held when it
+   * decided to write. A committed slot above `eventCount + 1` triggers the
+   * report half of bump-and-report. */
+  cancelIfActive?: boolean;
+  resumeId?: string;
+  resumePayloadDigest?: string;
+  inBand?: boolean;
+  expectedSeqInBand?: number;
+  occurredAt?: Date;
+  rateRequestId?: string;
+  eventCount?: number;
+  /** `CreateEventParams.skipPreload`: omit the run_started event preload. */
+  skipPreload?: boolean;
+  /** `CreateEventParams.sinceCursor`: return the delta of events strictly
+   * after this cursor with the success response (events.list semantics). */
+  sinceCursor?: string;
 }
 
 export type ApplyEventErrorCode =
+  | 'UNSUPPORTED_CODE_REF'
+  | 'START_REJECTED'
+  | 'START_CONFLICT'
+  | 'START_CANCELLED'
+  | 'TRANSFER_FAILED'
+  | 'TRANSFER_BUSY'
+  | 'VICTIM_GONE'
+  | 'VICTIM_OLD'
+  | 'HOOK_REDIRECT'
+  | 'RATE_PENDING'
+  | 'RATE_INVALID'
+  | 'FENCE_INVALID'
+  | 'SUPERSEDED'
+  | 'WAIT_OUT_OF_BAND'
+  | 'VALUE_TOO_LARGE'
   | 'RUN_NOT_FOUND'
   | 'STEP_NOT_FOUND'
+  | 'WAIT_NOT_FOUND'
   | 'HOOK_NOT_FOUND'
   | 'ENTITY_CONFLICT'
   | 'RUN_EXPIRED'
   | 'TOO_EARLY'
-  | 'PRECONDITION_FAILED'
+  | 'ATTRIBUTE_INVALID'
   | 'RUN_NOT_SUPPORTED'
   | 'LEGACY_RUN_NOT_SUPPORTED';
 
@@ -129,10 +172,21 @@ export interface ApplyEventFailure {
   ok: false;
   code: ApplyEventErrorCode;
   message: string;
+  reason?: string;
+  conflictingRunId?: string;
+  blockedToken?: string;
+  pending?: RatePending;
+  successor?: { token: string; runId: string; hookId: string };
   /** Seconds until retry is allowed (TOO_EARLY only). */
   retryAfterSeconds?: number;
   /** The run's spec version (RUN_NOT_SUPPORTED only). */
   runSpecVersion?: number;
+}
+
+export interface EventPage {
+  events: Event[];
+  cursor: string | null;
+  hasMore: boolean;
 }
 
 export interface ApplyEventSuccess {
@@ -142,21 +196,25 @@ export interface ApplyEventSuccess {
   run?: WorkflowRun;
   step?: Step;
   hook?: Hook;
+  wait?: Wait;
+  /** Set when a lazy step_started atomically created its step: the runtime's
+   * exactly-once inline-execution ownership signal. */
+  stepCreated?: true;
   /** Hooks whose tokens must be released from the global KV index. */
   releasedHooks: Array<{ hookId: string; token: string }>;
   /** Set when a run entity was created (run_created or resilient bootstrap). */
   runCreated?: { workflowName: string; createdAt: Date };
   /** Set when the global KV hook index must be (re)written. */
   hookToIndex?: Hook;
-  /** All events (ascending), preloaded for run_started responses. */
-  events?: Event[];
+  /** run_started preload, sinceCursor delta, or the skipped-slot report. */
+  eventPage?: EventPage;
 }
 
 export type ApplyEventOutcome = ApplyEventSuccess | ApplyEventFailure;
 
 interface ApplyEventContext extends ApplyEventRequest {
-  nextEventId(): string;
   now: Date;
+  rateDecision?: RateResult;
 }
 
 function failure(
@@ -167,32 +225,6 @@ function failure(
   return { ok: false, code, message, ...extra };
 }
 
-function readStringProp(value: unknown, key: string): string | undefined {
-  if (value !== null && typeof value === 'object') {
-    const prop = (value as Record<string, unknown>)[key];
-    if (typeof prop === 'string') return prop;
-  }
-  return undefined;
-}
-
-/**
- * Map a failure eventData.error (which may be a string, an Error-shaped
- * object, or anything else) to the structured error stored on entities.
- * Matches upstream: string errors keep their text, errorCode is preserved.
- */
-function toStructuredError(
-  error: unknown,
-  opts?: { stack?: string; code?: string },
-): { message: string; stack?: string; code?: string } {
-  const message =
-    typeof error === 'string' ? error : (readStringProp(error, 'message') ?? 'Unknown error');
-  return {
-    message,
-    stack: opts?.stack ?? readStringProp(error, 'stack'),
-    code: opts?.code ?? readStringProp(error, 'code'),
-  };
-}
-
 /**
  * Shared cursor pagination over a key prefix. Fetches `limit + 1` entries to
  * detect `hasMore` without ever skipping the boundary entry (the cursor is
@@ -201,18 +233,27 @@ function toStructuredError(
 export async function listByPrefix<T>(
   store: EventStore,
   prefix: string,
-  params: { limit: number; cursor?: string; sortOrder?: 'asc' | 'desc' },
+  params: { limit?: number; cursor?: string; sortOrder?: 'asc' | 'desc' },
   getId: (item: T) => string,
 ): Promise<{ data: T[]; cursor: string | null; hasMore: boolean }> {
   const { limit, cursor, sortOrder = 'asc' } = params;
   const options: EventStoreListOptions =
     sortOrder === 'desc'
-      ? { prefix, reverse: true, limit: limit + 1, end: cursor ? `${prefix}${cursor}` : undefined }
-      : { prefix, limit: limit + 1, startAfter: cursor ? `${prefix}${cursor}` : undefined };
+      ? {
+          prefix,
+          reverse: true,
+          limit: limit === undefined ? undefined : limit + 1,
+          end: cursor ? `${prefix}${cursor}` : undefined,
+        }
+      : {
+          prefix,
+          limit: limit === undefined ? undefined : limit + 1,
+          startAfter: cursor ? `${prefix}${cursor}` : undefined,
+        };
   const entries = await store.list<T>(options);
   const values = Array.from(entries.values());
-  const hasMore = values.length > limit;
-  const data = values.slice(0, limit);
+  const hasMore = limit !== undefined && values.length > limit;
+  const data = limit === undefined ? values : values.slice(0, limit);
   const last = data.at(-1);
   return {
     data,
@@ -221,26 +262,21 @@ export async function listByPrefix<T>(
   };
 }
 
-/** Advance the per-run state marker for an externally-originated event.
- * Replay-origin creates carry a `stateUpdatedAt` and must not advance it. A
- * non-decodable event id leaves the marker untouched, failing open. */
-async function advanceStateMarker(
-  store: EventStore,
-  ctx: ApplyEventContext,
-  event: Event,
-): Promise<void> {
-  if (ctx.stateUpdatedAt !== undefined) return;
-  if (!EXTERNAL_EVENT_TYPES.has(event.eventType)) return;
+/** Read the highest committed slot inside the caller's transaction. Returns
+ * null when the log's last id is not slot-numbered (a ULID-era run). */
+export async function lastCommittedSlot(store: EventStore): Promise<number | null> {
+  const entries = await store.list<Event>({ prefix: EVENT_KEY_PREFIX, limit: 1, reverse: true });
+  const last = entries.values().next().value;
+  if (last === undefined) return 0;
+  return eventIdToSlot(last.eventId);
+}
 
-  const underscore = event.eventId.lastIndexOf('_');
-  const rawUlid = underscore === -1 ? event.eventId : event.eventId.slice(underscore + 1);
-  const time = ulidToDate(rawUlid)?.getTime();
-  if (time === undefined) return;
-
-  const current = await store.get<number>(STATE_MARKER_KEY);
-  if (current === undefined || time > current) {
-    await store.put(STATE_MARKER_KEY, time);
-  }
+/** Full-log preload for run_started responses (events.list semantics with the
+ * whole log on one page). */
+async function preloadAllEvents(store: EventStore): Promise<EventPage> {
+  const entries = await store.list<Event>({ prefix: EVENT_KEY_PREFIX });
+  const events = Array.from(entries.values());
+  return { events, cursor: events.at(-1)?.eventId ?? null, hasMore: false };
 }
 
 /** Delete all hook entities for the run, returning the released tokens. */
@@ -250,26 +286,272 @@ async function releaseAllHooks(
   const hooks = await store.list<Hook>({ prefix: HOOK_KEY_PREFIX });
   const released: Array<{ hookId: string; token: string }> = [];
   for (const hook of hooks.values()) {
+    if (hook.tokenRetentionUntil && hook.tokenRetentionUntil.getTime() > Date.now()) continue;
     await store.delete(`${HOOK_KEY_PREFIX}${hook.hookId}`);
     released.push({ hookId: hook.hookId, token: hook.token });
   }
   return released;
 }
 
+/** Delete all wait entities for the run (terminal-run cleanup). */
+async function deleteAllWaits(store: EventStore): Promise<void> {
+  const waits = await store.list<Wait>({ prefix: WAIT_KEY_PREFIX });
+  for (const key of waits.keys()) {
+    await store.delete(key);
+  }
+}
+
+/** Validate a batch of attribute changes, converting the thrown
+ * AttributeValidationError into a structured outcome for the RPC boundary. */
+function validateAttributes(
+  changes: AttributeChange[],
+  context: { existingKeys?: Iterable<string>; allowReservedAttributes?: boolean },
+): ApplyEventFailure | null {
+  try {
+    validateAttributeChanges(changes, context);
+    return null;
+  } catch (error) {
+    return failure('ATTRIBUTE_INVALID', error instanceof Error ? error.message : String(error));
+  }
+}
+
+/** Attribute changes equivalent to seeding `attributes` at run creation. */
+function seedAttributeChanges(attributes: Record<string, string> | undefined): AttributeChange[] {
+  return Object.entries(attributes ?? {}).map(([key, value]) => ({ key, value }));
+}
+
+export async function putRun(store: EventStore, run: WorkflowRun) {
+  const revision = (await store.get<number>('runRevision')) ?? 0;
+  await store.put(RUN_KEY, run);
+  await store.put('runRevision', revision + 1);
+}
+
+export async function purgeRunData(
+  store: EventStore,
+  runId: string,
+  now: Date,
+): Promise<DeleteRunDataResult> {
+  const run = await store.get<WorkflowRun>(RUN_KEY);
+  if (!run) return { runId, outcome: 'not_found' };
+  if (!isTerminalWorkflowRunStatus(run.status))
+    return { runId, outcome: 'skipped', reason: 'run_not_terminal', status: run.status };
+  if (run.expiredAt && run.expiredAt <= now) return { runId, outcome: 'already_deleted' };
+  await deleteSnapshot(store);
+  await putRun(store, {
+    ...run,
+    input: undefined,
+    output: undefined,
+    error: undefined,
+    dynamicWorkflowCode: undefined,
+    executionContext: undefined,
+    startHook: undefined,
+    expiredAt: now,
+  });
+  // Page within the transaction so a large log does not fill the isolate heap.
+  for (const prefix of [EVENT_KEY_PREFIX, STEP_KEY_PREFIX, HOOK_KEY_PREFIX]) {
+    let startAfter: string | undefined;
+    for (;;) {
+      const page = await store.list<Event | Step | Hook>({ prefix, startAfter, limit: 32 });
+      for (const [key, value] of page) {
+        const scrubbed = { ...value };
+        for (const field of ['eventData', 'input', 'output', 'error', 'metadata'])
+          Reflect.deleteProperty(scrubbed, field);
+        await store.put(key, scrubbed);
+        startAfter = key;
+      }
+      if (page.size < 32) break;
+    }
+  }
+  return { runId, outcome: 'deleted' };
+}
+
 export async function applyEvent(
   store: EventStore,
   ctx: ApplyEventContext,
 ): Promise<ApplyEventOutcome> {
-  const { runId, data, now } = ctx;
-  const specVersion = data.specVersion ?? SPEC_VERSION_CURRENT;
+  const pending = await store.get<RatePending>('ratePending');
+  if (pending)
+    return { ok: false, code: 'RATE_PENDING', message: 'A rate reservation is pending', pending };
+  const lock = await store.get<{ token: string }>('transferLock');
+  if (lock)
+    return {
+      ok: false,
+      code: 'TRANSFER_BUSY',
+      blockedToken: lock.token,
+      message: 'Hook transfer pending',
+    };
+  if (ctx.data.eventType === 'hook_received') {
+    if (ctx.resumeId) {
+      const claim = await store.get<{ eventId: string; digest?: string }>('resume:' + ctx.resumeId);
+      if (claim) {
+        const event = await store.get<Event>(EVENT_KEY_PREFIX + claim.eventId);
+        if (!event) throw new Error('Missing committed hook resume event');
+        if (
+          event.correlationId !== ctx.data.correlationId ||
+          (claim.digest && ctx.resumePayloadDigest && claim.digest !== ctx.resumePayloadDigest)
+        )
+          return failure(
+            'ENTITY_CONFLICT',
+            'Resume identity already used for a different delivery',
+          );
+        return { ok: true, event, releasedHooks: [] };
+      }
+    }
+    const successor = await store.get<{ token: string; runId: string; hookId: string }>(
+      'redirect:' + ctx.data.correlationId,
+    );
+    if (successor)
+      return { ok: false, code: 'HOOK_REDIRECT', message: 'Hook was force claimed', successor };
+  }
+  const start = requestedStart(ctx);
+  let outcome: ApplyEventOutcome;
+  if (start) {
+    outcome = await admitCandidate(store, ctx, start, (request) =>
+      applyEventCore(store, { ...request, now: ctx.now }),
+    );
+  } else {
+    const candidate = await store.get<Candidate>('candidate');
+    if (candidate && !candidate.accepted) {
+      if (ctx.data.eventType === 'run_cancelled') {
+        await store.put('candidate', { ...candidate, cancelled: true });
+        return failure('START_CANCELLED', 'Candidate cancelled before admission');
+      }
+      if (ctx.data.eventType === 'run_created' || ctx.data.eventType === 'run_started')
+        return failure('START_REJECTED', 'Start candidate requires its token');
+    }
+    outcome = await applyEventCore(store, ctx);
+  }
+  if (!outcome.ok) return outcome;
+  for (const hook of outcome.releasedHooks) {
+    await store.put('release:' + hook.hookId, hook);
+  }
+  if (
+    outcome.run &&
+    isTerminalWorkflowRunStatus(outcome.run.status) &&
+    purgesUserDataOnFinish(outcome.run.attributes)
+  ) {
+    await purgeRunData(store, ctx.runId, ctx.now);
+    outcome.run = await store.get<WorkflowRun>(RUN_KEY);
+    if (outcome.event)
+      outcome.event = await store.get<Event>(EVENT_KEY_PREFIX + outcome.event.eventId);
+  }
+  return decorateWithEventPage(store, ctx, outcome);
+}
 
-  /** Build and validate the stored event BEFORE anything is persisted. */
+/**
+ * Attach the response event page, still inside the caller's transaction so
+ * every variant is computed against the exact log the write committed into.
+ * Priority mirrors world-local/world-redis: the sinceCursor delta wins (it is
+ * a strict superset of the skipped span and the only one that advances the
+ * caller's cursor), then a preload set by the core, then bump-and-report.
+ */
+async function decorateWithEventPage(
+  store: EventStore,
+  ctx: ApplyEventContext,
+  outcome: ApplyEventSuccess,
+): Promise<ApplyEventSuccess> {
+  if (typeof ctx.sinceCursor === 'string' && outcome.event) {
+    const page = await listByPrefix<Event>(
+      store,
+      EVENT_KEY_PREFIX,
+      { limit: 1000, cursor: ctx.sinceCursor, sortOrder: 'asc' },
+      (e) => e.eventId,
+    );
+    return {
+      ...outcome,
+      eventPage: { events: page.data, cursor: page.cursor, hasMore: page.hasMore },
+    };
+  }
+  if (outcome.eventPage !== undefined) return outcome;
+  if (ctx.eventCount === undefined || !outcome.event) return outcome;
+
+  // The report half of bump-and-report: the events occupying the slots
+  // between the one the writer asked for and the one its write landed on.
+  // `cursor` stays null: the report is a lower bound, not a read position.
+  // Deliberate divergence from world-local, which suppresses the report for
+  // eventCount 0: an empty snapshot still deserves the full span. Negatives clamp to 0.
+  const askedFor = Math.max(ctx.eventCount, FIRST_EVENT_SLOT - 1);
+  const committedSlot = eventIdToSlot(outcome.event.eventId);
+  if (committedSlot === null || committedSlot <= askedFor + 1) {
+    return outcome;
+  }
+  const span = committedSlot - askedFor - 1;
+  const entries = await store.list<Event>({
+    prefix: EVENT_KEY_PREFIX,
+    startAfter:
+      askedFor >= FIRST_EVENT_SLOT ? `${EVENT_KEY_PREFIX}${slotToEventId(askedFor)}` : undefined,
+    end: `${EVENT_KEY_PREFIX}${outcome.event.eventId}`,
+    limit: span,
+  });
+  const events = Array.from(entries.values());
+  return {
+    ...outcome,
+    eventPage: { events, cursor: null, hasMore: events.length < span },
+  };
+}
+
+async function applyEventCore(
+  store: EventStore,
+  ctx: ApplyEventContext,
+): Promise<ApplyEventOutcome> {
+  const { runId, data, now } = ctx;
+  if (
+    (data.eventType === 'run_created' || data.eventType === 'run_started') &&
+    data.eventData?.dynamicWorkflowCodeRef !== undefined
+  ) {
+    return failure('UNSUPPORTED_CODE_REF', 'This world requires inline dynamicWorkflowCode');
+  }
+  const storedRun = await store.get<WorkflowRun>(RUN_KEY);
+  if (
+    ctx.cancelIfActive &&
+    data.eventType === 'run_cancelled' &&
+    storedRun &&
+    isTerminalWorkflowRunStatus(storedRun.status)
+  )
+    return { ok: true, run: storedRun, releasedHooks: [] };
+  const specVersion =
+    storedRun?.specVersion ??
+    data.specVersion ??
+    mintedSpecVersion(process.env, { inBandFence: true, rateLimits: true });
+
+  // Slot base for this transaction. The DO serializes applyEvent calls and
+  // the storage transaction makes the read atomic with every append below,
+  // so `baseSlot + n` is the store-settled position of the nth append.
+  const baseSlot = await lastCommittedSlot(store);
+  if (baseSlot === null) {
+    return failure(
+      'LEGACY_RUN_NOT_SUPPORTED',
+      `Run "${runId}" has ULID-numbered events and cannot be replayed by this world; drain it on the 4.x build`,
+    );
+  }
+  const counter = (await store.get<number>('seqInBand')) ?? (baseSlot > 0 ? 1 : 0);
+  const bootstrap =
+    baseSlot === 0 && data.eventType === 'run_started' && data.eventData?.input !== undefined;
+  if (ctx.inBand && data.eventType !== 'run_created') {
+    if (!Number.isSafeInteger(ctx.expectedSeqInBand) || (ctx.expectedSeqInBand ?? -1) < 0)
+      return failure('FENCE_INVALID', 'Expected a nonnegative integer expectedSeqInBand');
+    if (ctx.expectedSeqInBand !== (bootstrap ? 1 : counter))
+      return failure('SUPERSEDED', 'Another orchestrator has written to this run');
+  }
+  if (
+    specVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR &&
+    data.eventType === 'wait_completed' &&
+    !ctx.inBand
+  )
+    return failure('WAIT_OUT_OF_BAND', 'Only the orchestrator can complete a wait');
+  let allocated = 0;
+  let inBandAllocated = 0;
+
+  /** Build and validate the stored event BEFORE anything is persisted. The
+   * slot is drawn at the append; guard failures return before any append, so
+   * the log stays dense. */
   const buildEvent = (record: Record<string, unknown>): Event => {
+    allocated += 1;
     const withMeta: Record<string, unknown> = {
       ...record,
       runId,
-      eventId: ctx.nextEventId(),
-      createdAt: now,
+      eventId: slotToEventId(baseSlot + allocated),
+      createdAt: ctx.inBand && ctx.occurredAt ? ctx.occurredAt : now,
       specVersion,
     };
     // eventData belongs on run_created only; run_started must not carry it.
@@ -281,22 +563,11 @@ export async function applyEvent(
 
   const putEvent = async (event: Event): Promise<void> => {
     await store.put(`${EVENT_KEY_PREFIX}${event.eventId}`, event);
-    await advanceStateMarker(store, ctx, event);
-  };
-
-  // Runs inside the caller's storage transaction, so the marker read and the
-  // event append are atomic. Strictly older snapshots are rejected; equal
-  // passes and absent fails open.
-  if (ctx.stateUpdatedAt !== undefined) {
-    const marker = await store.get<number>(STATE_MARKER_KEY);
-    if (marker !== undefined && ctx.stateUpdatedAt < marker) {
-      return failure(
-        'PRECONDITION_FAILED',
-        `Event creation for run "${runId}" is based on a stale snapshot ` +
-          `(stateUpdatedAt ${ctx.stateUpdatedAt} < ${marker})`,
-      );
+    if (ctx.inBand || event.eventType === 'run_created') {
+      inBandAllocated++;
+      await store.put('seqInBand', counter + inBandAllocated);
     }
-  }
+  };
 
   // ============================================================
   // VALIDATION: current run state (skipped for run_created and for
@@ -304,12 +575,13 @@ export async function applyEvent(
   // on running steps regardless of run state).
   // ============================================================
   let currentRun: WorkflowRun | undefined;
-  const skipRunValidation =
-    data.eventType === 'run_created' ||
-    data.eventType === 'step_completed' ||
-    data.eventType === 'step_retrying';
-  if (!skipRunValidation) {
-    currentRun = await store.get<WorkflowRun>(RUN_KEY);
+  if (data.eventType !== 'run_created') currentRun = storedRun;
+  if (
+    currentRun?.expiredAt &&
+    currentRun.expiredAt <= now &&
+    isTerminalWorkflowRunStatus(currentRun.status)
+  ) {
+    return failure('RUN_EXPIRED', `Run "${runId}" has been purged`);
   }
 
   // ============================================================
@@ -318,8 +590,20 @@ export async function applyEvent(
   // ============================================================
   let bootstrapped: ApplyEventSuccess['runCreated'];
   if (data.eventType === 'run_started' && !currentRun && data.eventData) {
-    const { deploymentId, workflowName, input, executionContext } = data.eventData;
+    const {
+      deploymentId,
+      workflowName,
+      input,
+      executionContext,
+      attributes,
+      allowReservedAttributes,
+      encryptionPublicKey,
+    } = data.eventData;
     if (deploymentId && workflowName && input !== undefined) {
+      const invalid = validateAttributes(seedAttributeChanges(attributes), {
+        allowReservedAttributes: allowReservedAttributes === true,
+      });
+      if (invalid) return invalid;
       const createdRun = WorkflowRunSchema.parse(
         compact({
           runId,
@@ -331,17 +615,33 @@ export async function applyEvent(
           status: 'pending',
           output: undefined,
           error: undefined,
+          attributes: attributes ?? {},
+          dynamicWorkflowCode: data.eventData.dynamicWorkflowCode,
+          startHook: data.eventData.startHook,
+          encryptionPublicKey,
           startedAt: undefined,
           completedAt: undefined,
           createdAt: now,
           updatedAt: now,
         }),
       );
+      // Synthetic run_created event: it takes the earlier slot, so it
+      // replays first.
       const runCreatedEvent = buildEvent({
         eventType: 'run_created',
-        eventData: { deploymentId, workflowName, input, executionContext },
+        eventData: {
+          deploymentId,
+          workflowName,
+          input,
+          executionContext,
+          attributes,
+          allowReservedAttributes,
+          dynamicWorkflowCode: data.eventData.dynamicWorkflowCode,
+          startHook: data.eventData.startHook,
+          encryptionPublicKey,
+        },
       });
-      await store.put(RUN_KEY, createdRun);
+      await putRun(store, createdRun);
       await putEvent(runCreatedEvent);
       currentRun = createdRun;
       bootstrapped = { workflowName, createdAt: now };
@@ -352,10 +652,10 @@ export async function applyEvent(
   // VERSION COMPATIBILITY
   // ============================================================
   if (currentRun) {
-    if (requiresNewerWorld(currentRun.specVersion)) {
+    if ((currentRun.specVersion ?? 0) > SPEC_VERSION_RATE_LIMITS) {
       return failure(
         'RUN_NOT_SUPPORTED',
-        `Run "${runId}" requires a newer world (run specVersion ${currentRun.specVersion}, world ${SPEC_VERSION_CURRENT})`,
+        `Run "${runId}" requires a newer world (run specVersion ${currentRun.specVersion}, world ${SPEC_VERSION_RATE_LIMITS})`,
         { runSpecVersion: currentRun.specVersion },
       );
     }
@@ -366,6 +666,12 @@ export async function applyEvent(
       );
     }
   }
+
+  // Lazy step start: a step_started carrying step-creation data (stepName +
+  // input) may arrive with no prior step_created and creates the step on the
+  // fly, mirroring the resilient run_started path.
+  const createsChildEntity = isChildEntityCreationEvent(data);
+  const lazyStepStart = createsChildEntity && data.eventType === 'step_started';
 
   // ============================================================
   // GUARDS: terminal run state
@@ -378,7 +684,7 @@ export async function applyEvent(
       await putEvent(event);
       return { ok: true, event, run: currentRun, releasedHooks: [] };
     }
-    if (data.eventType === 'run_started') {
+    if (data.eventType === 'run_started' || data.eventType === 'step_started') {
       return failure(
         'RUN_EXPIRED',
         `Workflow run "${runId}" is already in terminal state "${currentRun.status}"`,
@@ -394,14 +700,16 @@ export async function applyEvent(
         `Cannot transition run from terminal state "${currentRun.status}"`,
       );
     }
-    if (
-      data.eventType === 'step_created' ||
-      data.eventType === 'hook_created' ||
-      data.eventType === 'wait_created'
-    ) {
+    if (createsChildEntity) {
       return failure(
         'ENTITY_CONFLICT',
         `Cannot create new entities on run in terminal state "${currentRun.status}"`,
+      );
+    }
+    if (data.eventType === 'attr_set') {
+      return failure(
+        'ENTITY_CONFLICT',
+        `Cannot set attributes on run in terminal state "${currentRun.status}"`,
       );
     }
   }
@@ -417,25 +725,33 @@ export async function applyEvent(
     data.eventType === 'step_retrying'
   ) {
     validatedStep = await store.get<Step>(`${STEP_KEY_PREFIX}${data.correlationId}`);
-    if (!validatedStep) {
+    if (!validatedStep && !lazyStepStart) {
       return failure('STEP_NOT_FOUND', `Step "${data.correlationId}" not found`);
     }
-    if (isTerminalStepStatus(validatedStep.status)) {
-      return failure(
-        'ENTITY_CONFLICT',
-        `Cannot modify step in terminal state "${validatedStep.status}"`,
-      );
+    // Lazy start exactly-once gate: a lazy step_started always CREATES the
+    // step. An existing step means a concurrent handler won the create;
+    // EntityConflictError maps to `skipped` in the runtime's executeStep.
+    if (lazyStepStart && validatedStep) {
+      return failure('ENTITY_CONFLICT', `Step "${data.correlationId}" already created`);
     }
-    // On terminal runs, only in-flight steps may still record progress.
-    if (
-      currentRun &&
-      isTerminalWorkflowRunStatus(currentRun.status) &&
-      validatedStep.status !== 'running'
-    ) {
-      return failure(
-        'RUN_EXPIRED',
-        `Cannot modify non-running step on run in terminal state "${currentRun.status}"`,
-      );
+    if (validatedStep) {
+      if (isTerminalStepStatus(validatedStep.status)) {
+        return failure(
+          'ENTITY_CONFLICT',
+          `Cannot modify step in terminal state "${validatedStep.status}"`,
+        );
+      }
+      // On terminal runs, only in-flight steps may still record progress.
+      if (
+        currentRun &&
+        isTerminalWorkflowRunStatus(currentRun.status) &&
+        validatedStep.status !== 'running'
+      ) {
+        return failure(
+          'RUN_EXPIRED',
+          `Cannot modify non-running step on run in terminal state "${currentRun.status}"`,
+        );
+      }
     }
   }
 
@@ -450,18 +766,33 @@ export async function applyEvent(
     if (!existingHook) {
       return failure('HOOK_NOT_FOUND', `Hook "${data.correlationId}" not found`);
     }
+    if (
+      data.eventType === 'hook_received' &&
+      currentRun &&
+      isTerminalWorkflowRunStatus(currentRun.status)
+    )
+      return failure('RUN_EXPIRED', 'Cannot resume a terminal run');
   }
 
   // Non-run_created events require the run to exist (after the resilient
   // start bootstrap had its chance). step_completed / step_retrying skip the
   // run read entirely; their step guard above already proves the run exists.
-  if (!skipRunValidation && data.eventType !== 'run_started' && !currentRun) {
+  if (data.eventType !== 'run_created' && data.eventType !== 'run_started' && !currentRun) {
     return failure('RUN_NOT_FOUND', `Workflow run "${runId}" not found`);
   }
 
   // ============================================================
   // EVENT + ENTITY WRITES (single transaction)
   // ============================================================
+  if (isRateEventType(data.eventType)) {
+    const decision =
+      ctx.rateDecision ?? (await prepareRate(store, ctx, currentRun, baseSlot + 1, now));
+    if ('ok' in decision) return decision;
+    const event = buildEvent({ ...data, ...decision });
+    await putEvent(event);
+    return { ok: true, event, releasedHooks: [] };
+  }
+
   switch (data.eventType) {
     case 'run_created': {
       const existing = await store.get<WorkflowRun>(RUN_KEY);
@@ -472,6 +803,10 @@ export async function applyEvent(
         // exists"), and every world now shares this contract.
         return failure('ENTITY_CONFLICT', `Workflow run "${runId}" already exists`);
       }
+      const invalid = validateAttributes(seedAttributeChanges(data.eventData.attributes), {
+        allowReservedAttributes: data.eventData.allowReservedAttributes === true,
+      });
+      if (invalid) return invalid;
       const run = WorkflowRunSchema.parse(
         compact({
           runId,
@@ -483,6 +818,10 @@ export async function applyEvent(
           status: 'pending',
           output: undefined,
           error: undefined,
+          attributes: data.eventData.attributes ?? {},
+          dynamicWorkflowCode: data.eventData.dynamicWorkflowCode,
+          startHook: data.eventData.startHook,
+          encryptionPublicKey: data.eventData.encryptionPublicKey,
           startedAt: undefined,
           completedAt: undefined,
           createdAt: now,
@@ -490,7 +829,7 @@ export async function applyEvent(
         }),
       );
       const event = buildEvent({ ...data });
-      await store.put(RUN_KEY, run);
+      await putRun(store, run);
       await putEvent(event);
       return {
         ok: true,
@@ -508,7 +847,12 @@ export async function applyEvent(
       // Idempotent for concurrent invocations / queue redeliveries: if the
       // run is already running this is a replay: no duplicate event.
       if (currentRun.status === 'running') {
-        return { ok: true, run: currentRun, releasedHooks: [] };
+        return {
+          ok: true,
+          run: currentRun,
+          releasedHooks: [],
+          ...(ctx.skipPreload ? {} : { eventPage: await preloadAllEvents(store) }),
+        };
       }
       const run = WorkflowRunSchema.parse(
         compact({
@@ -522,22 +866,16 @@ export async function applyEvent(
         }),
       );
       const event = buildEvent({ ...data });
-      await store.put(RUN_KEY, run);
+      await putRun(store, run);
       await putEvent(event);
-      // Preload all events so the runtime can skip the initial events.list.
-      const allEvents = await listByPrefix<Event>(
-        store,
-        EVENT_KEY_PREFIX,
-        { limit: 1000, sortOrder: 'asc' },
-        (e) => e.eventId,
-      );
       return {
         ok: true,
         event,
         run,
         releasedHooks: [],
         runCreated: bootstrapped,
-        events: allEvents.data,
+        // Preload the log so the runtime can skip the initial events.list.
+        ...(ctx.skipPreload ? {} : { eventPage: await preloadAllEvents(store) }),
       };
     }
 
@@ -556,9 +894,10 @@ export async function applyEvent(
         }),
       );
       const event = buildEvent({ ...data });
-      await store.put(RUN_KEY, run);
+      await putRun(store, run);
       await putEvent(event);
       const releasedHooks = await releaseAllHooks(store);
+      await deleteAllWaits(store);
       return { ok: true, event, run, releasedHooks };
     }
 
@@ -566,22 +905,23 @@ export async function applyEvent(
       if (!currentRun) {
         return failure('RUN_NOT_FOUND', `Workflow run "${runId}" not found`);
       }
+      // The serialized error payload is stored verbatim.
       const run = WorkflowRunSchema.parse(
         compact({
           ...currentRun,
           status: 'failed',
           output: undefined,
-          error: toStructuredError(data.eventData.error, {
-            code: data.eventData.errorCode ?? readStringProp(data.eventData.error, 'code'),
-          }),
+          error: data.eventData.error,
+          errorCode: data.eventData.errorCode,
           completedAt: now,
           updatedAt: now,
         }),
       );
       const event = buildEvent({ ...data });
-      await store.put(RUN_KEY, run);
+      await putRun(store, run);
       await putEvent(event);
       const releasedHooks = await releaseAllHooks(store);
+      await deleteAllWaits(store);
       return { ok: true, event, run, releasedHooks };
     }
 
@@ -600,10 +940,51 @@ export async function applyEvent(
         }),
       );
       const event = buildEvent({ ...data });
-      await store.put(RUN_KEY, run);
+      await putRun(store, run);
       await putEvent(event);
       const releasedHooks = await releaseAllHooks(store);
+      await deleteAllWaits(store);
       return { ok: true, event, run, releasedHooks };
+    }
+
+    case 'attr_set': {
+      try {
+        validateAttributeEventDataSize(data.eventData);
+      } catch (error) {
+        return failure('ATTRIBUTE_INVALID', error instanceof Error ? error.message : String(error));
+      }
+      if (!currentRun) {
+        return failure('RUN_NOT_FOUND', `Workflow run "${runId}" not found`);
+      }
+      const invalid = validateAttributes(data.eventData.changes, {
+        existingKeys: Object.keys(currentRun.attributes ?? {}),
+        allowReservedAttributes: data.eventData.allowReservedAttributes === true,
+      });
+      if (invalid) return invalid;
+      // Claim only after validation: a validation failure must leave the
+      // correlationId unclaimed so a retry is not misreported as a dup.
+      if (data.correlationId && data.eventData.writer.type === 'workflow') {
+        const claimKey = `${ATTR_EVENT_MARKER_PREFIX}${data.correlationId}`;
+        const claimed = await store.get<string>(claimKey);
+        if (claimed !== undefined) {
+          return failure(
+            'ENTITY_CONFLICT',
+            `Attribute event "${data.correlationId}" already exists`,
+          );
+        }
+        await store.put(claimKey, '1');
+      }
+      const run = WorkflowRunSchema.parse(
+        compact({
+          ...currentRun,
+          attributes: applyAttributeChanges(currentRun.attributes ?? {}, data.eventData.changes),
+          updatedAt: now,
+        }),
+      );
+      const event = buildEvent({ ...data });
+      await putRun(store, run);
+      await putEvent(event);
+      return { ok: true, event, run, releasedHooks: [] };
     }
 
     case 'step_created': {
@@ -639,7 +1020,44 @@ export async function applyEvent(
     }
 
     case 'step_started': {
-      const step = validatedStep;
+      const stepKey = `${STEP_KEY_PREFIX}${data.correlationId}`;
+      let step = validatedStep;
+      let stepCreatedLazily = false;
+      if (!step && lazyStepStart && data.eventData) {
+        // Lazy path: create the step plus a synthetic step_created event at
+        // the prior slot, then transition it below.
+        const { stepName, input } = data.eventData;
+        if (typeof stepName !== 'string' || input === undefined) {
+          return failure('STEP_NOT_FOUND', `Step "${data.correlationId}" not found`);
+        }
+        step = StepSchema.parse(
+          compact({
+            runId,
+            stepId: data.correlationId,
+            stepName,
+            status: 'pending',
+            input,
+            attempt: 0,
+            createdAt: now,
+            updatedAt: now,
+            specVersion,
+          }),
+        );
+        if (specVersion < SPEC_VERSION_SINGLE_ORCHESTRATOR || !data.eventData.inline) {
+          const stepCreatedEvent = buildEvent({
+            eventType: 'step_created',
+            correlationId: data.correlationId,
+            eventData: {
+              stepName,
+              input,
+              workflowName: data.eventData.workflowName,
+              inline: data.eventData.inline,
+            },
+          });
+          await putEvent(stepCreatedEvent);
+        }
+        stepCreatedLazily = true;
+      }
       if (!step) {
         return failure('STEP_NOT_FOUND', `Step "${data.correlationId}" not found`);
       }
@@ -663,10 +1081,22 @@ export async function applyEvent(
           updatedAt: now,
         }),
       );
-      const event = buildEvent({ ...data });
-      await store.put(`${STEP_KEY_PREFIX}${data.correlationId}`, updated);
+      const event = buildEvent({
+        ...data,
+        eventData:
+          specVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR && data.eventData?.inline
+            ? data.eventData
+            : data.eventData && { ...data.eventData, input: undefined },
+      });
+      await store.put(stepKey, updated);
       await putEvent(event);
-      return { ok: true, event, step: updated, releasedHooks: [] };
+      return {
+        ok: true,
+        event,
+        step: updated,
+        releasedHooks: [],
+        ...(stepCreatedLazily ? { stepCreated: true as const } : {}),
+      };
     }
 
     case 'step_completed': {
@@ -698,7 +1128,7 @@ export async function applyEvent(
         compact({
           ...step,
           status: 'failed',
-          error: toStructuredError(data.eventData.error, { stack: data.eventData.stack }),
+          error: data.eventData.error,
           completedAt: now,
           updatedAt: now,
         }),
@@ -718,8 +1148,8 @@ export async function applyEvent(
         compact({
           ...step,
           status: 'pending',
-          error: toStructuredError(data.eventData.error, { stack: data.eventData.stack }),
-          retryAfter: data.eventData.retryAfter ? new Date(data.eventData.retryAfter) : undefined,
+          error: data.eventData.error,
+          retryAfter: data.eventData.retryAfter,
           updatedAt: now,
         }),
       );
@@ -730,6 +1160,8 @@ export async function applyEvent(
     }
 
     case 'hook_created': {
+      if (isStartHookId(runId, data.correlationId))
+        return failure('FENCE_INVALID', 'Reserved start hook id');
       const hookId = data.correlationId;
       const token = data.eventData.token;
       const holder = ctx.tokenHolder ?? null;
@@ -744,7 +1176,11 @@ export async function applyEvent(
         const event = buildEvent({
           eventType: 'hook_conflict',
           correlationId: hookId,
-          eventData: { token, conflictingRunId: holder.runId },
+          eventData: {
+            token,
+            conflictingRunId: holder.runId,
+            forceRefusedReason: ctx.forceRefusedReason,
+          },
         });
         await putEvent(event);
         return { ok: true, event, releasedHooks: [] };
@@ -768,16 +1204,31 @@ export async function applyEvent(
           runId,
           hookId,
           token,
+          claimedFrom: ctx.claimedFrom,
           metadata: data.eventData.metadata,
+          tokenRetentionUntil: data.eventData.tokenRetentionUntil,
           ownerId: '',
           projectId: '',
           environment: '',
           createdAt: now,
           specVersion,
-          isWebhook: data.eventData.isWebhook ?? false,
+          resumeContext: currentRun && {
+            deploymentId: currentRun.deploymentId,
+            workflowName: currentRun.workflowName,
+            runSpecVersion: currentRun.specVersion,
+            encryptionPublicKey: currentRun.encryptionPublicKey,
+            nodeVersion: currentRun.executionContext?.nodeVersion,
+            workflowCoreVersion: currentRun.executionContext?.workflowCoreVersion,
+            traceCarrier: currentRun.executionContext?.traceCarrier,
+          },
+          isWebhook: data.eventData.isWebhook,
+          isSystem: data.eventData.isSystem,
         }),
       );
-      const event = buildEvent({ ...data });
+      const event = buildEvent({
+        ...data,
+        eventData: { ...data.eventData, forceClaimedFrom: ctx.claimedFrom },
+      });
       await store.put(hookKey, hook);
       await store.put(markerKey, event.eventId);
       await putEvent(event);
@@ -803,24 +1254,117 @@ export async function applyEvent(
 
     case 'wait_created': {
       const waitKey = `${WAIT_KEY_PREFIX}${data.correlationId}`;
-      const existing = await store.get<{ eventId: string }>(waitKey);
+      const existing = await store.get<Wait>(waitKey);
       if (existing) {
         // Core catches EntityConflictError for exactly this replay case
         // ("Wait already exists, continuing").
         return failure('ENTITY_CONFLICT', `Wait "${data.correlationId}" already exists`);
       }
+      const wait = WaitSchema.parse(
+        compact({
+          waitId: `${runId}-${data.correlationId}`,
+          runId,
+          status: 'waiting',
+          resumeAt: data.eventData.resumeAt,
+          completedAt: undefined,
+          createdAt: now,
+          updatedAt: now,
+          specVersion,
+        }),
+      );
       const event = buildEvent({ ...data });
-      await store.put(waitKey, { eventId: event.eventId });
+      await store.put(waitKey, wait);
       await putEvent(event);
+      return { ok: true, event, wait, releasedHooks: [] };
+    }
+
+    case 'wait_completed': {
+      const waitKey = `${WAIT_KEY_PREFIX}${data.correlationId}`;
+      const existing = await store.get<Wait>(waitKey);
+      if (
+        !existing &&
+        specVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR &&
+        currentRun &&
+        isTerminalWorkflowRunStatus(currentRun.status)
+      ) {
+        let startAfter: string | undefined;
+        let created = false;
+        for (;;) {
+          const page = await store.list<Event>({ prefix: EVENT_KEY_PREFIX, startAfter, limit: 64 });
+          for (const [key, prior] of page) {
+            startAfter = key;
+            if (prior.correlationId !== data.correlationId) continue;
+            if (prior.eventType === 'wait_completed')
+              return failure('ENTITY_CONFLICT', 'Wait already completed');
+            if (prior.eventType === 'wait_created') created = true;
+          }
+          if (page.size < 64) break;
+        }
+        if (created) {
+          const event = buildEvent({ ...data });
+          await putEvent(event);
+          return { ok: true, event, releasedHooks: [] };
+        }
+      }
+      if (!existing) {
+        return failure('WAIT_NOT_FOUND', `Wait "${data.correlationId}" not found`);
+      }
+      if (existing.status === 'completed') {
+        return failure('ENTITY_CONFLICT', `Wait "${data.correlationId}" already completed`);
+      }
+      const wait = WaitSchema.parse(
+        compact({
+          ...existing,
+          status: 'completed',
+          completedAt: now,
+          updatedAt: now,
+        }),
+      );
+      const event = buildEvent({ ...data });
+      await store.put(waitKey, wait);
+      await putEvent(event);
+      return { ok: true, event, wait, releasedHooks: [] };
+    }
+
+    case 'hook_received': {
+      const event = buildEvent({ ...data, resumeId: ctx.resumeId });
+      await putEvent(event);
+      if (ctx.resumeId)
+        await store.put('resume:' + ctx.resumeId, {
+          eventId: event.eventId,
+          digest: ctx.resumePayloadDigest,
+        });
       return { ok: true, event, releasedHooks: [] };
     }
 
-    // hook_received, hook_conflict, wait_completed are event-only at the
-    // storage level for this world.
+    // hook_conflict has no entity projection.
     default: {
       const event = buildEvent({ ...data });
       await putEvent(event);
       return { ok: true, event, releasedHooks: [] };
     }
   }
+}
+
+export async function finishRate(
+  store: EventStore,
+  pending: RatePending,
+  result: RateResult | null,
+): Promise<ApplyEventOutcome> {
+  const current = await store.get<RatePending>('ratePending');
+  if (!current || current.slot !== pending.slot) {
+    const event = await store.get<Event>(EVENT_KEY_PREFIX + slotToEventId(pending.slot));
+    if (!event) throw new Error('Missing committed rate event');
+    return decorateWithEventPage(
+      store,
+      { ...pending.request, now: pending.now },
+      { ok: true, event, releasedHooks: [] },
+    );
+  }
+  if (!result) throw new Error('Missing reservation decision');
+  const ctx = { ...current.request, now: current.now, rateDecision: result };
+  const outcome = await applyEventCore(store, ctx);
+  if (!outcome.ok) throw new Error('Reserved rate write refused: ' + outcome.message);
+  await store.delete('ratePending');
+  return decorateWithEventPage(store, ctx, outcome);
 }

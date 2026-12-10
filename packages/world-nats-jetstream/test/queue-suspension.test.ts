@@ -37,7 +37,7 @@ describe('Queue suspensions vs failed deliveries (NATS JetStream integration)', 
   let queueCounter = 0;
 
   beforeAll(async () => {
-    container = await new GenericContainer('nats:2.10-alpine')
+    container = await new GenericContainer('nats:2.15-alpine')
       .withExposedPorts(4222)
       .withCommand(['-js'])
       .start();
@@ -84,7 +84,7 @@ describe('Queue suspensions vs failed deliveries (NATS JetStream integration)', 
   /** Each test needs its own queue id so deliveries never interleave. */
   function nextQueueName(): ValidQueueName {
     queueCounter += 1;
-    return ValidQueueName.parse(`__wkf_step_susp-${queueCounter}`);
+    return ValidQueueName.parse(`__wkf_workflow_susp-${queueCounter}`);
   }
 
   async function waitForDeliveries(count: number) {

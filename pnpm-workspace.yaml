@@ -2,29 +2,30 @@ packages:
   - packages/*
 
 catalog:
-  '@testcontainers/mysql': ^12.1.0
-  '@testcontainers/postgresql': ^12.1.0
-  '@testcontainers/redis': ^12.1.0
-  '@types/node': ^24.13.3
-  '@workflow/core': 4.8.5
-  '@workflow/errors': 4.2.1
-  '@workflow/utils': 4.1.4
-  '@workflow/world': 4.5.0
-  '@workflow/world-testing': 4.1.20
-  cbor-x: ^1.6.0
-  drizzle-kit: ^0.31.10
-  drizzle-orm: ^0.45.2
-  ioredis: ^6.0.0
-  mysql2: ^3.14.1
-  postgres: ^3.4.9
-  testcontainers: 12.1.0
-  tsdown: ^0.22.14
+  '@testcontainers/mysql': ^12.2.2
+  '@testcontainers/postgresql': ^12.2.2
+  '@testcontainers/redis': ^12.2.2
+  '@types/node': ^24.19.4
+  '@workflow/cli': 5.4.1
+  '@workflow/core': 5.9.2
+  '@workflow/errors': 5.2.4
+  '@workflow/utils': 5.2.1
+  '@workflow/world': 5.4.4
+  '@workflow/world-testing': 5.1.11
+  cbor-x: ^1.6.9
+  drizzle-kit: ^0.31.11
+  drizzle-orm: ^0.45.4
+  ioredis: ^6.1.1
+  mysql2: ^3.26.1
+  postgres: ^4.3.0
+  testcontainers: 12.2.2
+  tsdown: ^0.23.9
   typescript: 7.0.2
   ulid: ^3.0.2
-  vitest: ^4.1.11
+  vitest: ^5.1.2
+  workflow: 5.9.2
 
-# pnpm v11: Allow build scripts for required native dependencies
-# See: https://pnpm.io/11.x/migration#build-scripts-blocking
+# Allow build scripts for required native dependencies
 # All packages listed here are transitively required by test/runtime dependencies
 allowBuilds:
   # Binary serialization (CBOR) - used by world-azure, world-mysql*, world-postgres-redis
@@ -37,7 +38,6 @@ allowBuilds:
 
   # Testing infrastructure dependencies
   'ssh2': true # Testcontainers Docker communication
-  '@nestjs/core': true # Used by testcontainers
   'protobufjs': true # Protocol buffers (gRPC/Azure/GCP SDKs)
   'sharp': true # Image processing (transitive from GCP/Azure SDKs)
   'cpu-features': true # CPU detection (required by sharp)
@@ -45,86 +45,33 @@ allowBuilds:
   # Cloudflare Workers runtime - world-cloudflare tests
   'workerd': true
 
-pnpm:
-  overrides:
-    zod: 4.3.6
+overrides:
+  zod: 4.6.7
 
 savePrefix: ''
 
 minimumReleaseAgeExclude:
-  - '@cloudflare/vitest-pool-workers@0.19.1'
-  - miniflare@4.20260730.0
-  - wrangler@4.116.0
-  - '@cloudflare/workers-types@5.20260818.1'
-  - '@oxfmt/binding-android-arm-eabi@0.64.0'
-  - '@oxfmt/binding-android-arm64@0.64.0'
-  - '@oxfmt/binding-darwin-arm64@0.64.0'
-  - '@oxfmt/binding-darwin-x64@0.64.0'
-  - '@oxfmt/binding-freebsd-x64@0.64.0'
-  - '@oxfmt/binding-linux-arm-gnueabihf@0.64.0'
-  - '@oxfmt/binding-linux-arm-musleabihf@0.64.0'
-  - '@oxfmt/binding-linux-arm64-gnu@0.64.0'
-  - '@oxfmt/binding-linux-arm64-musl@0.64.0'
-  - '@oxfmt/binding-linux-ppc64-gnu@0.64.0'
-  - '@oxfmt/binding-linux-riscv64-gnu@0.64.0'
-  - '@oxfmt/binding-linux-riscv64-musl@0.64.0'
-  - '@oxfmt/binding-linux-s390x-gnu@0.64.0'
-  - '@oxfmt/binding-linux-x64-gnu@0.64.0'
-  - '@oxfmt/binding-linux-x64-musl@0.64.0'
-  - '@oxfmt/binding-openharmony-arm64@0.64.0'
-  - '@oxfmt/binding-win32-arm64-msvc@0.64.0'
-  - '@oxfmt/binding-win32-ia32-msvc@0.64.0'
-  - '@oxfmt/binding-win32-x64-msvc@0.64.0'
-  - '@oxlint/binding-android-arm-eabi@1.79.0'
-  - '@oxlint/binding-android-arm64@1.79.0'
-  - '@oxlint/binding-darwin-arm64@1.79.0'
-  - '@oxlint/binding-darwin-x64@1.79.0'
-  - '@oxlint/binding-freebsd-x64@1.79.0'
-  - '@oxlint/binding-linux-arm-gnueabihf@1.79.0'
-  - '@oxlint/binding-linux-arm-musleabihf@1.79.0'
-  - '@oxlint/binding-linux-arm64-gnu@1.79.0'
-  - '@oxlint/binding-linux-arm64-musl@1.79.0'
-  - '@oxlint/binding-linux-ppc64-gnu@1.79.0'
-  - '@oxlint/binding-linux-riscv64-gnu@1.79.0'
-  - '@oxlint/binding-linux-riscv64-musl@1.79.0'
-  - '@oxlint/binding-linux-s390x-gnu@1.79.0'
-  - '@oxlint/binding-linux-x64-gnu@1.79.0'
-  - '@oxlint/binding-linux-x64-musl@1.79.0'
-  - '@oxlint/binding-openharmony-arm64@1.79.0'
-  - '@oxlint/binding-win32-arm64-msvc@1.79.0'
-  - '@oxlint/binding-win32-ia32-msvc@1.79.0'
-  - '@oxlint/binding-win32-x64-msvc@1.79.0'
-  - '@turbo/darwin-64@2.10.11'
-  - '@turbo/darwin-arm64@2.10.11'
-  - '@turbo/linux-64@2.10.11'
-  - '@turbo/linux-arm64@2.10.11'
-  - '@turbo/windows-64@2.10.11'
-  - '@turbo/windows-arm64@2.10.11'
-  - '@vitest/expect@4.1.11'
-  - '@vitest/mocker@4.1.11'
-  - '@vitest/pretty-format@4.1.11'
-  - '@vitest/runner@4.1.11'
-  - '@vitest/snapshot@4.1.11'
-  - '@vitest/spy@4.1.11'
-  - '@vitest/utils@4.1.11'
-  - oxfmt@0.64.0
-  - oxlint@1.79.0
-  - turbo@2.10.11
-  - vitest@4.1.11
-  - '@workflow/astro@4.0.20'
-  - '@workflow/builders@4.1.10'
-  - '@workflow/cli@4.3.9'
-  - '@workflow/core@4.8.5'
-  - '@workflow/nest@4.0.21'
-  - '@workflow/next@4.1.9'
-  - '@workflow/nitro@4.1.11'
-  - '@workflow/nuxt@4.0.21'
-  - '@workflow/rollup@4.0.20'
-  - '@workflow/sveltekit@4.0.20'
-  - '@workflow/vite@4.0.20'
-  - '@workflow/web@4.1.21'
-  - '@workflow/world-local@4.4.0'
-  - '@workflow/world-testing@4.1.20'
-  - '@workflow/world-vercel@4.7.1'
-  - '@workflow/world@4.5.0'
-  - workflow@4.8.5
+  - '@cloudflare/vitest-plugin@1.11.1'
+  - miniflare@5.20261207.1
+  - postgres@4.3.0
+  - wrangler@4.172.1
+  # workflow 5 stable line (young releases, tracked deliberately)
+  - '@workflow/astro@5.0.20'
+  - '@workflow/builders@5.1.11'
+  - '@workflow/cli@5.4.1'
+  - '@workflow/core@5.9.2'
+  - '@workflow/errors@5.2.4'
+  - '@workflow/nest@5.2.2'
+  - '@workflow/next@5.1.11'
+  - '@workflow/nitro@5.0.20'
+  - '@workflow/nuxt@5.0.20'
+  - '@workflow/rollup@5.0.20'
+  - '@workflow/sveltekit@5.0.20'
+  - '@workflow/utils@5.2.1'
+  - '@workflow/vite@5.0.20'
+  - '@workflow/web@5.6.2'
+  - '@workflow/world-local@5.6.4'
+  - '@workflow/world-testing@5.1.11'
+  - '@workflow/world-vercel@5.9.2'
+  - '@workflow/world@5.4.4'
+  - workflow@5.9.2

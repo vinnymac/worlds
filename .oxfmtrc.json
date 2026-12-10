@@ -8,7 +8,6 @@
     "**/.turbo",
     "**/.changeset",
     "**/coverage",
-    "**/CHANGELOG.md",
-    ".pi"
+    "**/CHANGELOG.md"
   ]
 }

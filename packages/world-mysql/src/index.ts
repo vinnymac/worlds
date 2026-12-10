@@ -1,10 +1,11 @@
+import { capabilities } from './capabilities.js';
 import mysql from 'mysql2/promise';
 import type { World } from '@workflow/world';
-import { reenqueueActiveRuns, SPEC_VERSION_CURRENT } from '@workflow/world';
+import { mintedSpecVersion, reenqueueActiveRuns, SPEC_VERSION_RATE_LIMITS } from '@workflow/world';
 import { drizzle } from 'drizzle-orm/mysql2';
 import { createQueue, type MysqlQueueConfig } from './queue.js';
 import * as schema from './schema.js';
-import { createStorage } from './storage.js';
+import { createStorage, startPurgeBackstop } from './storage.js';
 import { createStreamer } from './streamer.js';
 
 export interface MysqlWorldConfig {
@@ -44,6 +45,11 @@ export function createMysqlWorld(
 ): World & { start(): Promise<void>; stop(): void; close(): Promise<void> } {
   const { databaseUrl, queue: queueConfig = {}, connectionLimit = 25, maxEventsPerRun } = config;
 
+  const requestedSpec = Number(process.env.WORKFLOW_SPEC_VERSION);
+  if (Number.isInteger(requestedSpec) && requestedSpec > SPEC_VERSION_RATE_LIMITS) {
+    throw new Error(`MySQL World cannot mint Workflow spec ${requestedSpec}`);
+  }
+
   // Create MySQL connection pool
   const pool = mysql.createPool({
     uri: databaseUrl,
@@ -57,23 +63,29 @@ export function createMysqlWorld(
   const queue = createQueue(db, queueConfig);
   const streamer = createStreamer(db);
 
+  let stopPurgeBackstop: (() => Promise<void>) | undefined;
+
   return {
-    // Declaring SPEC_VERSION_CURRENT enables the resilient-start path:
-    // runs are created at the current spec version and queue messages carry
-    // runInput, which requires the binary-safe tagged-JSON queue transport.
-    specVersion: SPEC_VERSION_CURRENT,
+    specVersion: mintedSpecVersion(process.env, capabilities),
+    capabilities,
     ...storage,
     ...queue,
     ...streamer,
     async start() {
       await queue.start();
+      stopPurgeBackstop ??= startPurgeBackstop(db);
       await reenqueueActiveRuns(storage.runs, queue.queue, 'world-mysql');
     },
     stop() {
       queue.stop();
+      const stop = stopPurgeBackstop;
+      stopPurgeBackstop = undefined;
+      void stop?.();
     },
     async close() {
-      queue.stop();
+      await queue.close();
+      await stopPurgeBackstop?.();
+      stopPurgeBackstop = undefined;
       await pool.end();
     },
   };

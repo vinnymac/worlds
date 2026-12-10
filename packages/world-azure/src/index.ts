@@ -3,8 +3,8 @@ import { CosmosClient as CosmosClientClass } from '@azure/cosmos';
 import type { ServiceBusClient } from '@azure/service-bus';
 import { ServiceBusClient as ServiceBusClientClass } from '@azure/service-bus';
 import type { World } from '@workflow/world';
-import { SPEC_VERSION_CURRENT } from '@workflow/world';
 import { createQueue } from './queue.js';
+import { resolveMintedSpecVersion } from './spec-version.js';
 import { createStorage } from './storage.js';
 import { createStreamer } from './streamer.js';
 import https from 'https';
@@ -17,9 +17,16 @@ export interface AzureWorldConfig {
   /** Service Bus queue name. Defaults to 'workflow-queue' */
   queueName?: string;
   deploymentId?: string;
+  /** Shared Service Bus delivery key (32-byte base64url). Required with a
+   * Service Bus client; defaults to `WORKFLOW_QUEUE_AUTH_KEY`. */
+  queueAuthKey?: string;
   /** Per-run event ceiling reported on `run_started`
    * (`EventResult.maxEvents`). Defaults to `WORKFLOW_MAX_EVENTS`, then 25,000. */
   maxEventsPerRun?: number;
+  /** Namespace for rate limit keys, so worlds sharing a database keep separate limits. Defaults to `workflow`. */
+  rateLimitScope?: string;
+  /** How long a rate reservation may wait for its event before another writer reclaims it. Defaults to 60 s. */
+  rateLeaseMs?: number;
 }
 
 /**
@@ -65,6 +72,9 @@ async function ensureInfrastructure(
 export function createAzureWorld(
   config: AzureWorldConfig = {},
 ): World & { start(): Promise<void>; close(): Promise<void> } {
+  // Refuses a forced spec this world cannot honour before any client is built.
+  const specVersion = resolveMintedSpecVersion({ inBandFence: true, rateLimits: true });
+
   const databaseName = config.databaseName || process.env.COSMOS_DATABASE || 'workflow';
   const queueName = config.queueName || process.env.SERVICE_BUS_QUEUE || 'workflow-queue';
   const deploymentId = config.deploymentId || process.env.WORKFLOW_DEPLOYMENT_ID || 'azure-default';
@@ -170,12 +180,34 @@ export function createAzureWorld(
     queueName,
     deploymentId,
     connectionString: serviceBusConnectionString,
+    queueAuthKey: config.queueAuthKey,
   });
 
   return {
-    // Runs are created at the current spec version so resilient start
-    // (CBOR queue transport + run_started bootstrap) is enabled.
-    specVersion: SPEC_VERSION_CURRENT,
+    // Event ids are slot-numbered and allocated at the commit (the batch
+    // Create of the slot-keyed document), so this World is current-spec
+    // compliant by construction: no pre-assigned positions, no noop sealing.
+    specVersion,
+
+    // hookForceClaim converges through a transfer record on the token document.
+    // dynamicWorkflowCode is inline only, and every delivery is authenticated.
+    // Undeclared on purpose:
+    // maxConcurrency: Service Bus serializes a run only on a session-enabled queue,
+    //   which start() does not provision and the consumer setup is outside this package.
+    // invoke: the queue is asynchronous only, with no exclusive active runner.
+    // experimental_queueHold: a sender cannot claim a queued message for inline work.
+    // resolvedHookResume: no refusal path guarantees nothing was written for cached delivery.
+    // deploymentAffinity: deployment ids do not route deliveries to immutable builds.
+    capabilities: {
+      hookResumeDedup: true,
+      hookForceClaim: true,
+      hookRetention: { active: true },
+      atomicStartHook: { active: true },
+      inBandFence: true,
+      rateLimits: true,
+      rateEventsInBatch: true,
+      dynamicWorkflowCode: true,
+    },
 
     get runs() {
       if (!storageInstance) {
@@ -205,65 +237,47 @@ export function createAzureWorld(
       return storageInstance.hooks;
     },
 
+    get experimental_snapshots() {
+      if (!storageInstance) {
+        throw new Error('Azure world not started. Call start() first.');
+      }
+      return storageInstance.experimental_snapshots;
+    },
+
     queue: queue.queue,
+    queueBatch: queue.queueBatch,
+    queueAuthMode: queue.queueAuthMode,
     createQueueHandler: queue.createQueueHandler,
     getDeploymentId: queue.getDeploymentId,
 
-    get writeToStream() {
+    get streams() {
       if (!streamerInstance) {
         throw new Error('Azure world not started. Call start() first.');
       }
-      return streamerInstance.writeToStream;
-    },
-
-    get closeStream() {
-      if (!streamerInstance) {
-        throw new Error('Azure world not started. Call start() first.');
-      }
-      return streamerInstance.closeStream;
-    },
-
-    get readFromStream() {
-      if (!streamerInstance) {
-        throw new Error('Azure world not started. Call start() first.');
-      }
-      return streamerInstance.readFromStream;
-    },
-
-    get listStreamsByRunId() {
-      if (!streamerInstance) {
-        throw new Error('Azure world not started. Call start() first.');
-      }
-      return streamerInstance.listStreamsByRunId;
-    },
-
-    get getStreamChunks() {
-      if (!streamerInstance) {
-        throw new Error('Azure world not started. Call start() first.');
-      }
-      return streamerInstance.getStreamChunks;
-    },
-
-    get getStreamInfo() {
-      if (!streamerInstance) {
-        throw new Error('Azure world not started. Call start() first.');
-      }
-      return streamerInstance.getStreamInfo;
+      return streamerInstance.streams;
     },
 
     async start() {
       const db = await getDatabase();
 
-      storageInstance = createStorage({
+      const streamer = createStreamer({
+        streamsContainer: db.container(CONTAINER_WORKFLOW_STREAMS),
+      });
+      streamerInstance = streamer;
+
+      const storage = createStorage({
         container: db.container(CONTAINER_WORKFLOW_RUNS),
         hooksByTokenContainer: db.container(CONTAINER_HOOKS_BY_TOKEN),
         deploymentId,
         maxEventsPerRun: config.maxEventsPerRun,
+        rateLimitScope: config.rateLimitScope,
+        rateLeaseMs: config.rateLeaseMs,
+        purgeStreams: (runId) => streamer.purgeRun(runId),
       });
+      storageInstance = storage;
 
-      streamerInstance = createStreamer({
-        streamsContainer: db.container(CONTAINER_WORKFLOW_STREAMS),
-      });
+      // Finish any retention purge a crashed process left half-done.
+      await storage.resumePendingPurges();
 
       // Start the queue (embedded world in test mode)
       if (queue.start) {

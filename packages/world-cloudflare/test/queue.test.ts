@@ -1,5 +1,8 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { parse, stringify } from '@fantasticfour/shared';
-import type { ValidQueueName } from '@workflow/world';
+import { EntityConflictError, RunExpiredError } from '@workflow/errors';
+import { ValidQueueName } from '@workflow/world';
 import type { Mock } from 'vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CloudflareQueueConfig, InflightClaimStub } from '../src/queue.js';
@@ -115,6 +118,23 @@ describe('Queue (Cloudflare Queues integration)', () => {
       });
     });
 
+    it('reports every batch entry in input order after a partial failure', async () => {
+      const message = asMessage({ runId: 'batch' });
+      const results = await queue.queueBatch!(ValidQueueName.parse('__wkf_workflow_batch'), [
+        { message },
+        { message, opts: { delaySeconds: -1 } },
+        { message },
+      ]);
+      expect(results).toEqual([
+        { messageId: expect.any(String) },
+        {
+          messageId: null,
+          error: expect.stringContaining('Invalid queue delay'),
+          retryable: false,
+        },
+        { messageId: expect.any(String) },
+      ]);
+    });
     it('should send a tagged-JSON text envelope', async () => {
       const queueName = 'test-queue' as ValidQueueName;
       const message = asMessage({ data: 'test-message' });
@@ -154,6 +174,28 @@ describe('Queue (Cloudflare Queues integration)', () => {
       await queue.queue('test-queue' as ValidQueueName, asMessage({}), { delaySeconds: 42 });
 
       expect(sent[0].options).toMatchObject({ delaySeconds: 42 });
+    });
+
+    it('checks the encoded size before sending', async () => {
+      await expect(
+        queue.queue('test' as ValidQueueName, asMessage({ text: 'é'.repeat(65536) })),
+      ).rejects.toThrow('128 KiB');
+      expect(sent).toHaveLength(0);
+    });
+
+    it('parks long delays across bounded queue sends', async () => {
+      const handler = vi.fn();
+      await queue.queue('workflow:test' as ValidQueueName, asMessage({}), { delaySeconds: 200000 });
+      const first = parse<{ notBefore: number }>(sent[0].body);
+      expect(sent[0].options?.delaySeconds).toBe(86400);
+      const response = await queue.createQueueHandler(
+        'workflow:',
+        handler,
+      )(new Request('http://local', { method: 'POST', body: sent[0].body }));
+      expect(response.ok).toBe(true);
+      expect(sent[1].options?.delaySeconds).toBe(86400);
+      expect(parse<{ notBefore: number }>(sent[1].body).notBefore).toBe(first.notBefore);
+      expect(handler).not.toHaveBeenCalled();
     });
 
     it('should generate unique monotonic message IDs', async () => {
@@ -210,18 +252,11 @@ describe('Queue (Cloudflare Queues integration)', () => {
         deploymentId: 'test-deployment',
       });
 
-      // Register handler for embedded world
-      queue.createQueueHandler('test:', vi.fn());
-
-      const queueName = 'test:queue' as ValidQueueName;
-      const message = asMessage({ data: 'test' });
-
-      // 'test:queue' doesn't match the __wkf_(workflow|step)_ naming
-      // convention, so parseQueueName() rejects it before the embedded
-      // world/test pump ever runs.
-      await expect(queue.queue(queueName, message)).rejects.toThrow(
-        'Invalid queue name: test:queue',
+      const result = await queue.queue(
+        '__wkf_workflow_q' as ValidQueueName,
+        asMessage({ data: 'test' }),
       );
+      expect(result.messageId).toMatch(/^msg_/);
 
       // Main assertion: Cloudflare Queue should NOT be called
       expect(mockQueue.send).not.toHaveBeenCalled();
@@ -237,11 +272,7 @@ describe('Queue (Cloudflare Queues integration)', () => {
         deploymentId: 'test-deployment',
       });
 
-      queue.createQueueHandler('test:', vi.fn());
-
-      await expect(
-        queue.queue('test:queue' as ValidQueueName, asMessage({ data: 'test' })),
-      ).rejects.toThrow('Invalid queue name: test:queue');
+      await queue.queue('__wkf_workflow_q' as ValidQueueName, asMessage({ data: 'test' }));
 
       // Main assertion: Cloudflare Queue should NOT be called
       expect(mockQueue.send).not.toHaveBeenCalled();
@@ -253,19 +284,25 @@ describe('Queue (Cloudflare Queues integration)', () => {
         deploymentId: 'test-deployment',
       });
 
-      const first = await queue.queue('__wkf_step_a' as ValidQueueName, asMessage({ data: 1 }), {
-        idempotencyKey: 'step-abc',
-      });
-      const second = await queue.queue('__wkf_step_a' as ValidQueueName, asMessage({ data: 1 }), {
-        idempotencyKey: 'step-abc',
-      });
+      const first = await queue.queue(
+        '__wkf_workflow_a' as ValidQueueName,
+        asMessage({ data: 1 }),
+        { idempotencyKey: 'step-abc' },
+      );
+      const second = await queue.queue(
+        '__wkf_workflow_a' as ValidQueueName,
+        asMessage({ data: 1 }),
+        { idempotencyKey: 'step-abc' },
+      );
 
       // Same inflight message: the duplicate enqueue returns the original id
       expect(second.messageId).toBe(first.messageId);
 
-      const third = await queue.queue('__wkf_step_a' as ValidQueueName, asMessage({ data: 2 }), {
-        idempotencyKey: 'step-other',
-      });
+      const third = await queue.queue(
+        '__wkf_workflow_a' as ValidQueueName,
+        asMessage({ data: 2 }),
+        { idempotencyKey: 'step-other' },
+      );
       expect(third.messageId).not.toBe(first.messageId);
     });
   });
@@ -365,7 +402,7 @@ describe('Queue (Cloudflare Queues integration)', () => {
       );
     });
 
-    it('should prefer the CF-Queue-Message-Id header over the envelope', async () => {
+    it('should preserve the logical message ID across Cloudflare deliveries', async () => {
       const handler = vi.fn().mockResolvedValue(undefined);
       const queueHandler = queue.createQueueHandler('workflow:', handler);
 
@@ -383,9 +420,33 @@ describe('Queue (Cloudflare Queues integration)', () => {
       expect(handler).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({
-          messageId: 'msg_cloudflare_123',
+          messageId: 'msg_envelope',
         }),
       );
+    });
+
+    it('should ack status-less terminal errors (RunExpired / EntityConflict) as permanent', async () => {
+      for (const error of [
+        new RunExpiredError('run already terminal'),
+        new EntityConflictError('duplicate lifecycle event'),
+      ]) {
+        const handler = vi.fn().mockRejectedValue(error);
+        const queueHandler = queue.createQueueHandler('workflow:', handler);
+
+        const response = await queueHandler(
+          envelopeRequest({
+            messageId: `msg_perm_${error.name}`,
+            queueName: 'workflow:test-queue',
+            message: { data: 'test' },
+          }),
+        );
+
+        // These carry no HTTP status upstream; a 500 here would burn the
+        // whole retry budget on a verdict that cannot change.
+        expect(response.status).toBe(200);
+        const body = (await response.json()) as { permanent?: boolean };
+        expect(body.permanent).toBe(true);
+      }
     });
 
     it('should re-send a delayed copy and ack when the handler returns timeoutSeconds', async () => {
@@ -602,6 +663,61 @@ describe('Queue (Cloudflare Queues integration)', () => {
 
       expect(response.status).toBe(200);
       expect(handler).toHaveBeenCalled();
+    });
+  });
+
+  describe('test pump suspension accounting', () => {
+    let server: Server;
+
+    afterEach(async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+
+    it('keeps the attempt header flat across timeoutSeconds suspensions and counts only real failures', async () => {
+      process.env.VITEST = 'true';
+
+      // A suspension re-enqueues the SAME envelope, so every suspended
+      // delivery must report attempt 1; only the real 500 advances it.
+      const attempts: number[] = [];
+      let deliveries = 0;
+      server = createServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+          attempts.push(Number(req.headers['x-vqs-message-attempt']));
+          deliveries += 1;
+          if (deliveries <= 3) {
+            res.writeHead(503, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ timeoutSeconds: 0 }));
+          } else if (deliveries === 4) {
+            res.writeHead(500);
+            res.end('transient failure');
+          } else {
+            res.writeHead(200);
+            res.end('ok');
+          }
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, resolve));
+      const port = (server.address() as AddressInfo).port;
+
+      queue = createQueue({
+        env: mockEnv,
+        deploymentId: 'test-deployment',
+        baseUrl: `http://localhost:${port}`,
+        backoffDelayMs: 1,
+      });
+      await queue.start();
+      await queue.queue('__wkf_workflow_pump' as ValidQueueName, asMessage({ data: 'x' }), {
+        idempotencyKey: 'pump-suspend',
+      });
+
+      await vi.waitFor(() => expect(deliveries).toBe(5), { timeout: 5_000 });
+
+      // Initial delivery + 3 suspensions stay at attempt 1; the single real
+      // failure is the only thing that advances the counter.
+      expect(attempts).toEqual([1, 1, 1, 1, 2]);
+      // Suspensions never touch the production Cloudflare queue either.
+      expect(mockQueue.send).not.toHaveBeenCalled();
     });
   });
 

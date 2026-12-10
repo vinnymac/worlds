@@ -1,16 +1,28 @@
+import { randomUUID } from 'node:crypto';
+import { WorkflowWorldError } from '@workflow/errors';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   MessageId,
+  isSingleOrchestratorMessage,
   parseQueueName,
+  singleOrchestratorRunIdOf,
+  QueuePayloadSchema,
+  type QueueBatchResult,
   type Queue,
-  type QueueKind,
   type QueueOptions,
   type QueuePayload,
   type ValidQueueName,
+  WorkflowInvokePayloadSchema,
 } from '@workflow/world';
-import { createWorkflowUrl } from '@workflow/utils';
+import {
+  createWorkflowUrl,
+  getQueueAuthKey,
+  isWellFormedQueueAuthKey,
+  QUEUE_AUTH_HEADER,
+  setQueueAuthKeySource,
+} from '@workflow/utils';
 import { decode, encode } from 'cbor-x';
-import { and, eq, type SQL, sql } from 'drizzle-orm';
+import { and, eq, lte, type SQL, sql } from 'drizzle-orm';
 import type { MySql2Database } from 'drizzle-orm/mysql2';
 import { monotonicFactory, ulid } from 'ulid';
 import { type QueueMetrics, metrics } from './metrics.js';
@@ -19,15 +31,14 @@ import { debug } from './util.js';
 
 type Drizzle = MySql2Database<typeof schema>;
 
-const QUEUE_PATHNAMES = {
-  workflow: 'flow',
-  step: 'step',
-} as const satisfies Record<QueueKind, string>;
+/** The single job list. Steps ride the workflow topic in v5 (the step queue
+ * kind is retired); the payload carries stepId/stepName instead. */
+const FLOW_QUEUE = 'workflow_flows';
 
 export interface MysqlQueueConfig {
   /** Poll interval in milliseconds (default: 100) */
   pollIntervalMs?: number;
-  /** Number of concurrent workers per queue prefix (default: 10) */
+  /** Number of concurrent workers (default: 10) */
   concurrency?: number;
   /** Maximum attempts before marking as failed (default: 3) */
   maxAttempts?: number;
@@ -88,6 +99,7 @@ export interface RawJobRow {
   status: string;
   attempt: number;
   max_attempts: number;
+  delivery_count: number;
   created_at: Date;
   updated_at: Date;
   locked_at: Date | null;
@@ -257,6 +269,7 @@ export async function fetchJob(
           \`locked_by\` = ${workerId},
           \`claim_token\` = ${claimToken},
           \`attempt\` = \`attempt\` + 1,
+          \`delivery_count\` = \`delivery_count\` + 1,
           \`updated_at\` = NOW()
       WHERE \`id\` = ${job.id}
     `);
@@ -267,6 +280,7 @@ export async function fetchJob(
       locked_by: workerId,
       claim_token: claimToken,
       attempt: (job.attempt ?? 0) + 1,
+      delivery_count: job.delivery_count + 1,
     };
   });
 }
@@ -453,13 +467,14 @@ export async function completeJob(
 }
 
 /**
- * Re-schedule after a 503 timeoutSeconds without consuming an attempt.
+ * Re-schedule a suspension or a job waiting for the run lease.
  * Returns false when the claim was lost and the settle did nothing.
  */
 export async function rescheduleJob(
   db: Drizzle,
   job: RawJobRow,
   timeoutMs: number,
+  mode: 'suspend' | 'orchestrator-wait' | 'lease-contention' = 'suspend',
 ): Promise<boolean> {
   const updated = await db
     .update(schema.jobs)
@@ -469,7 +484,8 @@ export async function rescheduleJob(
       lockedBy: null,
       claimToken: null,
       scheduledFor: new Date(Date.now() + timeoutMs),
-      attempt: Math.max(0, (job.attempt ?? 1) - 1),
+      attempt: mode === 'orchestrator-wait' ? job.attempt : Math.max(0, job.attempt - 1),
+      ...(mode === 'lease-contention' ? { deliveryCount: job.delivery_count - 1 } : {}),
     })
     .where(claimedBy(job));
   return !isStaleSettle(updated, job, 'reschedule');
@@ -484,6 +500,7 @@ export function createQueue(
   config: MysqlQueueConfig = {},
 ): Queue & {
   start(): Promise<void>;
+  close(): Promise<void>;
   stop(): void;
   getMetrics(queueName: string): Promise<QueueMetrics>;
 } {
@@ -500,13 +517,52 @@ export function createQueue(
 
   let cleanupTimer: ReturnType<typeof setInterval> | null = null;
 
-  const prefix = 'workflow_';
-  const Queues = {
-    workflow: `${prefix}flows`,
-    step: `${prefix}steps`,
-  } as const satisfies Record<QueueKind, string>;
-
   let running = false;
+
+  // Preserves step fan-out while preventing two workflow replays from
+  // mutating the same run's event log at the same time; a lost slot race is
+  // a bump-and-report merge either way, this just avoids paying it locally.
+  const inflightWorkflowRuns = new Map<string, Promise<void>>();
+
+  function runSerialized(key: string | undefined, task: () => Promise<void>): Promise<void> {
+    if (!key) {
+      return task();
+    }
+    const previous = inflightWorkflowRuns.get(key);
+    const execution = (previous ?? Promise.resolve())
+      .catch(() => {})
+      .then(task)
+      .finally(() => {
+        if (inflightWorkflowRuns.get(key) === execution) {
+          inflightWorkflowRuns.delete(key);
+        }
+      });
+    inflightWorkflowRuns.set(key, execution);
+    return execution;
+  }
+
+  const leases = schema.orchestratorLeases;
+  async function claimRun(runId: string, owner: string): Promise<boolean> {
+    const expires = sql`TIMESTAMPADD(MICROSECOND, ${(httpTimeoutMs + 30_000) * 1000}, NOW(3))`;
+    return db.transaction(async (tx) => {
+      await tx
+        .insert(leases)
+        .values({ runId, owner, expiresAt: expires })
+        .onDuplicateKeyUpdate({ set: { runId: sql`${leases.runId}` } });
+      const [existing] = await tx
+        .select({ owner: leases.owner })
+        .from(leases)
+        .where(eq(leases.runId, runId))
+        .for('update');
+      if (!existing) throw new Error(`Missing orchestrator lease for run "${runId}"`);
+      if (existing.owner === owner) return true;
+      const [updated] = await tx
+        .update(leases)
+        .set({ owner, expiresAt: expires })
+        .where(and(eq(leases.runId, runId), lte(leases.expiresAt, sql`NOW(3)`)));
+      return updated.affectedRows === 1;
+    });
+  }
 
   const getDeploymentId: Queue['getDeploymentId'] = async () => 'mysql';
 
@@ -515,17 +571,48 @@ export function createQueue(
     message: QueuePayload,
     opts?: QueueOptions,
   ) => {
-    const { kind } = parseQueueName(queueName);
-    const listKey = Queues[kind];
-
+    // Validates the name shape; every message rides the single flow list.
+    parseQueueName(queueName);
     const envelope: JobEnvelope = { queueName, message };
 
-    return enqueueJob(db, listKey, envelope, {
+    return enqueueJob(db, FLOW_QUEUE, envelope, {
       idempotencyKey: opts?.idempotencyKey,
       delaySeconds: opts?.delaySeconds,
       maxAttempts,
     });
   };
+
+  const queueBatch: NonNullable<Queue['queueBatch']> = async (queueName, messages) => {
+    parseQueueName(queueName);
+    const results: QueueBatchResult[] = [];
+    for (const { message, opts } of messages) {
+      if (!QueuePayloadSchema.safeParse(message).success) {
+        results.push({ messageId: null, error: 'Invalid queue payload', retryable: false });
+        continue;
+      }
+      try {
+        const result = await queue(queueName, message, opts);
+        results.push({ messageId: result.messageId });
+      } catch (error: unknown) {
+        const status = WorkflowWorldError.is(error) ? error.status : undefined;
+        results.push({
+          messageId: null,
+          error: error instanceof Error ? error.message : 'Queue publish failed',
+          retryable: status === undefined || status === 429 || status >= 500,
+        });
+      }
+    }
+    return results;
+  };
+
+  const queueAuthKey = process.env.WORKFLOW_QUEUE_AUTH_KEY ?? getQueueAuthKey();
+  if (!isWellFormedQueueAuthKey(queueAuthKey)) {
+    throw new Error('WORKFLOW_QUEUE_AUTH_KEY must be a base64url-encoded 32-byte key');
+  }
+  setQueueAuthKeySource('fantasticfour/workflow-queue', {
+    current: () => queueAuthKey,
+    reload: async () => queueAuthKey,
+  });
 
   const createQueueHandler: Queue['createQueueHandler'] = (queueNamePrefix, handler) => {
     return async (req) => {
@@ -541,16 +628,27 @@ export function createQueue(
       }
 
       const attempt = Number.parseInt(attemptStr, 10);
+      const invocationStartedAt = Date.now();
+      const createdAt = req.headers.get('x-workflow-message-created-at');
+      const deliveryCount = req.headers.get('x-workflow-message-delivery-count');
       try {
         // Tagged-JSON transport: restores Uint8Array values that dispatch()
         // encoded, keeping binary payloads (e.g. runInput.input) intact.
         const body = decodeTaggedJson(await req.text());
         const result = await handler(body, {
           attempt,
+          invocationStartedAt,
+          ...(createdAt ? { createdAt: new Date(createdAt) } : {}),
+          ...(deliveryCount ? { deliveryCount: Number(deliveryCount) } : {}),
           queueName: reqQueueName,
           messageId: reqMessageId,
         });
-        if (result && typeof result.timeoutSeconds === 'number') {
+        if (
+          result !== null &&
+          typeof result === 'object' &&
+          'timeoutSeconds' in result &&
+          typeof result.timeoutSeconds === 'number'
+        ) {
           return Response.json({ timeoutSeconds: result.timeoutSeconds }, { status: 503 });
         }
         return Response.json({ ok: true });
@@ -560,86 +658,122 @@ export function createQueue(
     };
   };
 
-  async function dispatch(
-    envelope: JobEnvelope,
-    messageId: string,
-    attempt: number,
-    pathname: 'flow' | 'step',
-  ): Promise<Response> {
+  async function dispatch(envelope: JobEnvelope, job: RawJobRow): Promise<Response> {
     const baseUrl = resolveBaseUrl(config);
-    const url = createWorkflowUrl(baseUrl, { type: pathname });
+    // Everything executes in the combined flow handler; the /step endpoint
+    // no longer exists in v5.
+    const url = createWorkflowUrl(baseUrl, { type: 'flow' });
     return fetch(url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
+        [QUEUE_AUTH_HEADER]: queueAuthKey,
         'x-vqs-queue-name': envelope.queueName,
-        'x-vqs-message-id': messageId,
-        'x-vqs-message-attempt': String(attempt),
+        'x-vqs-message-id': job.job_id,
+        'x-vqs-message-attempt': String(job.attempt),
+        'x-workflow-message-created-at': new Date(job.created_at).toISOString(),
+        'x-workflow-message-delivery-count': String(job.delivery_count),
       },
       body: encodeTaggedJson(envelope.message),
       signal: AbortSignal.timeout(httpTimeoutMs),
     });
   }
 
-  async function processJob(job: RawJobRow, listKey: string, kind: QueueKind): Promise<void> {
+  async function processJob(job: RawJobRow): Promise<void> {
     const startTime = Date.now();
+    let envelope: JobEnvelope;
     try {
-      const envelope = decode(job.payload) as JobEnvelope;
-      const response = await dispatch(
-        envelope,
-        job.job_id,
-        job.attempt ?? 1,
-        QUEUE_PATHNAMES[kind],
-      );
+      envelope = decode(job.payload) as JobEnvelope;
+    } catch (error) {
+      if (await handleJobFailure(db, job, error)) metrics.recordError(FLOW_QUEUE, false);
+      return;
+    }
+    // Stable across redeliveries: the message id doubles as the inline-step
+    // ownership liveness lease (ownerMessageId), so it must not be re-minted.
+    const spec9 = isSingleOrchestratorMessage(envelope.message);
+    const runId = singleOrchestratorRunIdOf(envelope.message);
+    const invoke = WorkflowInvokePayloadSchema.safeParse(envelope.message);
+    const legacyKey =
+      !spec9 && invoke.success && !invoke.data.stepId ? `workflow:${invoke.data.runId}` : undefined;
 
-      if (response.ok) {
-        // A stale settle is not counted: the live claim records its own outcome.
-        await completeJob(db, job, () => metrics.recordProcessed(listKey, Date.now() - startTime));
-        return;
-      }
-
-      const text = await response.text();
-
-      if (response.status === 503) {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(text);
-        } catch {
-          parsed = null;
+    await runSerialized(legacyKey, async () => {
+      const owner = randomUUID();
+      let leased = false;
+      try {
+        if (runId) {
+          leased = await claimRun(runId, owner);
+          if (!leased) {
+            await rescheduleJob(db, job, 250, 'lease-contention');
+            return;
+          }
         }
-        if (
-          parsed &&
-          typeof parsed === 'object' &&
-          typeof (parsed as { timeoutSeconds?: unknown }).timeoutSeconds === 'number'
-        ) {
-          const timeoutMs = (parsed as { timeoutSeconds: number }).timeoutSeconds * 1000;
-          await rescheduleJob(db, job, timeoutMs);
+        const response = await dispatch(envelope, job);
+
+        if (response.ok) {
+          await completeJob(db, job, () =>
+            metrics.recordProcessed(FLOW_QUEUE, Date.now() - startTime),
+          );
           return;
         }
-      }
 
-      throw new Error(`HTTP ${response.status}: ${text}`);
-    } catch (error) {
-      // Same rule handleJobFailure applies, so a dead-letter is never counted as a retry.
-      const isRetry = (job.attempt ?? 1) < (job.max_attempts ?? DEFAULT_MAX_ATTEMPTS);
-      console.error(
-        `[world-mysql processJob] Error processing job ${job.job_id} (attempt ${job.attempt}/${job.max_attempts}):`,
-        error instanceof Error ? error.message : error,
-      );
-      if (await handleJobFailure(db, job, error)) {
-        metrics.recordError(listKey, isRetry);
+        const text = await response.text();
+
+        if (response.status === 503) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            parsed = null;
+          }
+          if (
+            parsed &&
+            typeof parsed === 'object' &&
+            'timeoutSeconds' in parsed &&
+            typeof parsed.timeoutSeconds === 'number' &&
+            Number.isFinite(parsed.timeoutSeconds) &&
+            parsed.timeoutSeconds >= 0
+          ) {
+            const timeoutMs = Math.min(parsed.timeoutSeconds, 86400) * 1000;
+            await rescheduleJob(
+              db,
+              job,
+              timeoutMs,
+              spec9 && timeoutMs > 0 ? 'orchestrator-wait' : 'suspend',
+            );
+            return;
+          }
+        }
+
+        throw new Error(`HTTP ${response.status}: ${text}`);
+      } catch (error) {
+        if (!(await handleJobFailure(db, job, error))) return;
+        const isRetry = job.attempt < (job.max_attempts ?? DEFAULT_MAX_ATTEMPTS);
+        metrics.recordError(FLOW_QUEUE, isRetry);
+        console.error(
+          `[world-mysql processJob] Error processing job ${job.job_id} (attempt ${job.attempt}/${job.max_attempts}):`,
+          error instanceof Error ? error.message : error,
+        );
+      } finally {
+        if (leased && runId) {
+          await db
+            .delete(leases)
+            .where(and(eq(leases.runId, runId), eq(leases.owner, owner)))
+            .catch((error: unknown) =>
+              console.error('Could not release Workflow orchestrator lease', error),
+            );
+        }
       }
-    }
+    });
   }
 
-  async function worker(kind: QueueKind, listKey: string, workerIdx: number) {
-    const wId = `${workerId}_${kind}_${workerIdx}`;
+  async function worker(workerIdx: number) {
+    const wId = `${workerId}_flow_${workerIdx}`;
 
     while (running) {
       try {
-        const job = await fetchJob(db, listKey, wId);
+        const job = await fetchJob(db, FLOW_QUEUE, wId);
         if (job) {
-          await processJob(job, listKey, kind);
+          await processJob(job);
         } else {
           await delay(pollIntervalMs);
         }
@@ -650,23 +784,51 @@ export function createQueue(
     }
   }
 
+  const workerLoops: Promise<void>[] = [];
+  let cleanup: Promise<void> | undefined;
+
+  function stop() {
+    running = false;
+    if (cleanupTimer) {
+      clearInterval(cleanupTimer);
+      cleanupTimer = null;
+    }
+    debug('Stopped queue workers and cleanup timer');
+  }
+
   function startWorkers() {
-    const entries = Object.entries(Queues) as [QueueKind, string][];
-    for (const [kind, listKey] of entries) {
-      for (let i = 0; i < concurrency; i++) {
-        worker(kind, listKey, i).catch((error) => {
-          console.error(`[world-mysql] Worker for ${listKey} crashed:`, error);
-        });
-      }
+    for (let i = 0; i < concurrency; i++) {
+      workerLoops.push(
+        worker(i).catch((error: unknown) => {
+          console.error(`[world-mysql] Worker for ${FLOW_QUEUE} crashed:`, error);
+        }),
+      );
     }
   }
 
+  function scheduleCleanup() {
+    if (cleanup) return;
+    cleanup = (async () => {
+      await cleanupExpiredIdempotencyKeys(db, idempotencyTtlMs);
+      await reclaimStaleJobs(db, visibilityTimeoutMs);
+      await db.delete(leases).where(lte(leases.expiresAt, sql`NOW(3)`));
+    })()
+      .catch((error: unknown) => {
+        debug('Error cleaning up the queue', { error });
+      })
+      .finally(() => {
+        cleanup = undefined;
+      });
+  }
+
   return {
+    queueAuthMode: 'loopback' as const,
     createQueueHandler,
     getDeploymentId,
     queue,
+    queueBatch,
     async start() {
-      // Without migration 0005 every claim fails and workers retry forever,
+      // Without migration 0014 every claim fails and workers retry forever,
       // so refuse to start instead.
       try {
         await db.execute(sql`SELECT ${schema.jobs.claimToken} FROM ${schema.jobs} LIMIT 0`);
@@ -696,18 +858,7 @@ export function createQueue(
 
       startWorkers();
 
-      cleanupTimer = setInterval(async () => {
-        try {
-          await cleanupExpiredIdempotencyKeys(db, idempotencyTtlMs);
-        } catch (error) {
-          debug('Error in idempotency cleanup', { error });
-        }
-        try {
-          await reclaimStaleJobs(db, visibilityTimeoutMs);
-        } catch (error) {
-          debug('Error reclaiming stale jobs', { error });
-        }
-      }, cleanupIntervalMs);
+      cleanupTimer = setInterval(scheduleCleanup, cleanupIntervalMs);
 
       debug('Started queue workers and cleanup timer', {
         concurrency,
@@ -717,13 +868,12 @@ export function createQueue(
         visibilityTimeoutMs,
       });
     },
-    stop() {
-      running = false;
-      if (cleanupTimer) {
-        clearInterval(cleanupTimer);
-        cleanupTimer = null;
-      }
-      debug('Stopped queue workers and cleanup timer');
+    stop,
+    async close() {
+      stop();
+      await Promise.all(workerLoops);
+      workerLoops.length = 0;
+      await cleanup;
     },
     async getMetrics(queueName: string): Promise<QueueMetrics> {
       return metrics.getMetrics(db, queueName);

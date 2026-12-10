@@ -1,3 +1,10 @@
+import { parse } from '@fantasticfour/shared';
+import { RunExpiredError } from '@workflow/errors';
+import {
+  type WorkflowRun,
+  isTerminalWorkflowRunStatus,
+  purgesUserDataOnFinish,
+} from '@workflow/world';
 import type {
   GetChunksOptions,
   StreamChunk,
@@ -11,9 +18,17 @@ import type {
   JetStreamManager,
   StoredMsg,
 } from '@nats-io/jetstream';
-import { AckPolicy, DeliverPolicy, DiscardPolicy, RetentionPolicy } from '@nats-io/jetstream';
+import {
+  JetStreamApiError,
+  JetStreamApiCodes,
+  AckPolicy,
+  DeliverPolicy,
+  DiscardPolicy,
+  RetentionPolicy,
+} from '@nats-io/jetstream';
 import type { KV } from '@nats-io/kv';
 import { Kvm } from '@nats-io/kv';
+import { listKeys } from './kv-consumers.js';
 import { headers as createHeaders } from '@nats-io/transport-node';
 
 interface StreamerConfig {
@@ -21,7 +36,7 @@ interface StreamerConfig {
   keyPrefix: string;
 }
 
-/** Pagination bounds for getStreamChunks (contract: default 100, max 1000). */
+/** Pagination bounds for streams.getChunks (contract: default 100, max 1000). */
 const DEFAULT_CHUNK_LIMIT = 100;
 const MAX_CHUNK_LIMIT = 1000;
 
@@ -29,12 +44,12 @@ function isEofMessage(msg: StoredMsg): boolean {
   return msg.header.get('X-EOF') === 'true';
 }
 
-/** Encode a getStreamChunks cursor (base64 JSON, matching world-local). */
+/** Encode a getChunks cursor (base64 JSON, matching world-local). */
 function encodeCursor(index: number): string {
   return Buffer.from(JSON.stringify({ i: index })).toString('base64');
 }
 
-/** Decode a getStreamChunks cursor; malformed cursors restart from 0. */
+/** Decode a getChunks cursor; malformed cursors restart from 0. */
 function decodeCursor(cursor: string | undefined): number {
   if (!cursor) return 0;
   try {
@@ -48,16 +63,20 @@ function decodeCursor(cursor: string | undefined): number {
 /**
  * Create a streamer implementation using NATS JetStream native streams.
  *
- * Each workflow stream maps to a JetStream stream with Limits retention:
- * chunks are retained (bounded by max_msgs/max_age) regardless of consumer
- * presence, so readers that attach after the writer (the normal flow)
- * can replay every chunk from the beginning. Chunk index `i` corresponds
- * to stream sequence `i + 1` (each stream carries a single subject).
+ * A workflow stream is scoped to its run: two runs writing the same stream
+ * name never share chunks (v5 keys every streams.* call by `(runId, name)`).
+ * Each maps to a JetStream stream with Limits retention: chunks are retained
+ * (bounded by max_msgs/max_age) regardless of consumer presence, so readers
+ * that attach after the writer (the normal flow) can replay every chunk from
+ * the beginning. Chunk index `i` corresponds to stream sequence `i + 1`
+ * (each stream carries a single subject).
  *
  * Stream-to-run associations are recorded in a KV bucket so that
- * `listStreamsByRunId` can enumerate streams without scanning JetStream.
+ * `streams.list(runId)` can enumerate streams without scanning JetStream.
  */
-export function createStreamer(config: StreamerConfig): Streamer {
+export function createStreamer(
+  config: StreamerConfig,
+): Streamer & { purgeStreams(runId: string): Promise<void> } {
   const { getJetStream, keyPrefix } = config;
 
   // Track initialized streams and registered run associations (per-session caches)
@@ -66,8 +85,27 @@ export function createStreamer(config: StreamerConfig): Streamer {
 
   let streamsByRunBucket: KV | undefined;
 
-  function streamNameFor(streamId: string): string {
-    return `${keyPrefix}stream_${streamId}`;
+  let runsBucket: Promise<KV> | undefined;
+  async function assertLive(runId: string) {
+    runsBucket ??= getJetStream().then((js) =>
+      new Kvm(js).create(keyPrefix + 'runs', { history: 10 }),
+    );
+    const entry = await (await runsBucket).get(runId);
+    if (!entry || entry.operation !== 'PUT') return;
+    const run = parse<WorkflowRun>(entry.string());
+    if (
+      isTerminalWorkflowRunStatus(run.status) &&
+      ((run.expiredAt && new Date(run.expiredAt).getTime() <= Date.now()) ||
+        purgesUserDataOnFinish(run.attributes))
+    )
+      throw new RunExpiredError('Run stream data has been purged');
+  }
+
+  function streamNameFor(runId: string, name: string): string {
+    // Stream names may contain characters that are invalid in JetStream
+    // stream names or subjects; base64url only emits [A-Za-z0-9_-].
+    const encodedName = Buffer.from(name).toString('base64url');
+    return `${keyPrefix}stream_${runId}_${encodedName}`;
   }
 
   async function getManager(): Promise<JetStreamManager> {
@@ -85,24 +123,23 @@ export function createStreamer(config: StreamerConfig): Streamer {
     return streamsByRunBucket;
   }
 
-  /** Record the runId <> streamId association for listStreamsByRunId. */
+  /** Record the runId <> stream name association for streams.list. */
   async function registerStreamForRun(runId: string, name: string): Promise<void> {
     const cacheKey = `${runId}:${name}`;
     if (registeredStreams.has(cacheKey)) return;
 
     const bucket = await getStreamsByRunBucket();
-    // Stream names may contain characters that are invalid in KV keys;
-    // base64url only emits [A-Za-z0-9_-], all valid key characters.
     const encodedName = Buffer.from(name).toString('base64url');
     await bucket.put(`${runId}.${encodedName}`, name);
     registeredStreams.add(cacheKey);
   }
 
-  async function ensureStream(streamId: string): Promise<void> {
-    if (initializedStreams.has(streamId)) return;
+  async function ensureStream(runId: string, name: string): Promise<string> {
+    await assertLive(runId);
+    const streamName = streamNameFor(runId, name);
+    if (initializedStreams.has(streamName)) return streamName;
 
     const jsm = await getManager();
-    const streamName = streamNameFor(streamId);
 
     const streamConfig = {
       name: streamName,
@@ -123,30 +160,10 @@ export function createStreamer(config: StreamerConfig): Streamer {
       if (!message.includes('already in use')) {
         throw err;
       }
-      // The stream exists with a different configuration. Retention policy
-      // cannot be updated in place; streams created by pre-fix versions used
-      // Interest retention (which retains nothing without consumers), so
-      // recreating them is lossless and migrates them to Limits.
-      const info = await jsm.streams.info(streamName);
-      if (info.config.retention !== RetentionPolicy.Limits) {
-        try {
-          await jsm.streams.delete(streamName);
-        } catch {
-          // A concurrent worker may have already deleted it.
-        }
-        try {
-          await jsm.streams.add(streamConfig);
-        } catch (recreateErr) {
-          const recreateMessage =
-            recreateErr instanceof Error ? recreateErr.message : String(recreateErr);
-          if (!recreateMessage.includes('already in use')) {
-            throw recreateErr;
-          }
-        }
-      }
     }
 
-    initializedStreams.add(streamId);
+    initializedStreams.add(streamName);
+    return streamName;
   }
 
   /**
@@ -154,9 +171,8 @@ export function createStreamer(config: StreamerConfig): Streamer {
    * whether the EOF marker has been written. The EOF marker is always the
    * last message when present, so a single last-message lookup suffices.
    */
-  async function getTailState(streamId: string): Promise<{ dataCount: number; done: boolean }> {
+  async function getTailState(streamName: string): Promise<{ dataCount: number; done: boolean }> {
     const jsm = await getManager();
-    const streamName = streamNameFor(streamId);
     const info = await jsm.streams.info(streamName);
     const messages = info.state.messages;
     if (messages === 0) {
@@ -173,58 +189,143 @@ export function createStreamer(config: StreamerConfig): Streamer {
     return { dataCount: done ? messages - 1 : messages, done };
   }
 
-  return {
-    async writeToStream(
-      name: string,
-      _runId: string | Promise<string>,
-      chunk: string | Uint8Array,
-    ): Promise<void> {
-      // Await runId if it's a promise
-      const runId = await _runId;
-
-      await ensureStream(name);
-      await registerStreamForRun(runId, name);
-
-      const streamName = streamNameFor(name);
-      const subject = `${streamName}.data`;
-
-      const data = chunk instanceof Uint8Array ? chunk : new TextEncoder().encode(chunk);
-
-      // Publish chunk to JetStream with headers
-      const h = createHeaders();
-      h.set('X-Content-Type', 'application/octet-stream');
-      h.set('X-EOF', 'false');
-      const jetstream = await getJetStream();
-      await jetstream.publish(subject, data, { headers: h });
-    },
-
-    async closeStream(name: string, _runId: string | Promise<string>): Promise<void> {
-      // Await runId if it's a promise
-      const runId = await _runId;
-
-      await ensureStream(name);
-      await registerStreamForRun(runId, name);
-
-      const streamName = streamNameFor(name);
-      const subject = `${streamName}.data`;
-
-      // Publish EOF marker
-      const h = createHeaders();
-      h.set('X-Content-Type', 'application/octet-stream');
-      h.set('X-EOF', 'true');
-      const jetstream = await getJetStream();
-      await jetstream.publish(subject, new Uint8Array(0), { headers: h });
-    },
-
-    async listStreamsByRunId(runId: string): Promise<string[]> {
-      const bucket = await getStreamsByRunBucket();
-      // Drain the key listing before issuing gets: the keys() iterator drops
-      // buffered keys when the consumer awaits unrelated work between reads.
-      const keys: string[] = [];
-      const iter = await bucket.keys(`${runId}.>`);
-      for await (const key of iter) {
-        keys.push(key);
+  async function publishChunk(
+    streamName: string,
+    data: Uint8Array,
+    eof: boolean,
+    writer?: { id: string; seq: number; last: number },
+  ) {
+    const js = await getJetStream();
+    const manager = await getManager();
+    const h = createHeaders();
+    h.set('X-Content-Type', 'application/octet-stream');
+    h.set('X-EOF', String(eof));
+    if (writer) {
+      h.set('Workflow-Writer', writer.id);
+      h.set('Workflow-Writer-Seq', String(writer.seq));
+    }
+    for (let attempt = 0; attempt < 16; attempt++) {
+      const tail = await manager.streams.getMessage(streamName, {
+        last_by_subj: streamName + '.data',
+      });
+      if (tail && isEofMessage(tail)) {
+        if (eof) return tail.seq;
+        throw new Error('Cannot write to a closed stream');
       }
+      const last = tail?.seq ?? 0;
+      if (writer && last !== writer.last) return null;
+      try {
+        return (
+          await js.publish(streamName + '.data', data, {
+            headers: h,
+            expect: { lastSequence: last },
+          })
+        ).seq;
+      } catch (error) {
+        if (
+          !(error instanceof JetStreamApiError) ||
+          error.code !== JetStreamApiCodes.StreamWrongLastSequence
+        )
+          throw error;
+        if (writer) return null;
+      }
+    }
+    throw new Error('Stream tail changed during append');
+  }
+
+  async function write(runId: string, name: string, chunk: string | Uint8Array): Promise<void> {
+    const streamName = await ensureStream(runId, name);
+    await registerStreamForRun(runId, name);
+    await assertLive(runId);
+    const data = chunk instanceof Uint8Array ? chunk : new TextEncoder().encode(chunk);
+    await publishChunk(streamName, data, false);
+    try {
+      await assertLive(runId);
+    } catch (error) {
+      if (RunExpiredError.is(error)) await (await getManager()).streams.purge(streamName);
+      throw error;
+    }
+  }
+
+  const streams: Streamer['streams'] = {
+    createWriteSession(runId, name, { writerId }) {
+      let scanned = 0;
+      let next = 0;
+      let pending = Promise.resolve();
+      async function group(seq: number, chunks: (string | Uint8Array)[]) {
+        if (!Number.isSafeInteger(seq) || seq < 0)
+          throw new RangeError('Invalid stream writer sequence');
+        const target = await ensureStream(runId, name);
+        await registerStreamForRun(runId, name);
+        const manager = await getManager();
+        for (let attempt = 0; attempt < 16; attempt++) {
+          await assertLive(runId);
+          const info = await manager.streams.info(target);
+          while (scanned < info.state.last_seq) {
+            const item = await manager.streams.getMessage(target, { seq: scanned + 1 });
+            if (!item) throw new Error('Writer history has expired');
+            if (isEofMessage(item)) throw new Error('Cannot write to a closed stream');
+            if (item.header.get('Workflow-Writer') === writerId) {
+              if (Number(item.header.get('Workflow-Writer-Seq')) !== next)
+                throw new Error('Writer sequence gap');
+              next++;
+            }
+            scanned++;
+          }
+          if (seq > next) throw new RangeError('Invalid stream writer sequence');
+          while (next < seq + chunks.length) {
+            const chunk = chunks[next - seq];
+            const data = typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk;
+            const slot = await publishChunk(target, data, false, {
+              id: writerId,
+              seq: next,
+              last: scanned,
+            });
+            if (slot === null) break;
+            scanned = slot;
+            next++;
+          }
+          if (next >= seq + chunks.length) {
+            try {
+              await assertLive(runId);
+            } catch (error) {
+              if (RunExpiredError.is(error)) await manager.streams.purge(target);
+              throw error;
+            }
+            return;
+          }
+        }
+        throw new Error('Stream writer contention');
+      }
+      return {
+        write(seq, chunks) {
+          const write = () => group(seq, chunks);
+          pending = pending.then(write, write);
+          return pending;
+        },
+        close() {
+          pending = pending.then(() => streams.close(runId, name));
+          return pending;
+        },
+      };
+    },
+    write,
+
+    async writeMulti(runId: string, name: string, chunks: (string | Uint8Array)[]): Promise<void> {
+      for (const chunk of chunks) {
+        await write(runId, name, chunk);
+      }
+    },
+
+    async close(runId: string, name: string): Promise<void> {
+      const streamName = await ensureStream(runId, name);
+      await registerStreamForRun(runId, name);
+      await publishChunk(streamName, new Uint8Array(0), true);
+    },
+
+    async list(runId: string): Promise<string[]> {
+      const bucket = await getStreamsByRunBucket();
+      const keys = await listKeys(bucket, `${runId}.>`);
       const names: string[] = [];
       for (const key of keys) {
         const entry = await bucket.get(key);
@@ -236,24 +337,23 @@ export function createStreamer(config: StreamerConfig): Streamer {
       return names;
     },
 
-    async getStreamInfo(name: string, _runId: string): Promise<StreamInfoResponse> {
-      await ensureStream(name);
-      const { dataCount, done } = await getTailState(name);
+    async getInfo(runId: string, name: string): Promise<StreamInfoResponse> {
+      const streamName = await ensureStream(runId, name);
+      const { dataCount, done } = await getTailState(streamName);
       return { tailIndex: dataCount - 1, done };
     },
 
-    async getStreamChunks(
+    async getChunks(
+      runId: string,
       name: string,
-      _runId: string,
       options?: GetChunksOptions,
     ): Promise<StreamChunksResponse> {
-      await ensureStream(name);
+      const streamName = await ensureStream(runId, name);
 
       const limit = Math.min(options?.limit ?? DEFAULT_CHUNK_LIMIT, MAX_CHUNK_LIMIT);
       const startIndex = decodeCursor(options?.cursor);
 
       const jsm = await getManager();
-      const streamName = streamNameFor(name);
 
       const chunks: StreamChunk[] = [];
       let done = false;
@@ -289,17 +389,20 @@ export function createStreamer(config: StreamerConfig): Streamer {
       };
     },
 
-    async readFromStream(name: string, startIndex?: number): Promise<ReadableStream<Uint8Array>> {
-      await ensureStream(name);
+    async get(
+      runId: string,
+      name: string,
+      startIndex?: number,
+    ): Promise<ReadableStream<Uint8Array>> {
+      const streamName = await ensureStream(runId, name);
 
-      const streamName = streamNameFor(name);
       const consumerName = `${streamName}_reader_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
       // Resolve negative startIndex ("start that many chunks before the
       // current end") against the tail before creating the consumer.
       let resolvedStartIndex = startIndex ?? 0;
       if (resolvedStartIndex < 0) {
-        const { dataCount } = await getTailState(name);
+        const { dataCount } = await getTailState(streamName);
         resolvedStartIndex = Math.max(0, dataCount + resolvedStartIndex);
       }
 
@@ -331,6 +434,7 @@ export function createStreamer(config: StreamerConfig): Streamer {
             messages = iter;
 
             for await (const msg of iter) {
+              await assertLive(runId);
               // Check for EOF marker
               const isEof = msg.headers?.get('X-EOF') === 'true';
 
@@ -364,6 +468,16 @@ export function createStreamer(config: StreamerConfig): Streamer {
           messages?.close();
         },
       });
+    },
+  };
+  return {
+    streams,
+    async purgeStreams(runId) {
+      const manager = await getManager();
+      for (const name of await streams.list(runId)) {
+        const target = streamNameFor(runId, name);
+        await manager.streams.purge(target);
+      }
     },
   };
 }

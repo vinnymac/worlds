@@ -1,14 +1,24 @@
 import { randomUUID } from 'node:crypto';
+import { WorkflowWorldError } from '@workflow/errors';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   MessageId,
   parseQueueName,
+  isSingleOrchestratorMessage,
+  singleOrchestratorRunIdOf,
   type Queue,
-  type QueueKind,
+  type QueueBatchResult,
   type QueuePayload,
+  QueuePayloadSchema,
   type ValidQueueName,
 } from '@workflow/world';
-import { createWorkflowUrl } from '@workflow/utils';
+import {
+  createWorkflowUrl,
+  getQueueAuthKey,
+  isWellFormedQueueAuthKey,
+  QUEUE_AUTH_HEADER,
+  setQueueAuthKeySource,
+} from '@workflow/utils';
 import type { Redis } from 'ioredis';
 import { monotonicFactory } from 'ulid';
 import { parse, stringify } from '@fantasticfour/shared';
@@ -16,17 +26,19 @@ import type { MysqlRedisWorldConfig } from './config.js';
 import { debug } from './util.js';
 
 interface MessageEnvelope {
+  createdAt?: number;
+  /** ulid-based id for this message; stable across delivery attempts, which
+   * the runtime relies on for the inline-step ownership lease */
   messageId: string;
+  /** effective idempotency key (caller's, else the messageId fallback), so
+   * ack and dead-letter release the exact reservation `queue()` took */
   idempotencyKey?: string;
   queueName: ValidQueueName;
+  /** 1-indexed attempt counter */
   attempt: number;
+  /** the workflow payload, forwarded as the HTTP fetch body */
   message: QueuePayload;
 }
-
-const QUEUE_PATHNAMES = {
-  workflow: 'flow',
-  step: 'step',
-} as const satisfies Record<QueueKind, string>;
 
 /** How long an idempotency reservation is held (seconds). */
 const IDEMPOTENCY_TTL_SECONDS = 86_400;
@@ -160,22 +172,27 @@ return 1 + tonumber(redis.call('HGET', KEYS[3], redis.sha1hex(ARGV[1])) or 0)
  *
  * KEYS[1] = claims zset, KEYS[2] = delayed zset, KEYS[3] = dlq list,
  * KEYS[4] = idempotency key, KEYS[5] = reclaims hash
- * ARGV[1] = claim token, ARGV[2] = item, ARGV[3] = 'ack' | 'retry' | 'dead',
+ * ARGV[1] = claim token, ARGV[2] = item, ARGV[3] = 'ack' | 'retry' | 'dead' | 'defer',
  * ARGV[4] = release idempotency key ('1' | '0'), ARGV[5] = retry payload,
- * ARGV[6] = retry deliver-at (ms), ARGV[7] = dlq payload (counted attempt)
+ * ARGV[6] = retry deliver-at (ms), ARGV[7] = dlq payload (counted attempt),
+ * ARGV[8] = suspension idempotency TTL (ms), or '0'
  */
 const SETTLE_SCRIPT = `
 if redis.call('ZREM', KEYS[1], ARGV[1] .. ARGV[2]) == 0 then
   return 0
 end
-redis.call('HDEL', KEYS[5], redis.sha1hex(ARGV[2]))
-if ARGV[3] == 'retry' then
+if ARGV[3] ~= 'defer' then
+  redis.call('HDEL', KEYS[5], redis.sha1hex(ARGV[2]))
+end
+if ARGV[3] == 'retry' or ARGV[3] == 'defer' then
   redis.call('ZADD', KEYS[2], ARGV[6], ARGV[5])
 elseif ARGV[3] == 'dead' then
   redis.call('LPUSH', KEYS[3], ARGV[7])
 end
 if ARGV[4] == '1' then
   redis.call('DEL', KEYS[4])
+elseif ARGV[8] ~= '0' then
+  redis.call('PEXPIRE', KEYS[4], ARGV[8])
 end
 return 1
 `;
@@ -216,9 +233,11 @@ function computeBackoffMs(attempt: number, config: MysqlRedisWorldConfig): numbe
 /**
  * MySQL-Redis queue.
  *
- * Two Redis lists per world (`${prefix}flows`, `${prefix}steps`) carry queued
- * envelopes. `queue()` LPUSHes; workers BRPOPLPUSH onto a processing list and
- * dispatch via HTTP fetch to `${baseUrl}/.well-known/workflow/v1/{flow|step}`.
+ * One Redis list per world (`${prefix}flows`) carries queued envelopes. Steps
+ * travel on the workflow topic (v5 retired the step queue kind) and execute in
+ * the combined flow handler. `queue()` LPUSHes; workers BRPOPLPUSH onto a
+ * processing list and dispatch via HTTP fetch to
+ * `${baseUrl}/.well-known/workflow/v1/flow`.
  *
  * Durability model (at-least-once):
  * - Delayed deliveries (enqueue delaySeconds, retry backoff, 503 suspension)
@@ -236,12 +255,13 @@ function computeBackoffMs(attempt: number, config: MysqlRedisWorldConfig): numbe
  *
  * Envelopes are serialized with the shared tagged-JSON codec so Uint8Array
  * values (e.g. the CBOR-transport `runInput.input` on workflow messages)
- * survive the queue round-trip intact.
+ * survive the queue round-trip intact. A suspension dispatches its steps and
+ * waits as one parallel batch of messages; each is an independent envelope.
  */
 export function createQueue(
   redis: Redis,
   config: MysqlRedisWorldConfig,
-): Queue & { start(): Promise<void>; stop(): void } {
+): Queue & { start(): Promise<void>; stop(): void; close(): Promise<void> } {
   const generateMessageId = monotonicFactory();
   const maxAttempts = config.maxAttempts ?? 5;
   const httpTimeoutMs = config.httpTimeoutMs ?? 300_000;
@@ -260,10 +280,7 @@ export function createQueue(
   const reclaimsTtlMs = Math.max(RECLAIMS_TTL_MS, leaseMs * 2);
 
   const prefix = config.jobPrefix || 'workflow_';
-  const Queues = {
-    workflow: `${prefix}flows`,
-    step: `${prefix}steps`,
-  } as const satisfies Record<QueueKind, string>;
+  const flowsList = `${prefix}flows`;
 
   let stopped = false;
 
@@ -284,15 +301,15 @@ export function createQueue(
     config.deploymentId ?? 'mysql-redis';
 
   const queue: Queue['queue'] = async (queueName, message, opts) => {
-    const { kind } = parseQueueName(queueName);
-    const keys = keysFor(Queues[kind]);
+    const keys = keysFor(flowsList);
     const messageId = MessageId.parse(`msg_${generateMessageId()}`);
 
     const idempotencyKey = opts?.idempotencyKey ?? messageId;
 
     const envelope: MessageEnvelope = {
+      createdAt: Date.now(),
       messageId,
-      idempotencyKey: opts?.idempotencyKey,
+      idempotencyKey,
       queueName,
       attempt: 1,
       message,
@@ -315,6 +332,38 @@ export function createQueue(
     return { messageId };
   };
 
+  const queueBatch: NonNullable<Queue['queueBatch']> = async (queueName, messages) => {
+    parseQueueName(queueName);
+    const results: QueueBatchResult[] = [];
+    for (const { message, opts } of messages) {
+      if (!QueuePayloadSchema.safeParse(message).success) {
+        results.push({ messageId: null, error: 'Invalid queue payload', retryable: false });
+        continue;
+      }
+      try {
+        const result = await queue(queueName, message, opts);
+        results.push({ messageId: result.messageId });
+      } catch (error: unknown) {
+        const status = WorkflowWorldError.is(error) ? error.status : undefined;
+        results.push({
+          messageId: null,
+          error: error instanceof Error ? error.message : 'Queue publish failed',
+          retryable: status === undefined || status === 429 || status >= 500,
+        });
+      }
+    }
+    return results;
+  };
+
+  const queueAuthKey = process.env.WORKFLOW_QUEUE_AUTH_KEY ?? getQueueAuthKey();
+  if (!isWellFormedQueueAuthKey(queueAuthKey)) {
+    throw new Error('WORKFLOW_QUEUE_AUTH_KEY must be a base64url-encoded 32-byte key');
+  }
+  setQueueAuthKeySource('fantasticfour/workflow-queue', {
+    current: () => queueAuthKey,
+    reload: async () => queueAuthKey,
+  });
+
   const createQueueHandler: Queue['createQueueHandler'] = (queueNamePrefix, handler) => {
     return async (req) => {
       const reqQueueName = req.headers.get('x-vqs-queue-name') as ValidQueueName | null;
@@ -329,14 +378,25 @@ export function createQueue(
       }
 
       const attempt = Number.parseInt(attemptStr, 10);
+      const invocationStartedAt = Date.now();
+      const createdAt = req.headers.get('x-workflow-message-created-at');
+      const deliveryCount = req.headers.get('x-workflow-message-delivery-count');
       try {
         const body = parse<unknown>(await req.text());
         const result = await handler(body, {
           attempt,
+          invocationStartedAt,
+          ...(createdAt ? { createdAt: new Date(createdAt) } : {}),
+          ...(deliveryCount ? { deliveryCount: Number(deliveryCount) } : {}),
           queueName: reqQueueName,
           messageId: reqMessageId,
         });
-        if (result && typeof result.timeoutSeconds === 'number') {
+        if (
+          result !== null &&
+          typeof result === 'object' &&
+          'timeoutSeconds' in result &&
+          typeof result.timeoutSeconds === 'number'
+        ) {
           return Response.json({ timeoutSeconds: result.timeoutSeconds }, { status: 503 });
         }
         return Response.json({ ok: true });
@@ -346,16 +406,21 @@ export function createQueue(
     };
   };
 
-  async function dispatch(envelope: MessageEnvelope, pathname: 'flow' | 'step'): Promise<Response> {
+  async function dispatch(envelope: MessageEnvelope, deliveryCount: number): Promise<Response> {
     const baseUrl = resolveBaseUrl(config);
-    const url = createWorkflowUrl(baseUrl, { type: pathname });
+    const url = createWorkflowUrl(baseUrl, { type: 'flow' });
     return fetch(url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
+        [QUEUE_AUTH_HEADER]: queueAuthKey,
         'x-vqs-queue-name': envelope.queueName,
         'x-vqs-message-id': envelope.messageId,
         'x-vqs-message-attempt': String(envelope.attempt),
+        'x-workflow-message-delivery-count': String(deliveryCount),
+        ...(envelope.createdAt === undefined
+          ? {}
+          : { 'x-workflow-message-created-at': new Date(envelope.createdAt).toISOString() }),
       },
       body: stringify(envelope.message),
       signal: AbortSignal.timeout(httpTimeoutMs),
@@ -364,7 +429,13 @@ export function createQueue(
 
   type Settle =
     | { mode: 'ack'; releaseIdempotencyKey?: string }
-    | { mode: 'retry'; payload: string; deliverAtMs: number }
+    | {
+        mode: 'retry';
+        payload: string;
+        deliverAtMs: number;
+        suspension?: { key: string; ttlMs: number };
+      }
+    | { mode: 'defer'; deliverAtMs: number }
     | { mode: 'dead'; payload: string; releaseIdempotencyKey?: string };
 
   /**
@@ -380,22 +451,25 @@ export function createQueue(
     action: Settle,
   ): Promise<boolean> {
     const keys = keysFor(listKey);
-    const release = action.mode === 'retry' ? undefined : action.releaseIdempotencyKey;
+    const release =
+      action.mode === 'ack' || action.mode === 'dead' ? action.releaseIdempotencyKey : undefined;
+    const suspension = action.mode === 'retry' ? action.suspension : undefined;
     const settled = await workerRedis.eval(
       SETTLE_SCRIPT,
       5,
       keys.claims,
       keys.delayed,
       keys.dlq,
-      keys.idempotency(release ?? ''),
+      keys.idempotency(release ?? suspension?.key ?? ''),
       keys.reclaims,
       token,
       item,
       action.mode,
       release ? '1' : '0',
-      action.mode === 'retry' ? action.payload : '',
-      action.mode === 'retry' ? String(action.deliverAtMs) : '0',
+      action.mode === 'retry' ? action.payload : item,
+      'deliverAtMs' in action ? String(action.deliverAtMs) : '0',
       action.mode === 'dead' ? action.payload : '',
+      String(suspension?.ttlMs ?? 0),
     );
     if (settled === 0) {
       debug(`worker skipped stale ${action.mode} on ${listKey}: claim was reclaimed`);
@@ -410,7 +484,6 @@ export function createQueue(
     token: string,
     item: string,
     reclaims: number,
-    kind: QueueKind,
   ): Promise<void> {
     let envelope: MessageEnvelope;
     try {
@@ -436,15 +509,6 @@ export function createQueue(
       if (applied) console.error(`[world-mysql-redis worker] ${message}`);
     };
 
-    // Only lease expiries dead-letter undispatched: a retry payload above a
-    // lowered maxAttempts still gets its delivery.
-    if (reclaims > 0 && envelope.attempt > maxAttempts) {
-      await deadLetter(
-        `dead-lettering ${envelope.messageId}: lease expired ${reclaims} time(s), exhausting ${maxAttempts} attempts`,
-      );
-      return;
-    }
-
     const retryOrDeadLetter = async (reason: string) => {
       if (envelope.attempt < maxAttempts) {
         const next: MessageEnvelope = { ...envelope, attempt: envelope.attempt + 1 };
@@ -461,8 +525,38 @@ export function createQueue(
       }
     };
 
+    const runId = singleOrchestratorRunIdOf(envelope.message);
+    const lease = runId ? `${listKey}:orchestrator:${runId}` : undefined;
+    const owner = randomUUID();
+    let leased = false;
     try {
-      const response = await dispatch(envelope, QUEUE_PATHNAMES[kind]);
+      if (lease) {
+        leased = (await workerRedis.set(lease, owner, 'PX', leaseMs, 'NX')) === 'OK';
+        if (!leased) {
+          await settle(workerRedis, listKey, token, item, {
+            mode: 'defer',
+            deliverAtMs: Date.now() + 250,
+          });
+          return;
+        }
+      }
+      // Only lease expiries dead-letter undispatched: a retry payload above a
+      // lowered maxAttempts still gets its delivery.
+      if (reclaims > 0 && envelope.attempt > maxAttempts) {
+        await deadLetter(
+          `dead-lettering ${envelope.messageId}: lease expired ${reclaims} time(s), exhausting ${maxAttempts} attempts`,
+        );
+        return;
+      }
+
+      const deliveryKey = `${listKey}:delivery-count:${envelope.messageId}`;
+      const count = await workerRedis.eval(
+        "local count = redis.call('INCR', KEYS[1]); redis.call('EXPIRE', KEYS[1], 2678400); return count",
+        1,
+        deliveryKey,
+      );
+      if (typeof count !== 'number') throw new Error('Invalid Redis delivery count');
+      const response = await dispatch(envelope, count);
 
       if (response.ok) {
         await settle(workerRedis, listKey, token, item, {
@@ -484,15 +578,26 @@ export function createQueue(
         if (
           parsed &&
           typeof parsed === 'object' &&
-          typeof (parsed as { timeoutSeconds?: unknown }).timeoutSeconds === 'number'
+          'timeoutSeconds' in parsed &&
+          typeof parsed.timeoutSeconds === 'number' &&
+          Number.isFinite(parsed.timeoutSeconds) &&
+          parsed.timeoutSeconds >= 0
         ) {
-          // Suspension: redeliver the same envelope (attempt unchanged, but
-          // keeping any counted reclaims) after the requested timeout.
-          const timeoutMs = (parsed as { timeoutSeconds: number }).timeoutSeconds * 1000;
+          const timeoutMs = Math.min(parsed.timeoutSeconds, 86400) * 1000;
+          const next =
+            isSingleOrchestratorMessage(envelope.message) && timeoutMs > 0
+              ? stringify({ ...envelope, attempt: envelope.attempt + 1 })
+              : counted;
           await settle(workerRedis, listKey, token, item, {
             mode: 'retry',
-            payload: counted,
+            payload: next,
             deliverAtMs: Date.now() + timeoutMs,
+            suspension: envelope.idempotencyKey
+              ? {
+                  key: envelope.idempotencyKey,
+                  ttlMs: Math.ceil(timeoutMs) + IDEMPOTENCY_TTL_SECONDS * 1000,
+                }
+              : undefined,
           });
           return;
         }
@@ -502,10 +607,23 @@ export function createQueue(
     } catch (error) {
       console.error(`[world-mysql-redis worker] dispatch error on ${listKey}:`, error);
       await retryOrDeadLetter(String(error));
+    } finally {
+      if (leased && lease) {
+        await workerRedis
+          .eval(
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end",
+            1,
+            lease,
+            owner,
+          )
+          .catch((error: unknown) =>
+            console.error('Could not release Workflow orchestrator lease', error),
+          );
+      }
     }
   }
 
-  async function worker(kind: QueueKind, listKey: string) {
+  async function worker(listKey: string) {
     // `duplicate()` copies the parent's options, and auto-pipelining is a
     // storage-side setting: batching a blocking BRPOPLPUSH with other
     // commands would stall them behind it, so it is turned off here.
@@ -545,7 +663,7 @@ export function createQueue(
           debug(`worker ${listKey} item was reclaimed before its claim`);
           continue;
         }
-        await processItem(workerRedis, listKey, token, item, claimed - 1, kind);
+        await processItem(workerRedis, listKey, token, item, claimed - 1);
       }
     } finally {
       await workerRedis.quit();
@@ -604,30 +722,40 @@ export function createQueue(
     }
   }
 
+  const workerLoops: Promise<void>[] = [];
+
   function startWorkers() {
     const concurrency = config.queueConcurrency || 10;
-    const entries = Object.entries(Queues) as [QueueKind, string][];
-    entries.forEach(([kind, listKey]) => {
-      maintenance(listKey).catch((error) => {
-        console.error(`[world-mysql-redis] Maintenance loop for ${listKey} crashed:`, error);
-      });
-      for (let i = 0; i < concurrency; i++) {
-        worker(kind, listKey).catch((error) => {
-          console.error(`[world-mysql-redis] Worker for ${listKey} crashed:`, error);
-        });
-      }
-    });
+    workerLoops.push(
+      maintenance(flowsList).catch((error: unknown) => {
+        console.error(`[world-mysql-redis] Maintenance loop for ${flowsList} crashed:`, error);
+      }),
+    );
+    for (let i = 0; i < concurrency; i++) {
+      workerLoops.push(
+        worker(flowsList).catch((error: unknown) => {
+          console.error(`[world-mysql-redis] Worker for ${flowsList} crashed:`, error);
+        }),
+      );
+    }
   }
 
   return {
+    queueAuthMode: 'loopback' as const,
     createQueueHandler,
     getDeploymentId,
     queue,
+    queueBatch,
     async start() {
       startWorkers();
     },
     stop() {
       stopped = true;
+    },
+    async close() {
+      stopped = true;
+      await Promise.all(workerLoops);
+      workerLoops.length = 0;
     },
   };
 }

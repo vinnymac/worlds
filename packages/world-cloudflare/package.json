@@ -1,7 +1,7 @@
 {
   "name": "@fantasticfour/world-cloudflare",
   "version": "2.4.3",
-  "description": "Cloudflare Durable Objects World implementation with edge-native SQLite storage and global <10ms latency",
+  "description": "Workflow SDK backend for Cloudflare Workers, Queues and SQLite-backed Durable Objects",
   "keywords": [
     "cloudflare",
     "durable-functions",
@@ -18,7 +18,8 @@
     "directory": "packages/world-cloudflare"
   },
   "files": [
-    "dist"
+    "dist",
+    "example"
   ],
   "type": "module",
   "exports": {
@@ -40,10 +41,11 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "clean": "rm -rf dist",
-    "test": "vitest run",
+    "test": "tsdown --config tsdown.conformance.config.ts && vitest run && pnpm test:workers && pnpm test:runtime",
     "test:workers": "vitest run --config vitest.workers.config.ts",
-    "test:all": "pnpm test && pnpm test:workers",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json"
+    "test:all": "pnpm test",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json",
+    "test:runtime": "pnpm build && node --test test/runtime.test.mjs"
   },
   "dependencies": {
     "@workflow/errors": "catalog:",
@@ -52,20 +54,17 @@
     "ulid": "catalog:"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "0.19.1",
-    "@cloudflare/workers-types": "^5.20260818.1",
+    "@cloudflare/vitest-plugin": "1.11.1",
+    "@cloudflare/workers-types": "^5.20261207.1",
     "@fantasticfour/shared": "workspace:*",
     "@fantasticfour/testing": "workspace:*",
     "@types/node": "catalog:",
     "@workflow/world-testing": "catalog:",
-    "miniflare": "4.20260730.0",
+    "miniflare": "5.20261207.1",
     "tsdown": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
-    "wrangler": "4.116.0"
+    "wrangler": "4.172.1"
   },
-  "volta": {
-    "extends": "../../package.json"
-  },
-  "packageManager": "pnpm@11.22.0"
+  "packageManager": "pnpm@12.28.0"
 }

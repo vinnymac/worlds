@@ -1,10 +1,11 @@
 import { setTimeout } from 'node:timers/promises';
 import { RedisContainer } from '@testcontainers/redis';
-import { PreconditionFailedError } from '@workflow/errors';
 import { expectRejectedWith } from '@fantasticfour/testing';
 import type { Event } from '@workflow/world';
+import { eventIdToSlot, FIRST_EVENT_SLOT, slotToEventId } from '@workflow/world';
 import { Redis } from 'ioredis';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, test } from 'vitest';
+import { decodeTime, ulid } from 'ulid';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, test, vi } from 'vitest';
 import {
   createEventsStorage,
   createHooksStorage,
@@ -76,7 +77,7 @@ describe('Storage (Redis integration)', () => {
 
   beforeAll(async () => {
     // Start Redis container
-    container = await new RedisContainer('redis:7-alpine').start();
+    container = await new RedisContainer('redis:8-alpine').start();
     const redisUrl = container.getConnectionUrl();
 
     // Initialize Redis client and storage
@@ -275,26 +276,6 @@ describe('Storage (Redis integration)', () => {
       it('should throw error for non-existent step', async () => {
         await expect(steps.get(testRunId, 'missing-step')).rejects.toMatchObject({ status: 404 });
       });
-
-      it('should find step by stepId without runId using SCAN', async () => {
-        const created = await createStep(testRunId, {
-          stepId: 'unique-step-scan-test',
-          stepName: 'test-step',
-          input: ['input1'],
-        });
-
-        // Retrieve without runId (uses SCAN instead of KEYS)
-        const retrieved = await steps.get(undefined, 'unique-step-scan-test');
-        expect(retrieved.stepId).toBe(created.stepId);
-        expect(retrieved.runId).toBe(testRunId);
-        expect(retrieved.stepName).toBe('test-step');
-      });
-
-      it('should throw 404 when step not found without runId', async () => {
-        await expect(steps.get(undefined, 'nonexistent-step-id')).rejects.toMatchObject({
-          status: 404,
-        });
-      });
     });
 
     describe('update via events', () => {
@@ -360,10 +341,35 @@ describe('Storage (Redis integration)', () => {
         });
 
         expect(result.event?.runId).toBe(testRunId);
-        expect(result.event?.eventId).toMatch(/^wevt_/);
+        expect(result.event?.eventId).toMatch(/^evnt_\d{26}$/);
         expect(result.event?.eventType).toBe('step_started');
         expect(result.event?.correlationId).toBe('corr_123');
         expect(result.event?.createdAt).toBeInstanceOf(Date);
+      });
+
+      it('mirrors each committed event into the run stream', async () => {
+        await createStep(testRunId, { stepId: 'corr_mirror', stepName: 'test-step' });
+        await events.create(testRunId, { eventType: 'step_started', correlationId: 'corr_mirror' });
+
+        const logged = await events.list({ runId: testRunId, pagination: {} });
+        const mirrored = await redis.xrange(`${keyPrefix}events:stream:${testRunId}`, '-', '+');
+        const fields = mirrored.map(([, f]) => ({
+          eventId: f[f.indexOf('eventId') + 1],
+          eventType: f[f.indexOf('eventType') + 1],
+          payloadId: JSON.parse(f[f.indexOf('payload') + 1]).eventId,
+        }));
+        expect(fields).toEqual(
+          logged.data.map((e) => ({
+            eventId: e.eventId,
+            eventType: e.eventType,
+            payloadId: e.eventId,
+          })),
+        );
+        expect(fields.map((f) => f.eventType)).toEqual([
+          'run_created',
+          'step_created',
+          'step_started',
+        ]);
       });
 
       it('should create a new event with null byte in payload', async () => {
@@ -386,7 +392,7 @@ describe('Storage (Redis integration)', () => {
         });
 
         expect(result.event?.runId).toBe(testRunId);
-        expect(result.event?.eventId).toMatch(/^wevt_/);
+        expect(result.event?.eventId).toMatch(/^evnt_\d{26}$/);
         expect(result.event?.eventType).toBe('step_failed');
         expect(result.event?.correlationId).toBe('corr_123');
         expect(result.event?.createdAt).toBeInstanceOf(Date);
@@ -438,6 +444,7 @@ describe('Storage (Redis integration)', () => {
 
         const result = await events.listByCorrelationId({
           correlationId,
+          runId: testRunId,
           pagination: {},
         });
 
@@ -483,6 +490,7 @@ describe('Storage (Redis integration)', () => {
 
         const result = await events.listByCorrelationId({
           correlationId: hookId,
+          runId: testRunId,
           pagination: {},
         });
 
@@ -500,8 +508,8 @@ describe('Storage (Redis integration)', () => {
       const sharedCorrelationId = 'hook-shared-correlation';
 
       // A hook is addressable from any run, so two runs can emit events under
-      // one correlation id. Interleave them three apiece so an unscoped lookup
-      // alternates between the runs.
+      // one correlation id. Interleave them three apiece so a scoped lookup
+      // has cross-run traffic to exclude.
       async function seedInterleavedRuns() {
         const runA = await createRun();
         const runB = await createRun();
@@ -561,23 +569,17 @@ describe('Storage (Redis integration)', () => {
         expect(result.hasMore).toBe(false);
       });
 
-      it('should list every run when runId is omitted', async () => {
+      it('should keep the other run invisible from either scope', async () => {
         const seeded = await seedInterleavedRuns();
 
         const result = await events.listByCorrelationId({
           correlationId: sharedCorrelationId,
+          runId: seeded.runB,
           pagination: {},
         });
 
-        // Also pins the interleaving the scoped pagination test relies on.
-        expect(result.data.map((e) => e.eventId)).toEqual([
-          seeded.a[0],
-          seeded.b[0],
-          seeded.a[1],
-          seeded.b[1],
-          seeded.a[2],
-          seeded.b[2],
-        ]);
+        expect(result.data.map((e) => e.eventId)).toEqual(seeded.b);
+        expect(result.data.every((e) => e.runId === seeded.runB)).toBe(true);
         expect(result.hasMore).toBe(false);
       });
 
@@ -637,7 +639,10 @@ describe('Storage (Redis integration)', () => {
       expect(listResult.data[0].stepId).toBe(stepId);
 
       // Exactly ONE step_created event in the correlation log
-      const eventList = await events.listByCorrelationId({ correlationId: stepId });
+      const eventList = await events.listByCorrelationId({
+        correlationId: stepId,
+        runId: run.runId,
+      });
       const created = eventList.data.filter((e) => e.eventType === 'step_created');
       expect(created).toHaveLength(1);
     });
@@ -800,7 +805,10 @@ describe('Storage (Redis integration)', () => {
         }),
       ).rejects.toMatchObject({ name: 'EntityConflictError' });
 
-      const eventList = await events.listByCorrelationId({ correlationId: 'wait-dup' });
+      const eventList = await events.listByCorrelationId({
+        correlationId: 'wait-dup',
+        runId: testRunId,
+      });
       expect(eventList.data.filter((e) => e.eventType === 'wait_created')).toHaveLength(1);
     });
 
@@ -827,7 +835,10 @@ describe('Storage (Redis integration)', () => {
         }),
       ).rejects.toMatchObject({ name: 'EntityConflictError' });
 
-      const eventList = await events.listByCorrelationId({ correlationId: 'wait-once' });
+      const eventList = await events.listByCorrelationId({
+        correlationId: 'wait-once',
+        runId: testRunId,
+      });
       expect(eventList.data.filter((e) => e.eventType === 'wait_completed')).toHaveLength(1);
     });
 
@@ -851,7 +862,10 @@ describe('Storage (Redis integration)', () => {
       expect(fulfilled).toHaveLength(1);
       expectRejectedWith(results, 'EntityConflictError');
 
-      const eventList = await events.listByCorrelationId({ correlationId: 'wait-race' });
+      const eventList = await events.listByCorrelationId({
+        correlationId: 'wait-race',
+        runId: testRunId,
+      });
       expect(eventList.data.filter((e) => e.eventType === 'wait_completed')).toHaveLength(1);
     });
 
@@ -890,7 +904,10 @@ describe('Storage (Redis integration)', () => {
         }),
       ).rejects.toMatchObject({ name: 'EntityConflictError' });
 
-      const eventList = await events.listByCorrelationId({ correlationId: 'hook-same-claim' });
+      const eventList = await events.listByCorrelationId({
+        correlationId: 'hook-same-claim',
+        runId: testRunId,
+      });
       expect(eventList.data.map((e) => e.eventType)).toEqual(['hook_created']);
 
       // The token mapping still resolves to the original hook
@@ -926,6 +943,191 @@ describe('Storage (Redis integration)', () => {
       const byToken = await _hooks.getByToken('contested-token');
       expect(byToken.hookId).toBe('hook-owner');
       expect(byToken.runId).toBe(testRunId);
+    });
+
+    it('keeps a retained hook past its run until the retention passes', async () => {
+      const owner = await createRun();
+      const until = new Date(Date.now() + 3_600_000);
+      const created = await events.create(owner.runId, {
+        eventType: 'hook_created',
+        correlationId: 'kept-hook',
+        eventData: { token: 'kept-token', tokenRetentionUntil: until },
+      });
+      expect(created.hook?.tokenRetentionUntil).toEqual(until);
+      await events.create(owner.runId, { eventType: 'run_started' });
+      await events.create(owner.runId, { eventType: 'run_completed', eventData: { output: [] } });
+
+      expect(await _hooks.getByToken('kept-token')).toMatchObject({
+        hookId: 'kept-hook',
+        runId: owner.runId,
+        tokenRetentionUntil: until,
+      });
+      await expect(
+        events.create(owner.runId, {
+          eventType: 'hook_received',
+          correlationId: 'kept-hook',
+          eventData: { token: 'kept-token', payload: ['late'] },
+        }),
+      ).rejects.toThrow();
+      const other = await createRun();
+      const conflict = await events.create(other.runId, {
+        eventType: 'hook_created',
+        correlationId: 'early-hook',
+        eventData: { token: 'kept-token' },
+      });
+      expect(conflict.event).toMatchObject({
+        eventType: 'hook_conflict',
+        eventData: { conflictingRunId: owner.runId },
+      });
+
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        vi.setSystemTime(until.getTime() + 1_000);
+        await expect(_hooks.getByToken('kept-token')).rejects.toMatchObject({
+          name: 'HookNotFoundError',
+        });
+        const taken = await events.create(other.runId, {
+          eventType: 'hook_created',
+          correlationId: 'late-hook',
+          eventData: { token: 'kept-token' },
+        });
+        expect(taken.event?.eventType).toBe('hook_created');
+        expect(taken.hook?.claimedFrom).toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(await _hooks.getByToken('kept-token')).toMatchObject({ hookId: 'late-hook' });
+      await expect(_hooks.get('kept-hook')).rejects.toMatchObject({ name: 'HookNotFoundError' });
+    });
+
+    it('refuses a retention beyond the limit before claiming the token', async () => {
+      await expect(
+        events.create(testRunId, {
+          eventType: 'hook_created',
+          correlationId: 'long-hook',
+          eventData: {
+            token: 'long-token',
+            tokenRetentionUntil: new Date(Date.now() + 31 * 86_400_000),
+          },
+        }),
+      ).rejects.toMatchObject({ name: 'WorkflowWorldError', status: 400 });
+      await expect(_hooks.getByToken('long-token')).rejects.toMatchObject({
+        name: 'HookNotFoundError',
+      });
+    });
+
+    it('transfers a forced token and refuses a resume to the old owner', async () => {
+      await events.create(testRunId, {
+        eventType: 'hook_created',
+        correlationId: 'victim-hook',
+        eventData: { token: 'forced-token' },
+      });
+      const winner = await createRun({ workflowName: 'winner' });
+      const claimed = await events.create(winner.runId, {
+        eventType: 'hook_created',
+        correlationId: 'winner-hook',
+        eventData: { token: 'forced-token', force: true },
+      });
+
+      const from = {
+        runId: testRunId,
+        hookId: 'victim-hook',
+        workflowName: 'test-workflow',
+        deploymentId: 'deployment-123',
+      };
+      expect(claimed.hook?.claimedFrom).toMatchObject(from);
+      expect(claimed.event).toMatchObject({
+        eventType: 'hook_created',
+        eventData: { force: true, forceClaimedFrom: from },
+      });
+      expect(await _hooks.getByToken('forced-token')).toMatchObject({
+        runId: winner.runId,
+        hookId: 'winner-hook',
+        claimedFrom: from,
+      });
+      const victimLog = await events.list({ runId: testRunId });
+      expect(victimLog.data.at(-1)).toMatchObject({
+        eventType: 'hook_disposed',
+        correlationId: 'victim-hook',
+        eventData: {
+          token: 'forced-token',
+          forceClaimedBy: { runId: winner.runId, hookId: 'winner-hook' },
+        },
+      });
+      await expect(
+        events.create(testRunId, {
+          eventType: 'hook_received',
+          correlationId: 'victim-hook',
+          eventData: { token: 'forced-token', payload: ['late'] },
+        }),
+      ).rejects.toMatchObject({
+        name: 'HookForceClaimedError',
+        claimedByRunId: winner.runId,
+        claimedByHookId: 'winner-hook',
+      });
+    });
+
+    it('refuses a force claim against a live owner on spec seven', async () => {
+      const { run: victim } = await events.create(null, {
+        eventType: 'run_created',
+        specVersion: 7,
+        eventData: { deploymentId: 'old', workflowName: 'old-owner', input: [] },
+      });
+      if (!victim) throw new Error('Expected a run');
+      await events.create(victim.runId, {
+        eventType: 'hook_created',
+        correlationId: 'older-hook',
+        specVersion: 7,
+        eventData: { token: 'older-token' },
+      });
+      const result = await events.create(testRunId, {
+        eventType: 'hook_created',
+        correlationId: 'newer-hook',
+        eventData: { token: 'older-token', force: true },
+      });
+      expect(result.hook).toBeUndefined();
+      expect(result.event).toMatchObject({
+        eventType: 'hook_conflict',
+        eventData: {
+          token: 'older-token',
+          conflictingRunId: victim.runId,
+          forceRefusedReason: 'victim-spec-version',
+        },
+      });
+      expect(await _hooks.getByToken('older-token')).toHaveProperty('runId', victim.runId);
+      const victimLog = await events.list({ runId: victim.runId });
+      expect(victimLog.data.map((e) => e.eventType)).toEqual(['run_created', 'hook_created']);
+    });
+
+    it('refuses a delivery that loses the race to a disposal', async () => {
+      await events.create(testRunId, {
+        eventType: 'hook_created',
+        correlationId: 'raced-hook',
+        eventData: { token: 'raced-token' },
+      });
+      // The delivery's existence read passes, then the hook goes away before
+      // its commit: the commit itself must refuse.
+      const original = redis.get.bind(redis);
+      const spy = vi.spyOn(redis, 'get').mockImplementation(async (key) => {
+        const value = await original(key);
+        if (String(key).endsWith('hook:raced-hook')) {
+          spy.mockRestore();
+          await redis.del(String(key));
+        }
+        return value;
+      });
+      await expect(
+        events.create(testRunId, {
+          eventType: 'hook_received',
+          correlationId: 'raced-hook',
+          eventData: { token: 'raced-token', payload: ['late'] },
+        }),
+      ).rejects.toMatchObject({ name: 'HookNotFoundError' });
+      const log = await events.listByCorrelationId({
+        correlationId: 'raced-hook',
+        runId: testRunId,
+      });
+      expect(log.data.map((e) => e.eventType)).toEqual(['hook_created']);
     });
   });
 
@@ -1238,124 +1440,104 @@ describe('Storage (Redis integration)', () => {
     });
   });
 
-  describe('optimistic concurrency (stateUpdatedAt guard)', () => {
-    const runStateKey = (runId: string) => `${keyPrefix}run:state:${runId}`;
-
-    /** Create a run that is running with one completed step, so the per-run
-     * state marker has been advanced by an externally-originated event. */
-    async function runWithMarker() {
+  describe('slot-numbered event ids', () => {
+    it('numbers the log densely from slot 1 in canonical form', async () => {
       const run = await createRun();
       await events.create(run.runId, { eventType: 'run_started' });
-      const step = await createStep(run.runId, { stepId: 'external-step' });
-      await events.create(run.runId, { eventType: 'step_started', correlationId: step.stepId });
-      await events.create(run.runId, {
-        eventType: 'step_completed',
-        correlationId: step.stepId,
-        eventData: { result: 'ok' },
+      await createStep(run.runId, { stepId: 'slot-step' });
+
+      const page = await events.list({ runId: run.runId, pagination: { sortOrder: 'asc' } });
+      expect(page.data.length).toBe(3);
+      page.data.forEach((event, index) => {
+        expect(event.eventId).toBe(slotToEventId(FIRST_EVENT_SLOT + index));
+        expect(eventIdToSlot(event.eventId)).toBe(FIRST_EVENT_SLOT + index);
       });
-      const raw = await redis.get(runStateKey(run.runId));
-      expect(raw).not.toBeNull();
-      return { run, marker: Number(raw) };
-    }
+    });
 
-    it('does not advance the marker on run lifecycle events', async () => {
+    it('settles a concurrent fan-out on distinct consecutive slots', async () => {
       const run = await createRun();
-      await events.create(run.runId, { eventType: 'run_started' });
-      expect(await redis.get(runStateKey(run.runId))).toBeNull();
-    });
-
-    it('advances the marker on an externally-originated step_completed', async () => {
-      const { marker } = await runWithMarker();
-      expect(marker).toBeGreaterThan(0);
-    });
-
-    it('does not advance the marker for a replay-origin create', async () => {
-      const run = await createRun();
-      await events.create(run.runId, { eventType: 'run_started' });
-      const step = await createStep(run.runId, { stepId: 'replay-step' });
-      await events.create(run.runId, { eventType: 'step_started', correlationId: step.stepId });
-      await events.create(
-        run.runId,
-        {
-          eventType: 'step_completed',
-          correlationId: step.stepId,
-          eventData: { result: 'ok' },
-        },
-        { stateUpdatedAt: Date.now() },
-      );
-      expect(await redis.get(runStateKey(run.runId))).toBeNull();
-    });
-
-    it('rejects a strictly older stateUpdatedAt with PreconditionFailedError', async () => {
-      const { run, marker } = await runWithMarker();
-      await expect(
-        events.create(
-          run.runId,
-          {
+      const results = await Promise.all(
+        Array.from({ length: 16 }, (_, i) =>
+          events.create(run.runId, {
             eventType: 'step_created',
-            correlationId: 'stale-step',
-            eventData: { stepName: 'stale', input: [] },
-          },
-          { stateUpdatedAt: marker - 1 },
+            correlationId: `fan-${i}`,
+            eventData: { stepName: 'fan', input: [] },
+          }),
         ),
-      ).rejects.toThrow(PreconditionFailedError);
-      // The guarded write must not have landed.
-      expect(await redis.get(`${keyPrefix}step:${run.runId}:stale-step`)).toBeNull();
+      );
+
+      const slots = results.map((r) => eventIdToSlot(r.event!.eventId)).toSorted((a, b) => a! - b!);
+      // run_created holds slot 1; the fan-out takes 2..17, no holes, no dups.
+      expect(slots).toEqual(Array.from({ length: 16 }, (_, i) => i + 2));
     });
 
-    it('accepts an equal stateUpdatedAt (anti-livelock)', async () => {
-      const { run, marker } = await runWithMarker();
+    it('bumps a stale eventCount and reports the skipped span', async () => {
+      const run = await createRun();
+      await events.create(run.runId, { eventType: 'run_started' });
+      await createStep(run.runId, { stepId: 'ahead-step' });
+
+      // The log holds 3 events; a writer whose snapshot held 1 expects slot 2.
       const result = await events.create(
         run.runId,
         {
-          eventType: 'step_created',
-          correlationId: 'equal-step',
-          eventData: { stepName: 'equal', input: [] },
+          eventType: 'wait_created',
+          correlationId: 'stale-wait',
+          eventData: { resumeAt: new Date() },
         },
-        { stateUpdatedAt: marker },
+        { eventCount: 1 },
       );
-      expect(result.step?.stepId).toBe('equal-step');
+
+      expect(result.event?.eventId).toBe(slotToEventId(4));
+      expect(result.events?.map((e) => e.eventId)).toEqual([slotToEventId(2), slotToEventId(3)]);
+      expect(result.cursor).toBeNull();
+      expect(result.hasMore).toBe(false);
     });
 
-    it('falls open when no stateUpdatedAt is supplied', async () => {
-      const { run } = await runWithMarker();
+    it('reports nothing when the expected slot was free', async () => {
+      const run = await createRun();
+      const result = await events.create(
+        run.runId,
+        { eventType: 'run_started' },
+        { eventCount: 1, skipPreload: true },
+      );
+      expect(result.event?.eventId).toBe(slotToEventId(2));
+      expect(result.events).toBeUndefined();
+    });
+
+    it('accepts a create carrying no eventCount', async () => {
+      const run = await createRun();
       const result = await events.create(run.runId, {
-        eventType: 'step_created',
-        correlationId: 'unguarded-step',
-        eventData: { stepName: 'unguarded', input: [] },
-      });
-      expect(result.step?.stepId).toBe('unguarded-step');
-    });
-
-    it('rejects a stale run_completed without marking the run terminal', async () => {
-      const { run, marker } = await runWithMarker();
-      await expect(
-        events.create(
-          run.runId,
-          { eventType: 'run_completed', eventData: { output: [] } },
-          { stateUpdatedAt: marker - 1 },
-        ),
-      ).rejects.toThrow(PreconditionFailedError);
-
-      const current = await runs.get(run.runId);
-      expect(current.status).toBe('running');
-    });
-
-    it('rejects a stale hook_disposed', async () => {
-      const { run, marker } = await runWithMarker();
-      await events.create(run.runId, {
         eventType: 'hook_created',
-        correlationId: 'hook-guard',
-        eventData: { token: 'token-guard' },
+        correlationId: 'hook-no-count',
+        eventData: { token: 'token-no-count' },
       });
+      expect(result.event?.eventId).toBe(slotToEventId(2));
+      expect(result.events).toBeUndefined();
+    });
 
-      await expect(
-        events.create(
-          run.runId,
-          { eventType: 'hook_disposed', correlationId: 'hook-guard' },
-          { stateUpdatedAt: marker - 1 },
-        ),
-      ).rejects.toThrow(PreconditionFailedError);
+    it('returns the delta after sinceCursor on the success response', async () => {
+      const run = await createRun();
+      const started = await events.create(run.runId, {
+        eventType: 'run_started',
+      });
+      const cursor = started.event!.eventId;
+      await createStep(run.runId, { stepId: 'delta-step' });
+
+      const result = await events.create(
+        run.runId,
+        {
+          eventType: 'hook_created',
+          correlationId: 'hook-delta',
+          eventData: { token: 'token-delta' },
+        },
+        { sinceCursor: cursor },
+      );
+
+      // Everything strictly after the cursor: the step_created plus the
+      // hook_created this call committed.
+      expect(result.events?.map((e) => e.eventType)).toEqual(['step_created', 'hook_created']);
+      expect(result.cursor).toBe(result.event?.eventId);
+      expect(result.hasMore).toBe(false);
     });
   });
 
@@ -1535,6 +1717,210 @@ describe('Storage (Redis integration)', () => {
       const fullList = await events.list({ runId: run.runId });
       const fullEvent = fullList.data.find((e) => e.eventId === created.event!.eventId);
       expect(dataOf(fullEvent)).toEqual({ stepName: 'sendEmail', input: [{ to: 'a@b.c' }] });
+    });
+  });
+
+  describe('pre-slot (v4) run routing', () => {
+    const indexKeyOf = (runId: string) => `${keyPrefix}events:by_run:${runId}`;
+
+    /** Seed a v4-shaped run raw: entity stamped with a pre-slot specVersion
+     * and a `wevt_` ULID log scored by epoch ms, exactly as 4.x wrote it. */
+    async function seedV4Run(specVersion = 3) {
+      const runId = `wrun_${ulid()}`;
+      const now = new Date();
+      const entity = {
+        runId,
+        deploymentId: 'deploy-v4',
+        workflowName: 'v4-workflow',
+        specVersion,
+        input: [],
+        status: 'running' as const,
+        createdAt: now,
+        updatedAt: now,
+        startedAt: now,
+      };
+      await redis.set(`${keyPrefix}run:${runId}`, JSON.stringify(entity));
+      const seedEvent = async (eventType: string, eventData?: unknown) => {
+        const eventId = `wevt_${ulid()}`;
+        await redis.set(
+          `${keyPrefix}event:${runId}:${eventId}`,
+          JSON.stringify({
+            eventType,
+            runId,
+            eventId,
+            createdAt: new Date(),
+            specVersion,
+            eventData,
+          }),
+        );
+        await redis.zadd(
+          indexKeyOf(runId),
+          String(decodeTime(eventId.slice('wevt_'.length))),
+          eventId,
+        );
+        return eventId;
+      };
+      await seedEvent('run_created', {
+        deploymentId: 'deploy-v4',
+        workflowName: 'v4-workflow',
+        input: [],
+      });
+      await seedEvent('run_started');
+      await seedEvent('step_created', { stepName: 'v4-step', input: [] });
+      return { runId };
+    }
+
+    it.each([2, 3, 5])(
+      'routes appends on a v4 run (specVersion %i) to the legacy wevt_ path',
+      async (specVersion) => {
+        const { runId } = await seedV4Run(specVersion);
+        const before = Date.now();
+        const result = await events.create(runId, {
+          eventType: 'wait_completed',
+          correlationId: 'wait-1',
+        });
+
+        // (a) legacy path: wevt_ id with a sane epoch-ms score
+        expect(result.event!.eventId).toMatch(/^wevt_/);
+        const score = Number(await redis.zscore(indexKeyOf(runId), result.event!.eventId));
+        expect(score).toBeGreaterThanOrEqual(before);
+        expect(score).toBeLessThanOrEqual(Date.now());
+
+        // (b) the log never gains an evnt_ id
+        const members = await redis.zrange(indexKeyOf(runId), 0, '-1');
+        expect(members).toHaveLength(4);
+        for (const member of members) {
+          expect(member).toMatch(/^wevt_/);
+        }
+      },
+    );
+
+    it('cancels a v4 run via the legacy path without corrupting the log', async () => {
+      const { runId } = await seedV4Run();
+      const result = await events.create(runId, { eventType: 'run_cancelled' });
+      expect(result.run!.status).toBe('cancelled');
+
+      const members = await redis.zrange(indexKeyOf(runId), 0, '-1');
+      expect(members).toHaveLength(3);
+      for (const member of members) {
+        expect(member).toMatch(/^wevt_/);
+      }
+    });
+
+    it('cancels a v4 run and releases its hooks and waits in one commit', async () => {
+      const { runId } = await seedV4Run();
+      const hookId = `hook_${ulid()}`;
+      const token = `tok-${ulid()}`;
+      await redis.set(`${keyPrefix}hook:${hookId}`, JSON.stringify({ hookId, runId, token }));
+      await redis.set(`${keyPrefix}hooks:by_token:${token}`, hookId);
+      await redis.zadd(`${keyPrefix}hooks:by_run:${runId}`, '1', hookId);
+      await redis.set(`${keyPrefix}wait:${runId}:wait-1`, JSON.stringify({ runId }));
+      await redis.zadd(`${keyPrefix}waits:by_run:${runId}`, '1', 'wait-1');
+      await redis.zadd(`${keyPrefix}runs:by_status:running`, '1', runId);
+
+      await events.create(runId, { eventType: 'run_cancelled' });
+
+      expect(
+        await redis.exists(
+          `${keyPrefix}hook:${hookId}`,
+          `${keyPrefix}hooks:by_token:${token}`,
+          `${keyPrefix}hooks:by_run:${runId}`,
+          `${keyPrefix}wait:${runId}:wait-1`,
+          `${keyPrefix}waits:by_run:${runId}`,
+        ),
+      ).toBe(0);
+      expect(await redis.zscore(`${keyPrefix}runs:by_status:running`, runId)).toBeNull();
+      expect(await redis.zscore(`${keyPrefix}runs:by_status:cancelled`, runId)).not.toBeNull();
+    });
+
+    it('refuses slot-only event types on a v4 run', async () => {
+      const { runId } = await seedV4Run();
+      await expect(
+        events.create(runId, {
+          eventType: 'step_created',
+          correlationId: 'step-new',
+          eventData: { stepName: 'x', input: [] },
+        }),
+      ).rejects.toThrow(/pre-slot run/);
+
+      const members = await redis.zrange(indexKeyOf(runId), 0, '-1');
+      expect(members).toHaveLength(3);
+    });
+
+    it('Lua guard refuses a slot append against a ULID log when routing is bypassed', async () => {
+      // step_completed skips the run validation read, so the specVersion
+      // router never sees the run; only the in-script tail guard is left.
+      const { runId } = await seedV4Run();
+      const stepId = 'v4-step-1';
+      const now = new Date();
+      await redis.set(
+        `${keyPrefix}step:${runId}:${stepId}`,
+        JSON.stringify({
+          runId,
+          stepId,
+          stepName: 'v4-step',
+          status: 'running',
+          input: [],
+          attempt: 1,
+          createdAt: now,
+          updatedAt: now,
+          startedAt: now,
+        }),
+      );
+
+      await expect(
+        events.create(runId, {
+          eventType: 'step_completed',
+          correlationId: stepId,
+          eventData: { result: 'done' },
+        }),
+      ).rejects.toThrow(/event log identity conflict/);
+
+      const members = await redis.zrange(indexKeyOf(runId), 0, '-1');
+      expect(members).toHaveLength(3);
+      for (const member of members) {
+        expect(member).toMatch(/^wevt_/);
+      }
+    });
+
+    it('Lua guard refuses a legacy-mode write against a slot log', async () => {
+      const run = await createRun();
+      // Mis-stamp the entity as pre-slot while the log already holds slot ids
+      const raw = await redis.get(`${keyPrefix}run:${run.runId}`);
+      await redis.set(
+        `${keyPrefix}run:${run.runId}`,
+        raw!.replace(/"specVersion":\d+/, '"specVersion":3'),
+      );
+
+      await expect(
+        events.create(run.runId, { eventType: 'wait_completed', correlationId: 'w1' }),
+      ).rejects.toThrow(/refusing to mint a wevt_ id into a slot log/);
+
+      const members = await redis.zrange(indexKeyOf(run.runId), 0, '-1');
+      for (const member of members) {
+        expect(member).toMatch(/^evnt_/);
+      }
+    });
+
+    it('leaves fresh v5 runs on dense slots from 1', async () => {
+      const run = await createRun();
+      await events.create(run.runId, { eventType: 'run_started' });
+
+      const members = await redis.zrange(indexKeyOf(run.runId), 0, '-1', 'WITHSCORES');
+      const ids = members.filter((_, i) => i % 2 === 0);
+      const scores = members.filter((_, i) => i % 2 === 1).map(Number);
+      expect(ids.map((id) => eventIdToSlot(id))).toEqual([1, 2]);
+      expect(scores).toEqual([1, 2]);
+    });
+
+    it('refuses to create a new run with a pre-slot specVersion', async () => {
+      await expect(
+        events.create(null, {
+          eventType: 'run_created',
+          specVersion: 3,
+          eventData: { deploymentId: 'deploy-v4', workflowName: 'v4-workflow', input: [] },
+        }),
+      ).rejects.toThrow(/pre-slot specVersion/);
     });
   });
 });

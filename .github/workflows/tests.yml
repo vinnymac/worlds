@@ -33,27 +33,27 @@ jobs:
           - package: '@fantasticfour/world-cloudflare'
             images: ''
           - package: '@fantasticfour/world-firestore-tasks'
-            images: 'gcr.io/google.com/cloudsdktool/google-cloud-cli:583.0.0-emulators'
+            images: 'gcr.io/google.com/cloudsdktool/google-cloud-cli:595.0.0-emulators'
           - package: '@fantasticfour/world-mysql'
-            images: 'mysql:8.0'
+            images: 'mysql:9.7'
           - package: '@fantasticfour/world-mysql-redis'
-            images: 'mysql:8.0 redis:7-alpine'
+            images: 'mysql:9.7 redis:8-alpine'
           - package: '@fantasticfour/world-nats-jetstream'
-            images: 'nats:2.10-alpine'
+            images: 'nats:2.15-alpine'
           - package: '@fantasticfour/world-postgres-redis'
-            images: 'postgres:15-alpine redis:7-alpine'
+            images: 'postgres:19-alpine redis:8-alpine'
           - package: '@fantasticfour/world-redis'
-            images: 'redis:7-alpine'
+            images: 'redis:8-alpine'
           - package: '@fantasticfour/world-redis-bullmq'
-            images: 'redis:7-alpine'
+            images: 'redis:8-alpine'
           - package: '@fantasticfour/world-upstash'
-            images: 'ghcr.io/vinnymac/serverless-redis-http:latest redis:7-alpine'
+            images: 'ghcr.io/vinnymac/serverless-redis-http:latest redis:8-alpine'
     env:
       TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
     steps:
       - name: Checkout Repo
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Detached so the image download overlaps pnpm install + build instead of
       # following them. Pulls are network-bound, install/build are CPU-bound, so
@@ -64,7 +64,7 @@ jobs:
       - name: Pre-pull Testcontainers images
         if: matrix.images != ''
         env:
-          PREPULL_IMAGES: testcontainers/ryuk:0.8.1 ${{ matrix.images }}
+          PREPULL_IMAGES: testcontainers/ryuk:0.14.0 ${{ matrix.images }}
         # `|| true` per image: the pre-pull is a latency optimization, not a
         # gate. Testcontainers pulls on demand anyway, so a registry hiccup
         # should slow the run down, not fail it.
@@ -77,10 +77,10 @@ jobs:
           ' > "$RUNNER_TEMP/prepull.log" 2>&1 &
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js 24.x
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.x
           cache: 'pnpm'
@@ -119,13 +119,13 @@ jobs:
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
     steps:
       - name: Checkout Repo
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js 24.x
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.x
           cache: 'pnpm'
@@ -147,13 +147,13 @@ jobs:
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
     steps:
       - name: Checkout Repo
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js 24.x
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.x
           cache: 'pnpm'
@@ -176,7 +176,7 @@ jobs:
       TURBO_TEAM: ${{ vars.TURBO_TEAM }}
     steps:
       - name: Checkout Repo
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Same detach-and-wait shape as the unit legs: the ~1GB emulator image
       # downloads while pnpm install and build run.
@@ -189,10 +189,10 @@ jobs:
           ' > "$RUNNER_TEMP/prepull.log" 2>&1 &
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js 24.x
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.x
           cache: 'pnpm'

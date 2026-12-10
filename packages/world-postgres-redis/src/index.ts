@@ -1,11 +1,16 @@
+import { capabilities } from './capabilities.js';
 import type { Storage, World } from '@workflow/world';
-import { reenqueueActiveRuns, SPEC_VERSION_CURRENT } from '@workflow/world';
+import { mintedSpecVersion, reenqueueActiveRuns, SPEC_VERSION_RATE_LIMITS } from '@workflow/world';
 import { Redis } from 'ioredis';
 import createPostgres from 'postgres';
 import type { PostgresWorldConfig } from './config.js';
 import { createClient, type Drizzle } from './drizzle/index.js';
 import { createHealthCheck, type PostgresRedisHealthResult } from './health.js';
-import { createRunUpdateSubscriber, type RunUpdateListener } from './notify.js';
+import {
+  createRunUpdateSubscriber,
+  type RunStatusWaiter,
+  type RunUpdateListener,
+} from './notify.js';
 import { createQueue, resolveVisibilityMs } from './queue.js';
 import {
   createEventsStorage,
@@ -13,12 +18,19 @@ import {
   createHooksStorage,
   createRunsStorage,
   createStepsStorage,
+  createSnapshotsStorage,
+  startPurgeBackstop,
 } from './storage.js';
 import { createStreamer } from './streamer.js';
 
-function createStorage(drizzle: Drizzle, options: EventsStorageOptions): Storage {
+function createStorage(
+  drizzle: Drizzle,
+  options: EventsStorageOptions,
+  runStatusWaiter: RunStatusWaiter,
+): Storage {
   return {
-    runs: createRunsStorage(drizzle),
+    runs: createRunsStorage(drizzle, runStatusWaiter),
+    experimental_snapshots: createSnapshotsStorage(drizzle),
     events: createEventsStorage(drizzle, options),
     hooks: createHooksStorage(drizzle),
     steps: createStepsStorage(drizzle),
@@ -40,7 +52,10 @@ export function createWorld(
   getHealth(): Promise<PostgresRedisHealthResult>;
   subscribeToRunUpdates(listener: RunUpdateListener): () => void;
 } {
-  // Throws on a bad config before any connection is opened.
+  const requestedSpec = Number(process.env.WORKFLOW_SPEC_VERSION);
+  if (Number.isInteger(requestedSpec) && requestedSpec > SPEC_VERSION_RATE_LIMITS) {
+    throw new Error(`Postgres + Redis World cannot mint Workflow spec ${requestedSpec}`);
+  }
   resolveVisibilityMs(config);
 
   // Create Redis client for queue
@@ -56,21 +71,29 @@ export function createWorld(
   const postgres = createPostgres(config.connectionString);
   const drizzle = createClient(postgres);
   const queue = createQueue(redis, drizzle, config);
-  const storage = createStorage(drizzle, { maxEventsPerRun: config.maxEventsPerRun });
+
+  // LISTEN/NOTIFY subscription for real-time run updates; also the wake
+  // behind runs.waitForTerminalStatus.
+  const runUpdateSubscriber = createRunUpdateSubscriber(postgres);
+
+  const storage = createStorage(
+    drizzle,
+    { maxEventsPerRun: config.maxEventsPerRun, rateLimitScope: config.jobPrefix },
+    runUpdateSubscriber,
+  );
   const streamer = createStreamer(postgres, drizzle);
 
   // Health check (Enhancement 3)
   const getHealth = createHealthCheck(drizzle, redis, queue.outboxRelay);
 
-  // LISTEN/NOTIFY subscription for real-time run updates (Enhancement 2)
-  const runUpdateSubscriber = createRunUpdateSubscriber(postgres);
+  let stopPurgeBackstop: (() => Promise<void>) | undefined;
 
   return {
-    // Declares support for the current spec (CBOR queue transport +
-    // resilient-start runInput bootstrap). Without this, core creates runs at
-    // the baseline spec and never sends runInput through the queue, so a
-    // transiently failed run_created can never be recovered.
-    specVersion: SPEC_VERSION_CURRENT,
+    // Event ids are slot-numbered and allocated at the commit inside the
+    // INSERT, so this World is current-spec compliant by construction (no
+    // pre-assigned positions, no noop sealing needed).
+    specVersion: mintedSpecVersion(process.env, capabilities),
+    capabilities,
     ...storage,
     ...streamer,
     ...queue,
@@ -78,10 +101,13 @@ export function createWorld(
     subscribeToRunUpdates: (listener: RunUpdateListener) => runUpdateSubscriber.subscribe(listener),
     async start() {
       await queue.start();
+      stopPurgeBackstop ??= startPurgeBackstop(drizzle);
       await reenqueueActiveRuns(storage.runs, queue.queue, 'world-postgres-redis');
     },
     async close() {
       await queue.close();
+      await stopPurgeBackstop?.();
+      stopPurgeBackstop = undefined;
       await postgres.end({ timeout: 5 });
       await redis.quit().catch(() => {
         redis.disconnect();
@@ -93,5 +119,5 @@ export function createWorld(
 // Re-export schema for users who want to extend or inspect the database schema
 export type { PostgresWorldConfig } from './config.js';
 export type { PostgresRedisHealthResult } from './health.js';
-export type { RunUpdateListener, RunUpdateNotification } from './notify.js';
+export type { RunStatusWaiter, RunUpdateListener, RunUpdateNotification } from './notify.js';
 export * from './drizzle/schema.js';

@@ -1,17 +1,33 @@
+import { atomicStartHookConformance } from '@workflow/world/test-support/atomic-start-hook-conformance.js';
+import { inBandFenceConformance } from '@workflow/world/test-support/in-band-fence-conformance.js';
 import { GenericContainer, type StartedTestContainer } from 'testcontainers';
 import type { WorkflowRun, Step } from '@workflow/world';
+import {
+  eventIdToSlot,
+  slotToEventId,
+  SPEC_VERSION_CURRENT,
+  SPEC_VERSION_MAX_SUPPORTED,
+} from '@workflow/world';
 import { connect } from '@nats-io/transport-node';
 import { jetstream } from '@nats-io/jetstream';
-import { Kvm } from '@nats-io/kv';
-import { decodeTime, ulid } from 'ulid';
-import { afterAll, beforeAll, describe, expect, it, test } from 'vitest';
-import { expectEventType, expectRejectedWith } from '@fantasticfour/testing';
+import { Bucket, Kvm } from '@nats-io/kv';
+import { ulid } from 'ulid';
+import { afterAll, beforeAll, describe, expect, it, test, vi } from 'vitest';
+import {
+  describeStorageContract,
+  expectEventType,
+  expectRejectedWith,
+} from '@fantasticfour/testing';
+import { parse, stringify } from '@fantasticfour/shared';
 import { createWorld } from '../src/index.js';
-
-/** ULID time of a prefixed id, matching how the runtime derives stateUpdatedAt. */
-function eventTime(eventId: string): number {
-  return decodeTime(eventId.slice(eventId.lastIndexOf('_') + 1));
-}
+import {
+  appendEventAtNextSlot,
+  ensureCreationEvent,
+  findCreationEvent,
+  type CreationEventDeps,
+  type EventLogBuckets,
+  type StoredEventShape,
+} from '../src/storage.js';
 
 describe('Storage (NATS JetStream integration)', () => {
   if (process.platform === 'win32') {
@@ -23,9 +39,508 @@ describe('Storage (NATS JetStream integration)', () => {
   let world: ReturnType<typeof createWorld>;
   let natsUrl: string;
 
+  let peer: ReturnType<typeof createWorld>;
+
+  it('keeps a valid wait completion appendable after termination', async () => {
+    for (const specVersion of [8, 9]) {
+      const { run } = await world.events.create(null, {
+        eventType: 'run_created',
+        specVersion,
+        eventData: { workflowName: 'late-wait', deploymentId: 'd', input: [] },
+      });
+      if (!run) throw new Error('Missing run');
+      const id = run.runId;
+      const createWait = {
+        eventType: 'wait_created' as const,
+        correlationId: 'late',
+        eventData: { resumeAt: new Date() },
+      };
+      await world.events.create(id, createWait);
+      await Promise.allSettled([
+        world.events.create(id, { eventType: 'run_cancelled' }),
+        world.events.create(id, { ...createWait, correlationId: 'racing' }),
+      ]);
+      const before = await world.events.list({ runId: id });
+      const end = before.data.findIndex((e) => e.eventType === 'run_cancelled');
+      expect(end).toBeGreaterThan(0);
+      expect(before.data.slice(end + 1).some((e) => e.eventType === 'wait_created')).toBe(false);
+      await expect(
+        world.events.create(id, { ...createWait, correlationId: 'after' }),
+      ).rejects.toThrow();
+      const complete = {
+        eventType: 'wait_completed' as const,
+        correlationId: 'late',
+        eventData: {},
+      };
+      const fence = { inBand: true as const, expectedSeqInBand: 1 };
+      if (specVersion === 8) {
+        await expect(world.events.create(id, complete, fence)).rejects.toThrow();
+        continue;
+      }
+      await expect(world.events.create(id, complete)).rejects.toMatchObject({
+        status: 409,
+        code: 'wait-completion-in-band-only',
+      });
+      await expect(
+        world.events.create(id, complete, { ...fence, expectedSeqInBand: 0 }),
+      ).rejects.toMatchObject({ status: 412 });
+      const result = await world.events.create(id, complete, fence);
+      expect(result.event?.eventId).toBe(slotToEventId(before.data.length + 1));
+      await expect(
+        world.events.create(id, complete, { ...fence, expectedSeqInBand: 2 }),
+      ).rejects.toMatchObject({ name: 'EntityConflictError' });
+      expect((await world.events.list({ runId: id })).data).toHaveLength(before.data.length + 1);
+    }
+  });
+
+  it('returns one committed hook delivery to concurrent writers and retries', async () => {
+    const { run } = await world.events.create(null, {
+      eventType: 'run_created',
+      eventData: { workflowName: 'resume', deploymentId: 'd', input: [] },
+    });
+    if (!run) throw new Error('Missing run');
+    const id = run.runId;
+    const hook = 'hook_' + crypto.randomUUID();
+    await world.events.create(id, {
+      eventType: 'hook_created',
+      correlationId: hook,
+      eventData: { token: hook },
+    });
+    const receive = {
+      eventType: 'hook_received' as const,
+      correlationId: hook,
+      eventData: { payload: [] },
+    };
+    const params = { resumeId: 'delivery', resumePayloadDigest: 'digest' };
+    const ids = await Promise.all(
+      [world, peer].map(async (w) => (await w.events.create(id, receive, params)).event?.eventId),
+    );
+    expect(ids).toEqual([slotToEventId(3), slotToEventId(3)]);
+    await world.events.create(id, { eventType: 'hook_disposed', correlationId: hook });
+    expect((await peer.events.create(id, receive, params)).event?.eventId).toBe(ids[0]);
+    await expect(
+      world.events.create(id, receive, { ...params, resumePayloadDigest: 'other' }),
+    ).rejects.toMatchObject({ name: 'EntityConflictError' });
+    const events = (await world.events.list({ runId: id })).data.filter(
+      (e) => e.eventType === 'hook_received',
+    );
+    expect(events).toMatchObject([{ resumeId: 'delivery' }]);
+  });
+
+  it('recovers an interrupted resume and keeps the terminal hook until expiry', async () => {
+    expect(world.capabilities?.hookRetention?.active).toBe(true);
+    expect(world.capabilities?.hookResumeDedup).toBe(true);
+    const { run } = await world.events.create(null, {
+      eventType: 'run_created',
+      eventData: { workflowName: 'fault', deploymentId: 'd', input: [] },
+    });
+    if (!run) throw new Error('Missing run');
+    const id = run.runId;
+    const token = 'retained-' + id;
+    const until = new Date(Date.now() + 60000);
+    await world.events.create(id, {
+      eventType: 'hook_created',
+      correlationId: token,
+      eventData: { token, tokenRetentionUntil: until },
+    });
+    const receive = {
+      eventType: 'hook_received' as const,
+      correlationId: token,
+      eventData: { payload: [] },
+    };
+    const params = { resumeId: 'retry', resumePayloadDigest: 'digest' };
+    const create = Bucket.prototype.create;
+    const fault = vi.spyOn(Bucket.prototype, 'create').mockImplementation(function (
+      this: Bucket,
+      ...args
+    ) {
+      if (args[0].endsWith('.hook_resume')) throw new Error('lost resume reply');
+      return create.apply(this, args);
+    });
+    try {
+      await expect(world.events.create(id, receive, params)).rejects.toThrow('lost resume reply');
+    } finally {
+      fault.mockRestore();
+    }
+    expect((await peer.events.create(id, receive, params)).event?.eventId).toBe(slotToEventId(3));
+    await peer.events.create(id, { eventType: 'run_cancelled' });
+    expect((await world.hooks.getByToken(token)).runId).toBe(id);
+    await expect(world.events.create(id, receive)).rejects.toThrow();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(+until + 1);
+      await expect(peer.hooks.getByToken(token)).rejects.toThrow();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('starts dynamic source through the runtime capability gate', async () => {
+    vi.stubEnv('WORKFLOW_EXPERIMENTAL_DYNAMIC_WORKFLOWS', '1');
+    try {
+      const { start } = await import('workflow/api');
+      const run = await start('async function workflow() { "use workflow"; return 42 }', [], {
+        world,
+        experimental_dynamic: { steps: { greet: { stepId: 'step//test//greet' } } },
+      });
+      expect(
+        (await world.runs.get(run.runId, { resolveData: 'all' })).dynamicWorkflowCode,
+      ).toBeInstanceOf(Uint8Array);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  atomicStartHookConformance({
+    name: 'JetStream',
+    storage: () => world,
+    secondEvents: () => peer.events,
+    capabilities: () => world.capabilities,
+    newRunId: () => 'wrun_' + ulid(),
+    retentionReadsAdvanceClock: true,
+    advanceClock(ms) {
+      if (!ms) vi.useRealTimers();
+      else {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(Date.now() + ms);
+      }
+    },
+    async stageUnacknowledgedClaim(runId, token) {
+      const write = Bucket.prototype.create;
+      const fault = vi.spyOn(Bucket.prototype, 'create').mockImplementation(async function (
+        this: Bucket,
+        key,
+        ...args
+      ) {
+        const result = await write.call(this, key, ...args);
+        if (args[0] === '$' + runId) throw new Error('lost start claim reply');
+        return result;
+      });
+      try {
+        await expect(
+          world.events.create(runId, {
+            eventType: 'run_created',
+            eventData: {
+              workflowName: 'fault',
+              deploymentId: 'd',
+              input: [],
+              startHook: { token },
+            },
+          }),
+        ).rejects.toThrow('lost start claim reply');
+      } finally {
+        fault.mockRestore();
+      }
+    },
+  });
+  it('ordinary and start-hook creators agree on slot one', async () => {
+    for (let index = 0; index < 12; index++) {
+      const id = 'wrun_' + ulid();
+      const token = 'race:' + id;
+      const ordinary = {
+        eventType: 'run_created' as const,
+        eventData: { workflowName: 'race', deploymentId: 'd', input: [] },
+      };
+      const start = { ...ordinary, eventData: { ...ordinary.eventData, startHook: { token } } };
+      await Promise.allSettled([world.events.create(id, ordinary), peer.events.create(id, start)]);
+      const run = await world.runs.get(id);
+      if (run.startHook) {
+        expect((await peer.hooks.getByToken(token)).runId).toBe(id);
+        expect((await world.events.create(id, start)).run?.startHook?.token).toBe(token);
+      } else
+        await expect(world.events.create(id, start)).rejects.toMatchObject({
+          reason: 'ordinary_run',
+        });
+      expect((await peer.events.list({ runId: id })).data).toHaveLength(1);
+    }
+  });
+  it('recovers admission after each acknowledged KV write loses its reply', async () => {
+    const put = Bucket.prototype._put;
+    for (let faultAt = 1; ; faultAt++) {
+      const id = 'wrun_' + ulid();
+      const token = 'fault:' + id;
+      const request = {
+        eventType: 'run_created' as const,
+        eventData: { workflowName: 'fault', deploymentId: 'd', input: [], startHook: { token } },
+      };
+      let writes = 0;
+      const fault = vi.spyOn(Bucket.prototype, '_put').mockImplementation(async function (
+        this: Bucket,
+        ...args
+      ) {
+        const revision = await put.call(this, ...args);
+        if (++writes === faultAt) throw new Error('lost KV reply');
+        return revision;
+      });
+      try {
+        await world.events.create(id, request);
+      } catch (error) {
+        expect(error).toMatchObject({ message: 'lost KV reply' });
+      } finally {
+        fault.mockRestore();
+      }
+      expect((await peer.events.create(id, request)).run?.startHook?.token).toBe(token);
+      expect((await peer.events.list({ runId: id })).data).toHaveLength(1);
+      expect((await peer.hooks.getByToken(token)).runId).toBe(id);
+      if (writes < faultAt) break;
+    }
+  });
+  it('finishes a force transfer after every KV mutation loses its reply', async () => {
+    const put = Bucket.prototype._put;
+    const del = Bucket.prototype._deleteOrPurge;
+    for (let faultAt = 1; ; faultAt++) {
+      const victim = (await createRun()).runId;
+      const winner = (await createRun()).runId;
+      const token = 'transfer:' + victim;
+      const oldId = 'hook_' + ulid();
+      const newId = 'hook_' + ulid();
+      await world.events.create(victim, {
+        eventType: 'hook_created',
+        correlationId: oldId,
+        eventData: { token },
+      });
+      const request = {
+        eventType: 'hook_created' as const,
+        correlationId: newId,
+        eventData: { force: true, token },
+      };
+      let writes = 0;
+      let journalWritten = false;
+      const interrupt = () => {
+        if (++writes === faultAt) throw new Error('lost transfer reply');
+      };
+      const puts = vi.spyOn(Bucket.prototype, '_put').mockImplementation(async function (
+        this: Bucket,
+        ...args
+      ) {
+        const result = await put.call(this, ...args);
+        if (this.bucket === 'test_transfers') journalWritten = true;
+        interrupt();
+        return result;
+      });
+      const deletes = vi
+        .spyOn(Bucket.prototype, '_deleteOrPurge')
+        .mockImplementation(async function (this: Bucket, ...args) {
+          await del.call(this, ...args);
+          interrupt();
+        });
+      try {
+        await world.events.create(winner, request);
+      } catch (error) {
+        expect(error).toMatchObject({ message: 'lost transfer reply' });
+      } finally {
+        puts.mockRestore();
+        deletes.mockRestore();
+      }
+      if (journalWritten) {
+        if (faultAt % 3 === 0) await peer.events.list({ runId: victim });
+        if (faultAt % 3 === 1) await peer.events.list({ runId: winner });
+        expect((await peer.hooks.getByToken(token)).hookId).toBe(newId);
+      }
+      expect((await peer.events.create(winner, request)).hook?.claimedFrom?.runId).toBe(victim);
+      expect((await peer.hooks.getByToken(token)).hookId).toBe(newId);
+      await expect(
+        peer.events.create(victim, {
+          eventType: 'hook_received',
+          correlationId: oldId,
+          eventData: { payload: [] },
+        }),
+      ).rejects.toMatchObject({ name: 'HookForceClaimedError', claimedByRunId: winner });
+      expect(
+        (await peer.events.list({ runId: victim })).data.filter(
+          (e) => e.eventType === 'hook_disposed',
+        ),
+      ).toHaveLength(1);
+      expect(
+        (await peer.events.list({ runId: winner })).data.filter(
+          (e) => e.eventType === 'hook_created',
+        ),
+      ).toHaveLength(1);
+      if (writes < faultAt) break;
+    }
+  }, 60000);
+  it('never disposes the victim when a terminal writer wins the destination slot', async () => {
+    for (let iteration = 0; iteration < 10; iteration++) {
+      const victim = (await createRun()).runId;
+      const winner = (await createRun()).runId;
+      const token = 'race:' + winner;
+      await world.events.create(victim, {
+        eventType: 'hook_created',
+        correlationId: 'hook_' + ulid(),
+        eventData: { token },
+      });
+      await Promise.allSettled([
+        world.events.create(winner, {
+          eventType: 'hook_created',
+          correlationId: 'hook_' + ulid(),
+          eventData: { token, force: true },
+        }),
+        peer.events.create(winner, { eventType: 'run_cancelled' }),
+      ]);
+      const events = (await peer.events.list({ runId: winner })).data;
+      const terminal = events.findIndex((e) => e.eventType === 'run_cancelled');
+      expect(terminal).toBeGreaterThan(-1);
+      const creation = events.findIndex((e) => e.eventType === 'hook_created');
+      expect(creation).toBeLessThan(terminal);
+      const disposed = (await peer.events.list({ runId: victim })).data.filter(
+        (e) => e.eventType === 'hook_disposed',
+      );
+      expect(disposed).toHaveLength(creation < 0 ? 0 : 1);
+      if (creation < 0) expect((await peer.hooks.getByToken(token)).runId).toBe(victim);
+    }
+  });
+  it('finishes the winner creation before cancellation when the victim disposal reply stalls', async () => {
+    const victim = (await createRun()).runId;
+    const winner = (await createRun()).runId;
+    const token = 'boundary:' + victim;
+    const oldId = 'hook_' + ulid(),
+      newId = 'hook_' + ulid();
+    await world.events.create(victim, {
+      eventType: 'hook_created',
+      correlationId: oldId,
+      eventData: { token },
+    });
+    let pause = true;
+    let announce!: () => void;
+    let resume!: () => void;
+    const reached = new Promise<void>((resolve) => {
+      announce = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const put = Bucket.prototype._put;
+    const fault = vi.spyOn(Bucket.prototype, '_put').mockImplementation(async function (
+      this: Bucket,
+      key,
+      value,
+      ...args
+    ) {
+      const result = await put.call(this, key, value, ...args);
+      if (
+        pause &&
+        key.startsWith(victim + '.evnt_') &&
+        typeof value === 'string' &&
+        parse<StoredEventShape>(value).eventType === 'hook_disposed'
+      ) {
+        pause = false;
+        announce();
+        await released;
+      }
+      return result;
+    });
+    const transfer = world.events
+      .create(winner, {
+        eventType: 'hook_created',
+        correlationId: newId,
+        eventData: { token, force: true },
+      })
+      .catch((error) => error);
+    try {
+      await reached;
+      await peer.events.create(winner, { eventType: 'run_cancelled' });
+      const page = await peer.events.list({ runId: winner, pagination: { sortOrder: 'asc' } });
+      expect(page.data.slice(-2).map((e) => e.eventType)).toEqual([
+        'hook_created',
+        'run_cancelled',
+      ]);
+      await expect(peer.hooks.getByToken(token)).rejects.toMatchObject({
+        name: 'HookNotFoundError',
+      });
+    } finally {
+      resume();
+      await transfer;
+      fault.mockRestore();
+    }
+  });
+  inBandFenceConformance({
+    name: 'JetStream',
+    events: () => world.events,
+    secondEvents: () => peer.events,
+    capabilities: () => world.capabilities,
+    newRunId: () => null,
+    atRunCreation: 1,
+  });
+  describeStorageContract(() => world);
+
+  it('recovers a rate receipt before another run reserves the same key', async () => {
+    const makeRun = async () =>
+      (
+        await world.events.create(null, {
+          eventType: 'run_created',
+          specVersion: 10,
+          eventData: { workflowName: 'rate', deploymentId: 'd', input: [] },
+        })
+      ).run!.runId;
+    const a = await makeRun();
+    const b = await makeRun();
+    const key = '$tenant.' + a;
+    const call = (correlationId: string) => ({
+      eventType: 'rate_created' as const,
+      correlationId,
+      eventData: {
+        key,
+        limit: 1,
+        periodMs: 60_000,
+        allowReservedKey: true as const,
+        expiresAt: new Date(Date.now() + 90000),
+      },
+    });
+    const options = { inBand: true, expectedSeqInBand: 1 };
+    const update = Bucket.prototype.update;
+    const fault = vi.spyOn(Bucket.prototype, 'update').mockImplementation(function (
+      this: Bucket,
+      ...args
+    ) {
+      if (this.bucket === 'test_events' && args[0].startsWith(a + '.'))
+        throw new Error('receipt copy interrupted');
+      return update.apply(this, args);
+    });
+    try {
+      await expect(world.events.create(a, call('first'), options)).rejects.toThrow(
+        'receipt copy interrupted',
+      );
+    } finally {
+      fault.mockRestore();
+    }
+    const next = await peer.events.create(b, call('second'), options);
+    expect(next.event).toMatchObject({ eventType: 'rate_created', eventData: { key } });
+    expect(next.event).not.toHaveProperty('eventData.allowReservedKey');
+    const history = await peer.events.list({ runId: a });
+    expect(history.data.map((e) => e.eventType)).toEqual(['run_created', 'rate_acquired']);
+    expect(history.snapshot).toEqual({ seq: 2, seqInBand: 2 });
+    await expect(world.events.create(a, call('stale'), options)).rejects.toMatchObject({
+      name: 'InBandSupersededError',
+    });
+    await expect(
+      peer.events.create(
+        b,
+        { eventType: 'rate_acquired', correlationId: 'second', eventData: { createdSlot: 2 } },
+        { inBand: true, expectedSeqInBand: 2 },
+      ),
+    ).rejects.toMatchObject({ name: 'TooEarlyError' });
+  });
+
+  it('refuses out-of-band rate events without consuming a slot', async () => {
+    const created = await world.events.create(null, {
+      eventType: 'run_created',
+      eventData: { deploymentId: 'deployment', workflowName: 'rate', input: [] },
+    });
+    const runId = created.run!.runId;
+    await expect(
+      world.events.create(runId, {
+        eventType: 'rate_acquired',
+        correlationId: 'call',
+        eventData: { createdSlot: 1 },
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect((await world.events.list({ runId })).data).toHaveLength(1);
+  });
+
   async function createRun(workflowName = 'test-workflow'): Promise<WorkflowRun> {
     const result = await world.events.create(null, {
       eventType: 'run_created',
+      specVersion: 8,
       eventData: {
         deploymentId: 'test-deployment',
         workflowName,
@@ -47,7 +562,7 @@ describe('Storage (NATS JetStream integration)', () => {
   }
 
   beforeAll(async () => {
-    container = await new GenericContainer('nats:2.10-alpine')
+    container = await new GenericContainer('nats:2.15-alpine')
       .withExposedPorts(4222)
       .withCommand(['-js'])
       .start();
@@ -56,12 +571,160 @@ describe('Storage (NATS JetStream integration)', () => {
     const port = container.getMappedPort(4222);
     natsUrl = `${host}:${port}`;
     world = createWorld({ nats: natsUrl, keyPrefix: 'test_' });
+    peer = createWorld({ nats: natsUrl, keyPrefix: 'test_' });
     await world.start();
   }, 120_000);
 
   afterAll(async () => {
+    await peer?.close();
     await world?.close();
     await container?.stop();
+  });
+
+  it('reports ordered bulk cancellation outcomes and cancels a run once', async () => {
+    const run = await createRun();
+    const results = await world.runs.cancelMany!({
+      runIds: [run.runId, 'missing-bulk'],
+      cancelReason: 'bulk test',
+    });
+    expect(results.results.map((r) => r.outcome)).toEqual(['cancelled', 'not_found']);
+    expect(results.summary).toMatchObject({ requested: 2, cancelled: 1, notFound: 1 });
+    const repeated = await world.runs.cancelMany!({ runIds: [run.runId] });
+    expect(repeated.summary.alreadyCancelled).toBe(1);
+    expect(
+      (await world.events.list({ runId: run.runId })).data.filter(
+        (e) => e.eventType === 'run_cancelled',
+      ),
+    ).toHaveLength(1);
+  });
+  it('returns ordered bulk snapshots including repeated and missing ids', async () => {
+    const run = await createRun();
+    const rows = await world.runs.getMany!([run.runId, 'missing', run.runId], {
+      resolveData: 'none',
+    });
+    expect(rows.map((row) => row?.runId ?? null)).toEqual([run.runId, null, run.runId]);
+    expect(rows[0]?.input).toBeUndefined();
+  });
+  it('replays and tails event slots without delivering after unsubscribe', async () => {
+    const run = await createRun();
+    await world.events.create(run.runId, { eventType: 'run_started' });
+    const slots: (number | null)[] = [];
+    const received = new Promise<void>((resolve, reject) => {
+      const stop = world.events.subscribe!(
+        run.runId,
+        1,
+        (event) => {
+          slots.push(eventIdToSlot(event.eventId));
+          if (slots.length === 2) {
+            stop();
+            resolve();
+          }
+        },
+        { onError: reject },
+      );
+    });
+    await world.events.create(run.runId, { eventType: 'run_cancelled' });
+    await received;
+    expect(slots).toEqual([2, 3]);
+  });
+  it('wakes a terminal status reader and respects an empty timeout', async () => {
+    const run = await createRun();
+    expect((await world.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 0 })).status).toBe(
+      'pending',
+    );
+    const waiting = world.runs.waitForTerminalStatus!(run.runId, { timeoutMs: 2000 });
+    await world.events.create(run.runId, { eventType: 'run_cancelled' });
+    expect((await waiting).status).toBe('cancelled');
+  });
+
+  it('stores a snapshot envelope atomically and deletes it with retained data', async () => {
+    const run = await createRun();
+    const snapshots = world.experimental_snapshots!;
+    const metadata = { eventsCursor: null, createdAt: new Date(), clockMs: 17 };
+    const data = new Uint8Array([0, 1, 255]);
+    await snapshots.save(run.runId, new Uint8Array([99]), { ...metadata, clockMs: 0 });
+    await snapshots.save(run.runId, data, metadata);
+    expect(await snapshots.load(run.runId)).toEqual({ metadata, data });
+    await world.events.create(run.runId, { eventType: 'run_cancelled' });
+    await world.runs.deleteDataMany!({ runIds: [run.runId] });
+    expect(await snapshots.load(run.runId)).toBeNull();
+    await expect(snapshots.save(run.runId, data, metadata)).rejects.toThrow();
+    await snapshots.delete(run.runId);
+  });
+  it('purges retained KV revisions, streams and late step results', async () => {
+    const { run } = await world.events.create(null, {
+      eventType: 'run_created',
+      eventData: {
+        workflowName: 'purged',
+        deploymentId: 'd',
+        input: ['secret'],
+        attributes: { $retention: '0' },
+        allowReservedAttributes: true,
+      },
+    });
+    const runId = run!.runId;
+    await world.events.create(runId, {
+      eventType: 'step_started',
+      correlationId: 's',
+      eventData: { stepName: 's', input: ['secret'] },
+    });
+    await world.streams.write(runId, 's', 'secret');
+    await world.events.create(runId, {
+      eventType: 'run_completed',
+      eventData: { output: 'secret' },
+    });
+    await expect(
+      world.events.create(runId, {
+        eventType: 'step_completed',
+        correlationId: 's',
+        eventData: { result: 'late' },
+      }),
+    ).rejects.toMatchObject({ name: 'RunExpiredError' });
+    expect((await world.runs.get(runId)).input).toBeUndefined();
+    expect((await world.steps.get(runId, 's')).input).toBeUndefined();
+    expect((await world.events.list({ runId })).data.every((e) => !('eventData' in e))).toBe(true);
+    await expect(world.streams.getChunks(runId, 's')).rejects.toMatchObject({
+      name: 'RunExpiredError',
+    });
+    const nc = await connect({ servers: natsUrl });
+    try {
+      const runs = await new Kvm(jetstream(nc)).open('test_runs');
+      const revisions = [];
+      for await (const entry of await runs.history({ key: runId })) revisions.push(entry.string());
+      expect(revisions).toHaveLength(1);
+      expect(revisions[0]).not.toContain('secret');
+    } finally {
+      await nc.close();
+    }
+  });
+
+  it('omits step inputs during replay and filters by multiple run statuses', async () => {
+    const result = await world.events.create(null, {
+      eventType: 'run_created',
+      eventData: { workflowName: 'status-array', deploymentId: 'd', input: ['run input'] },
+    });
+    const runId = result.run!.runId;
+    const step = await world.events.create(
+      runId,
+      {
+        eventType: 'step_created',
+        correlationId: 's',
+        eventData: { stepName: 's', input: ['secret'] },
+      },
+      { resolveData: 'skip-step-inputs' },
+    );
+    expect(
+      step.event && ('eventData' in step.event ? step.event.eventData : {}),
+    ).not.toHaveProperty('input');
+    const page = await world.events.list({ runId, resolveData: 'skip-step-inputs' });
+    expect(page.data[0]).toHaveProperty('eventData.input', ['run input']);
+    expect(page.data[1]).not.toHaveProperty('eventData.input');
+    expect((await world.runs.list({ status: [], workflowName: 'status-array' })).data).toEqual([]);
+    expect(
+      (
+        await world.runs.list({ status: ['running', 'pending'], workflowName: 'status-array' })
+      ).data.map((r) => r.runId),
+    ).toContain(runId);
   });
 
   describe('Event idempotency', () => {
@@ -367,6 +1030,207 @@ describe('Storage (NATS JetStream integration)', () => {
         }),
       ).rejects.toMatchObject({ name: 'EntityConflictError' });
     });
+
+    it('completes an interrupted token reservation from a reader on a new connection', async () => {
+      const run = await createRun();
+      const token = 'ticket-' + run.runId;
+      const put = Bucket.prototype.put;
+      const fault = vi.spyOn(Bucket.prototype, 'put').mockImplementation(function (
+        this: Bucket,
+        ...args
+      ) {
+        if (this.bucket === 'test_events' && args[0].startsWith(run.runId))
+          throw new Error('writer interrupted');
+        return put.apply(this, args);
+      });
+      try {
+        await expect(
+          world.events.create(run.runId, {
+            eventType: 'hook_created',
+            correlationId: token,
+            eventData: { token, metadata: { owner: 'original' } },
+          }),
+        ).rejects.toThrow('writer interrupted');
+      } finally {
+        fault.mockRestore();
+      }
+      const reader = createWorld({ nats: natsUrl, keyPrefix: 'test_' });
+      try {
+        expect(await reader.hooks.getByToken(token)).toMatchObject({
+          runId: run.runId,
+          hookId: token,
+          metadata: { owner: 'original' },
+        });
+        expect(
+          (await reader.events.list({ runId: run.runId })).data.filter(
+            (e) => e.eventType === 'hook_created',
+          ),
+        ).toHaveLength(1);
+      } finally {
+        await reader.close();
+      }
+    });
+
+    it.each(['run', 'step', 'hook'] as const)(
+      'finishes a committed %s transition from a new connection',
+      async (kind) => {
+        const run = await createRun();
+        const id = 'crash-' + run.runId;
+        if (kind === 'step') await createStep(run.runId, id);
+        if (kind === 'hook')
+          await world.events.create(run.runId, {
+            eventType: 'hook_created',
+            correlationId: id,
+            eventData: { token: id },
+          });
+        const writer = createWorld({ nats: natsUrl, keyPrefix: 'test_' });
+        const update = Bucket.prototype.update;
+        const purge = Bucket.prototype.purge;
+        const bucket = 'test_' + kind + 's';
+        const updateFault = vi.spyOn(Bucket.prototype, 'update').mockImplementation(function (
+          this: Bucket,
+          ...args
+        ) {
+          if (this.bucket === bucket) throw new Error('writer interrupted');
+          return update.apply(this, args);
+        });
+        const purgeFault = vi.spyOn(Bucket.prototype, 'purge').mockImplementation(function (
+          this: Bucket,
+          ...args
+        ) {
+          if (this.bucket === bucket) throw new Error('writer interrupted');
+          return purge.apply(this, args);
+        });
+        const event =
+          kind === 'run'
+            ? { eventType: 'run_started' as const }
+            : kind === 'step'
+              ? { eventType: 'step_started' as const, correlationId: id }
+              : { eventType: 'hook_disposed' as const, correlationId: id };
+        try {
+          await expect(writer.events.create(run.runId, event)).rejects.toThrow(
+            'writer interrupted',
+          );
+        } finally {
+          purgeFault.mockRestore();
+          updateFault.mockRestore();
+          await writer.close();
+        }
+        const recovered = createWorld({ nats: natsUrl, keyPrefix: 'test_' });
+        try {
+          await recovered.events.create(run.runId, {
+            eventType: 'wait_created',
+            correlationId: id + '-wake',
+            eventData: { resumeAt: new Date() },
+          });
+          if (kind === 'run') expect((await recovered.runs.get(run.runId)).status).toBe('running');
+          if (kind === 'step')
+            expect(await recovered.steps.get(run.runId, id)).toMatchObject({
+              status: 'running',
+              attempt: 1,
+            });
+          if (kind === 'hook')
+            await expect(recovered.hooks.getByToken(id)).rejects.toMatchObject({
+              name: 'HookNotFoundError',
+            });
+          const history = await recovered.events.list({ runId: run.runId });
+          expect(history.data.filter((e) => e.eventType === event.eventType)).toHaveLength(1);
+        } finally {
+          await recovered.close();
+        }
+      },
+    );
+
+    it('repairs a wait from its committed completion after the projection write fails', async () => {
+      const run = await createRun();
+      const correlationId = 'wait-crash';
+      await world.events.create(run.runId, {
+        eventType: 'wait_created',
+        correlationId,
+        eventData: { resumeAt: new Date() },
+      });
+      const update = Bucket.prototype.update;
+      const fault = vi.spyOn(Bucket.prototype, 'update').mockImplementation(function (
+        this: Bucket,
+        key,
+        value,
+        revision,
+      ) {
+        if (this.bucket === 'test_waits') throw new Error('projection interrupted');
+        return update.call(this, key, value, revision);
+      });
+      const complete = () =>
+        world.events.create(run.runId, {
+          eventType: 'wait_completed',
+          correlationId,
+          eventData: {},
+        });
+      try {
+        await expect(complete()).rejects.toThrow('projection interrupted');
+      } finally {
+        fault.mockRestore();
+      }
+      await expect(complete()).rejects.toMatchObject({ name: 'EntityConflictError' });
+      const log = await world.events.list({ runId: run.runId });
+      const completions = log.data.filter((event) => event.eventType === 'wait_completed');
+      expect(completions).toHaveLength(1);
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const waits = await new Kvm(jetstream(nc)).open('test_waits');
+        const entry = await waits.get(run.runId + '.' + correlationId);
+        expect(parse(entry!.string())).toMatchObject({
+          status: 'completed',
+          completedAt: completions[0]!.createdAt,
+        });
+      } finally {
+        await nc.close();
+      }
+    });
+    it('leaves the wait untouched when the commit fence refuses the completion', async () => {
+      // The fence can only answer once the slot is taken, so a completion
+      // that loses the race to a terminal transition (or, as staged here, to
+      // TTL compaction of the run entity) is refused after the point where
+      // the wait used to have been flipped already. Entity and log must
+      // still agree: no wait_completed event means no completed wait.
+      const run = await createRun();
+      await world.events.create(run.runId, { eventType: 'run_started' });
+      const correlationId = 'wait-fence-refusal';
+      await world.events.create(run.runId, {
+        eventType: 'wait_created',
+        correlationId,
+        eventData: { resumeAt: new Date(Date.now() + 60_000) },
+      });
+
+      // Drop the run entity so the fence refuses deterministically. The
+      // pre-validation above reads no run and lets wait_completed through.
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const kvm = new Kvm(jetstream(nc));
+        const runsBucket = await kvm.create('test_runs', { history: 10 });
+        const waitsBucket = await kvm.create('test_waits', { history: 1 });
+        await runsBucket.delete(run.runId);
+
+        await expect(
+          world.events.create(run.runId, {
+            eventType: 'wait_completed',
+            correlationId,
+            eventData: {},
+          }),
+        ).rejects.toMatchObject({ name: 'EntityConflictError' });
+
+        const log = await world.events.list({
+          runId: run.runId,
+          pagination: { sortOrder: 'asc', limit: 100 },
+        });
+        expect(log.data.filter((e) => e.eventType === 'wait_completed')).toHaveLength(0);
+
+        const entry = await waitsBucket.get(`${run.runId}.${correlationId}`);
+        if (!entry) throw new Error('wait entity vanished');
+        expect(parse<{ status: string }>(entry.string()).status).toBe('waiting');
+      } finally {
+        await nc.close();
+      }
+    });
   });
 
   describe('Creation-event races', () => {
@@ -478,12 +1342,67 @@ describe('Storage (NATS JetStream integration)', () => {
       expect(holder.hookId).toBe(hookId);
     });
 
-    it('a delivery racing a crashed winner heals under the canonical eventId', async () => {
-      // Seed the orphan window by hand: step entity + creation claim written,
-      // event write lost (a crash between claim and putEvent).
+    it('a redelivery heals a winner that crashed before claiming its creation event', async () => {
+      // Seed the orphan window by hand: step entity written, claim and event
+      // lost (a crash right after the entity create).
       const run = await createRun();
       const stepId = 'step-orphan-heal';
-      const canonicalEventId = `wevt_${ulid()}`;
+
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const js = jetstream(nc);
+        const kvm = new Kvm(js);
+        const stepsBucket = await kvm.create('test_steps', { history: 10 });
+        await stepsBucket.create(
+          `${run.runId}.${stepId}`,
+          JSON.stringify({
+            runId: run.runId,
+            stepId,
+            stepName: 'test-step',
+            input: ['input1'],
+            status: 'pending',
+            attempt: 0,
+            specVersion: run.specVersion,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          }),
+        );
+      } finally {
+        await nc.close();
+      }
+
+      // The redelivery loses the entity create but wins the creation claim,
+      // so it completes the crashed winner's event append.
+      const healed = await world.events.create(run.runId, {
+        eventType: 'step_created',
+        correlationId: stepId,
+        eventData: { stepName: 'test-step', input: ['input1'] },
+      });
+      expect(healed.step?.stepId).toBe(stepId);
+      expect(eventIdToSlot(healed.event!.eventId)).not.toBeNull();
+
+      const eventList = await world.events.list({ runId: run.runId });
+      const created = eventList.data.filter(
+        (e) => e.eventType === 'step_created' && e.correlationId === stepId,
+      );
+      expect(created).toHaveLength(1);
+
+      // And a further redelivery is now a true duplicate.
+      await expect(
+        world.events.create(run.runId, {
+          eventType: 'step_created',
+          correlationId: stepId,
+          eventData: { stepName: 'test-step', input: ['input1'] },
+        }),
+      ).rejects.toMatchObject({ name: 'EntityConflictError' });
+    });
+
+    it('a redelivery takes over a claim whose winner crashed before appending', async () => {
+      // Crash window two: entity + claim written, event append lost. The
+      // redelivery polls the pending claim out, takes it over via revision
+      // CAS, and appends the missing creation event.
+      const run = await createRun();
+      const stepId = 'step-claim-takeover';
 
       const nc = await connect({ servers: natsUrl });
       try {
@@ -505,27 +1424,98 @@ describe('Storage (NATS JetStream integration)', () => {
             updatedAt: new Date().toISOString(),
           }),
         );
-        await claimsBucket.create(`${run.runId}.${stepId}.step_created`, canonicalEventId);
+        await claimsBucket.create(`${run.runId}.${stepId}.step_created`, 'pending');
       } finally {
         await nc.close();
       }
 
-      // The redelivery loses the claim, finds no durable event, and completes
-      // the crashed winner's write under its canonical id.
       const healed = await world.events.create(run.runId, {
         eventType: 'step_created',
         correlationId: stepId,
         eventData: { stepName: 'test-step', input: ['input1'] },
       });
       expect(healed.step?.stepId).toBe(stepId);
-      expect(healed.event?.eventId).toBe(canonicalEventId);
 
       const eventList = await world.events.list({ runId: run.runId });
-      const created = eventList.data.filter(
-        (e) => e.eventType === 'step_created' && e.correlationId === stepId,
-      );
-      expect(created).toHaveLength(1);
-      expect(created[0].eventId).toBe(canonicalEventId);
+      expect(
+        eventList.data.filter((e) => e.eventType === 'step_created' && e.correlationId === stepId),
+      ).toHaveLength(1);
+    }, 30_000);
+
+    it('a redelivery adopts a creation event whose winner crashed before resolving its claim', async () => {
+      // Crash window three: entity, event and counter written, claim left
+      // 'pending' (a crash between the append and the claim resolution).
+      // The healer must find the committed event and adopt it, never append
+      // a second one.
+      const run = await createRun();
+      const stepId = 'step-claim-adopt';
+
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const kvm = new Kvm(jetstream(nc));
+        const stepsBucket = await kvm.create('test_steps', { history: 10 });
+        const eventsBucket = await kvm.create('test_events', { history: 10 });
+        const countsBucket = await kvm.create('test_event_counts', { history: 1 });
+        const claimsBucket = await kvm.create('test_creation_claims', { history: 1 });
+
+        const now = new Date();
+        await stepsBucket.create(
+          `${run.runId}.${stepId}`,
+          stringify({
+            runId: run.runId,
+            stepId,
+            stepName: 'test-step',
+            input: ['input1'],
+            status: 'pending',
+            attempt: 0,
+            specVersion: run.specVersion,
+            createdAt: now,
+            updatedAt: now,
+          }),
+        );
+        await eventsBucket.create(
+          `${run.runId}.${slotToEventId(2)}`,
+          stringify({
+            eventType: 'step_created',
+            runId: run.runId,
+            eventId: slotToEventId(2),
+            correlationId: stepId,
+            eventData: { stepName: 'test-step', input: ['input1'] },
+            createdAt: now,
+            specVersion: run.specVersion,
+          }),
+        );
+        await countsBucket.put(run.runId, '2');
+        await claimsBucket.create(`${run.runId}.${stepId}.step_created`, 'pending');
+      } finally {
+        await nc.close();
+      }
+
+      const healed = await world.events.create(run.runId, {
+        eventType: 'step_created',
+        correlationId: stepId,
+        eventData: { stepName: 'test-step', input: ['input1'] },
+      });
+      // The redelivery adopts the crashed winner's event at slot 2.
+      expect(healed.event?.eventId).toBe(slotToEventId(2));
+      expect(healed.step?.stepId).toBe(stepId);
+
+      const eventList = await world.events.list({ runId: run.runId });
+      expect(
+        eventList.data.filter((e) => e.eventType === 'step_created' && e.correlationId === stepId),
+      ).toHaveLength(1);
+
+      // The claim now resolves to the adopted event id.
+      const verify = await connect({ servers: natsUrl });
+      try {
+        const claims = await new Kvm(jetstream(verify)).create('test_creation_claims', {
+          history: 1,
+        });
+        const entry = await claims.get(`${run.runId}.${stepId}.step_created`);
+        expect(entry && new TextDecoder().decode(entry.value)).toBe(slotToEventId(2));
+      } finally {
+        await verify.close();
+      }
 
       // And a further redelivery is now a true duplicate.
       await expect(
@@ -535,6 +1525,208 @@ describe('Storage (NATS JetStream integration)', () => {
           eventData: { stepName: 'test-step', input: ['input1'] },
         }),
       ).rejects.toMatchObject({ name: 'EntityConflictError' });
+    }, 30_000);
+
+    it('a winner resuming from a stall adopts the healer event instead of double-appending', async () => {
+      // Frozen winner: claims, stalls past the takeover window, wakes after
+      // the healer appended. Its pre-commit ownership check must abort the
+      // append and adopt the healer's event, leaving one event and a claim
+      // both sides agree on.
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const kvm = new Kvm(jetstream(nc));
+        const events = await kvm.create('test_events', { history: 10 });
+        const counts = await kvm.create('test_event_counts', { history: 1 });
+        const claims = await kvm.create('test_creation_claims', { history: 1 });
+        const buckets: EventLogBuckets = { events, counts };
+
+        const runId = `wrun_${ulid()}`;
+        const stepId = 'step-frozen-winner';
+        const claimKey = `${runId}.${stepId}.step_created`;
+        const body: Omit<StoredEventShape, 'eventId'> = {
+          eventType: 'step_created',
+          runId,
+          correlationId: stepId,
+          eventData: { stepName: 'test-step', input: [] },
+          createdAt: new Date(),
+          specVersion: SPEC_VERSION_CURRENT,
+        };
+        const makeDeps = (beforeAppend?: Promise<void>): CreationEventDeps => ({
+          claims,
+          append: async (ensureOwnership) => {
+            if (beforeAppend) await beforeAppend;
+            return appendEventAtNextSlot(buckets, body, ensureOwnership);
+          },
+          findExisting: () => findCreationEvent(buckets, runId, 'step_created', stepId),
+          readEvent: async (eventId) => {
+            const entry = await events.get(`${runId}.${eventId}`);
+            if (!entry || entry.operation !== 'PUT') return null;
+            return parse<StoredEventShape>(new TextDecoder().decode(entry.value));
+          },
+        });
+
+        let releaseWinner!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          releaseWinner = resolve;
+        });
+        const winner = ensureCreationEvent(claimKey, makeDeps(gate));
+
+        // Wait for the winner's claim so the healer takes the takeover path.
+        for (;;) {
+          const entry = await claims.get(claimKey);
+          if (entry && entry.operation === 'PUT') break;
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+
+        const healer = await ensureCreationEvent(claimKey, makeDeps());
+        if (healer.type === 'exists') throw new Error('healer should have appended');
+        expect(healer.type).toBe('appended');
+        expect(healer.event.eventId).toBe(slotToEventId(1));
+
+        releaseWinner();
+        const winnerOutcome = await winner;
+        if (winnerOutcome.type === 'exists') throw new Error('winner should have adopted');
+        expect(winnerOutcome.type).toBe('adopted');
+        expect(winnerOutcome.event.eventId).toBe(healer.event.eventId);
+
+        // Exactly one creation event in the log.
+        const keys: string[] = [];
+        const iter = await events.keys(`${runId}.>`);
+        for await (const key of iter) keys.push(key);
+        expect(keys).toEqual([`${runId}.${slotToEventId(1)}`]);
+
+        // Both sides agree on the resolved claim.
+        const claimEntry = await claims.get(claimKey);
+        expect(claimEntry && new TextDecoder().decode(claimEntry.value)).toBe(healer.event.eventId);
+      } finally {
+        await nc.close();
+      }
+    }, 30_000);
+  });
+
+  describe('Legacy log identity guard', () => {
+    it('refuses a slot append into a wevt_ (v4) event log', async () => {
+      // A v4 run: legacy spec run entity, wevt_ ULID events. step_completed
+      // skips run validation, so before the guard it reached the slot
+      // appender and wrote evnt_...001 into the ULID log, which sorts before
+      // every wevt_ id and silently corrupts replay order.
+      const runId = `wrun_${ulid()}`;
+      const stepId = 'legacy-step';
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const kvm = new Kvm(jetstream(nc));
+        const runsBucket = await kvm.create('test_runs', { history: 10 });
+        const stepsBucket = await kvm.create('test_steps', { history: 10 });
+        const eventsBucket = await kvm.create('test_events', { history: 10 });
+        const now = new Date();
+        await runsBucket.create(
+          runId,
+          stringify({
+            runId,
+            deploymentId: 'test-deployment',
+            workflowName: 'legacy-flow',
+            specVersion: 3,
+            status: 'running',
+            input: [],
+            attributes: {},
+            createdAt: now,
+            updatedAt: now,
+          }),
+        );
+        await stepsBucket.create(
+          `${runId}.${stepId}`,
+          stringify({
+            runId,
+            stepId,
+            stepName: 'legacy-step',
+            input: [],
+            status: 'running',
+            attempt: 1,
+            specVersion: 3,
+            createdAt: now,
+            updatedAt: now,
+          }),
+        );
+        await eventsBucket.create(
+          `${runId}.wevt_${ulid()}`,
+          stringify({
+            eventType: 'run_created',
+            runId,
+            eventId: `wevt_${ulid()}`,
+            createdAt: now,
+            specVersion: 3,
+          }),
+        );
+
+        await expect(
+          world.events.create(runId, {
+            eventType: 'step_completed',
+            correlationId: stepId,
+            eventData: { result: 1 },
+          }),
+        ).rejects.toThrow(/legacy/);
+
+        // No slot id ever lands in the legacy log.
+        const keys: string[] = [];
+        const iter = await eventsBucket.keys(`${runId}.>`);
+        for await (const key of iter) keys.push(key);
+        expect(keys.filter((k) => k.includes('.evnt_'))).toHaveLength(0);
+      } finally {
+        await nc.close();
+      }
+    });
+
+    it('refuses a legacy event into a slot-numbered log', async () => {
+      // The reverse direction: a run entity marked legacy (specVersion <= 1
+      // routes through handleLegacyEvent) whose log is already slot-numbered
+      // must not receive a wevt_ event.
+      const runId = `wrun_${ulid()}`;
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const kvm = new Kvm(jetstream(nc));
+        const runsBucket = await kvm.create('test_runs', { history: 10 });
+        const eventsBucket = await kvm.create('test_events', { history: 10 });
+        const now = new Date();
+        await runsBucket.create(
+          runId,
+          stringify({
+            runId,
+            deploymentId: 'test-deployment',
+            workflowName: 'legacy-flow',
+            specVersion: 1,
+            status: 'running',
+            input: [],
+            attributes: {},
+            createdAt: now,
+            updatedAt: now,
+          }),
+        );
+        await eventsBucket.create(
+          `${runId}.${slotToEventId(1)}`,
+          stringify({
+            eventType: 'run_created',
+            runId,
+            eventId: slotToEventId(1),
+            createdAt: now,
+            specVersion: SPEC_VERSION_CURRENT,
+          }),
+        );
+
+        await expect(
+          world.events.create(runId, {
+            eventType: 'wait_completed',
+            correlationId: 'legacy-wait',
+            eventData: {},
+          }),
+        ).rejects.toThrow(/slot-numbered/);
+
+        const keys: string[] = [];
+        const iter = await eventsBucket.keys(`${runId}.>`);
+        for await (const key of iter) keys.push(key);
+        expect(keys.filter((k) => k.includes('.wevt_'))).toHaveLength(0);
+      } finally {
+        await nc.close();
+      }
     });
   });
 
@@ -554,7 +1746,7 @@ describe('Storage (NATS JetStream integration)', () => {
       expect(listed.data[0].status).toBe('completed');
     });
 
-    it('steps.get without runId returns the latest revision', async () => {
+    it('steps.get returns the latest revision', async () => {
       const run = await createRun();
       await world.events.create(run.runId, { eventType: 'run_started' });
       const stepId = `step-latest-${Date.now()}`;
@@ -566,7 +1758,7 @@ describe('Storage (NATS JetStream integration)', () => {
         eventData: { result: 'output-value' },
       });
 
-      const fetched = await world.steps.get(undefined, stepId);
+      const fetched = await world.steps.get(run.runId, stepId);
       expect(fetched.status).toBe('completed');
       expect(fetched.output).toBe('output-value');
     });
@@ -658,158 +1850,204 @@ describe('Storage (NATS JetStream integration)', () => {
       }
     });
 
-    it('only reports the ceiling on run_started responses', async () => {
+    it('reports the ceiling only on run-lifecycle responses', async () => {
       const run = await createRun();
       await world.events.create(run.runId, { eventType: 'run_started' });
+
+      const step = await createStep(run.runId, 'step-ceiling');
+      const stepStarted = await world.events.create(run.runId, {
+        eventType: 'step_started',
+        correlationId: step.stepId,
+      });
+      expect(stepStarted.maxEvents).toBeUndefined();
 
       const completed = await world.events.create(run.runId, {
         eventType: 'run_completed',
         eventData: { output: 'done' },
       });
-      expect(completed.maxEvents).toBeUndefined();
+      expect(completed.maxEvents).toBe(25_000);
     });
   });
 
-  describe('Optimistic concurrency (stateUpdatedAt)', () => {
-    const resumeAt = () => new Date(Date.now() + 60_000);
-
-    it('rejects a create whose snapshot predates an externally-originated event', async () => {
+  describe('Slot-numbered event ids', () => {
+    it('numbers a run log densely from slot 1 in commit order', async () => {
       const run = await createRun();
-      await world.events.create(run.runId, { eventType: 'run_started' });
+      const started = await world.events.create(run.runId, { eventType: 'run_started' });
+      expect(started.event?.eventId).toBe(slotToEventId(2));
 
-      const hookId = `hook-guard-${Date.now()}`;
-      await world.events.create(run.runId, {
-        eventType: 'hook_created',
-        correlationId: hookId,
-        eventData: { token: `guard-token-${Date.now()}` },
-      });
-
-      // No stateUpdatedAt: externally originated, so it advances the marker.
-      const received = await world.events.create(run.runId, {
-        eventType: 'hook_received',
-        correlationId: hookId,
-        eventData: { payload: 'value' },
-      });
-      const marker = eventTime(received.event!.eventId);
-
-      // Strictly older snapshot -> 412.
-      await expect(
-        world.events.create(
-          run.runId,
-          {
-            eventType: 'wait_created',
-            correlationId: 'wait-stale',
-            eventData: { resumeAt: resumeAt() },
-          },
-          { stateUpdatedAt: marker - 1 },
-        ),
-      ).rejects.toMatchObject({ name: 'PreconditionFailedError', status: 412 });
-
-      // Equal snapshot must pass; rejecting an up-to-date client livelocks it.
-      const equal = await world.events.create(
-        run.runId,
-        {
-          eventType: 'wait_created',
-          correlationId: 'wait-equal',
-          eventData: { resumeAt: resumeAt() },
-        },
-        { stateUpdatedAt: marker },
-      );
-      expect(equal.wait?.status).toBe('waiting');
-
-      // An absent stateUpdatedAt disables the guard entirely.
-      const unguarded = await world.events.create(run.runId, {
-        eventType: 'wait_created',
-        correlationId: 'wait-unguarded',
-        eventData: { resumeAt: resumeAt() },
-      });
-      expect(unguarded.wait?.status).toBe('waiting');
-    });
-
-    it('advances the marker on an unguarded step_completed', async () => {
-      const run = await createRun();
-      await world.events.create(run.runId, { eventType: 'run_started' });
-      const stepId = `step-marker-${Date.now()}`;
+      const stepId = 'step-slots';
       await createStep(run.runId, stepId);
       await world.events.create(run.runId, { eventType: 'step_started', correlationId: stepId });
-
-      const completed = await world.events.create(run.runId, {
+      await world.events.create(run.runId, {
         eventType: 'step_completed',
         correlationId: stepId,
-        eventData: { result: 42 },
+        eventData: { result: 1 },
       });
-      const marker = eventTime(completed.event!.eventId);
 
-      await expect(
-        world.events.create(
-          run.runId,
-          {
-            eventType: 'wait_created',
-            correlationId: 'wait-after-step',
-            eventData: { resumeAt: resumeAt() },
-          },
-          { stateUpdatedAt: marker - 1 },
-        ),
-      ).rejects.toMatchObject({ name: 'PreconditionFailedError' });
+      const events = await world.events.list({
+        runId: run.runId,
+        pagination: { sortOrder: 'asc' },
+      });
+      expect(events.data.map((e) => e.eventId)).toEqual([1, 2, 3, 4, 5].map(slotToEventId));
+      expect(events.data[0].eventType).toBe('run_created');
     });
 
-    it('does not advance the marker for replay-origin creates', async () => {
+    it('concurrent appends race for slots without holes or duplicates', async () => {
       const run = await createRun();
       await world.events.create(run.runId, { eventType: 'run_started' });
-      const stepId = `step-replay-origin-${Date.now()}`;
-      await createStep(run.runId, stepId);
-      await world.events.create(run.runId, { eventType: 'step_started', correlationId: stepId });
 
-      // Carries stateUpdatedAt -> replay origin -> must not advance the marker.
-      const completed = await world.events.create(
-        run.runId,
-        { eventType: 'step_completed', correlationId: stepId, eventData: { result: 42 } },
-        { stateUpdatedAt: Date.now() },
+      await Promise.all(
+        Array.from({ length: 8 }, (_, i) =>
+          world.events.create(run.runId, {
+            eventType: 'step_created',
+            correlationId: `step-fanout-${i}`,
+            eventData: { stepName: 'test-step', input: [i] },
+          }),
+        ),
       );
 
-      // A far older snapshot still passes, because nothing advanced.
-      const wait = await world.events.create(
+      const events = await world.events.list({
+        runId: run.runId,
+        pagination: { sortOrder: 'asc' },
+      });
+      // run_created + run_started + 8 step_created, dense from 1.
+      expect(events.data.map((e) => e.eventId)).toEqual(
+        Array.from({ length: 10 }, (_, i) => slotToEventId(i + 1)),
+      );
+    });
+
+    it('bumps a stale eventCount to the next free slot and reports the skipped span', async () => {
+      const run = await createRun();
+      await world.events.create(run.runId, { eventType: 'run_started' });
+      // Log now holds slots 1..2. A writer that replayed only slot 1 sends
+      // eventCount: 1; its write must land at slot 3 (not reject) and the
+      // response must carry the slot-2 event it missed.
+      const result = await world.events.create(
         run.runId,
         {
           eventType: 'wait_created',
-          correlationId: 'wait-no-advance',
-          eventData: { resumeAt: resumeAt() },
+          correlationId: 'wait-bump',
+          eventData: { resumeAt: new Date(Date.now() + 60_000) },
         },
-        { stateUpdatedAt: eventTime(completed.event!.eventId) - 60_000 },
+        { eventCount: 1 },
       );
-      expect(wait.wait?.status).toBe('waiting');
+      expect(result.event?.eventId).toBe(slotToEventId(3));
+      expect(result.events?.map((e) => e.eventId)).toEqual([slotToEventId(2)]);
+      expect(result.cursor).toBeNull();
+      expect(result.hasMore).toBe(false);
     });
 
-    it('scopes the marker to its own run', async () => {
-      const runA = await createRun();
-      const runB = await createRun();
-      await world.events.create(runA.runId, { eventType: 'run_started' });
-      await world.events.create(runB.runId, { eventType: 'run_started' });
+    it('accepts a fresh eventCount and a create with no eventCount', async () => {
+      const run = await createRun();
+      await world.events.create(run.runId, { eventType: 'run_started' });
 
-      const hookId = `hook-scope-${Date.now()}`;
-      await world.events.create(runA.runId, {
-        eventType: 'hook_created',
-        correlationId: hookId,
-        eventData: { token: `scope-token-${Date.now()}` },
-      });
-      const received = await world.events.create(runA.runId, {
-        eventType: 'hook_received',
-        correlationId: hookId,
-        eventData: { payload: 'value' },
-      });
-
-      // runB has no marker of its own, so runA's must not reject it.
-      const wait = await world.events.create(
-        runB.runId,
+      const fresh = await world.events.create(
+        run.runId,
         {
           eventType: 'wait_created',
-          correlationId: 'wait-other-run',
-          eventData: { resumeAt: resumeAt() },
+          correlationId: 'wait-fresh-count',
+          eventData: { resumeAt: new Date(Date.now() + 60_000) },
         },
-        { stateUpdatedAt: eventTime(received.event!.eventId) - 60_000 },
+        { eventCount: 2 },
       );
-      expect(wait.wait?.status).toBe('waiting');
+      expect(fresh.event?.eventId).toBe(slotToEventId(3));
+      expect(fresh.events).toBeUndefined();
+
+      const uncounted = await world.events.create(run.runId, {
+        eventType: 'wait_completed',
+        correlationId: 'wait-fresh-count',
+        eventData: {},
+      });
+      expect(uncounted.event?.eventId).toBe(slotToEventId(4));
     });
+
+    it('reports the full span for eventCount 0 and clamps negatives to 0', async () => {
+      const run = await createRun();
+      await world.events.create(run.runId, { eventType: 'run_started' });
+
+      // Log holds slots 1..2. An empty snapshot (eventCount 0) still gets
+      // the report: deliberate divergence from world-local's suppression.
+      const zero = await world.events.create(
+        run.runId,
+        {
+          eventType: 'wait_created',
+          correlationId: 'wait-zero-count',
+          eventData: { resumeAt: new Date(Date.now() + 60_000) },
+        },
+        { eventCount: 0 },
+      );
+      expect(zero.event?.eventId).toBe(slotToEventId(3));
+      expect(zero.events?.map((e) => e.eventId)).toEqual([slotToEventId(1), slotToEventId(2)]);
+      expect(zero.cursor).toBeNull();
+      expect(zero.hasMore).toBe(false);
+
+      const negative = await world.events.create(
+        run.runId,
+        { eventType: 'wait_completed', correlationId: 'wait-zero-count', eventData: {} },
+        { eventCount: -3 },
+      );
+      expect(negative.event?.eventId).toBe(slotToEventId(4));
+      expect(negative.events?.map((e) => e.eventId)).toEqual([
+        slotToEventId(1),
+        slotToEventId(2),
+        slotToEventId(3),
+      ]);
+    });
+
+    it('returns the delta after sinceCursor on the create response', async () => {
+      const run = await createRun();
+      await world.events.create(run.runId, { eventType: 'run_started' });
+      const result = await world.events.create(
+        run.runId,
+        {
+          eventType: 'wait_created',
+          correlationId: 'wait-since',
+          eventData: { resumeAt: new Date(Date.now() + 60_000) },
+        },
+        { sinceCursor: slotToEventId(1) },
+      );
+      // Everything strictly after slot 1, including the created event itself.
+      expect(result.events?.map((e) => eventIdToSlot(e.eventId))).toEqual([2, 3]);
+      expect(result.cursor).toBe(slotToEventId(3));
+      expect(result.hasMore).toBe(false);
+    });
+  });
+
+  describe('experimentalSetAttributes spec guard', () => {
+    it('refuses a run stamped beyond the supported spec', async () => {
+      const runId = `wrun_${ulid()}`;
+      const nc = await connect({ servers: natsUrl });
+      try {
+        const kvm = new Kvm(jetstream(nc));
+        const runsBucket = await kvm.create('test_runs', { history: 10 });
+        const now = new Date();
+        await runsBucket.create(
+          runId,
+          stringify({
+            runId,
+            deploymentId: 'test-deployment',
+            workflowName: 'future-spec-flow',
+            specVersion: SPEC_VERSION_MAX_SUPPORTED + 1,
+            status: 'running',
+            input: [],
+            createdAt: now,
+            updatedAt: now,
+            startedAt: now,
+          }),
+        );
+        await expect(
+          world.runs.experimentalSetAttributes!(runId, [{ key: 'k', value: 'v' }]),
+        ).rejects.toThrow(/requires spec version/);
+
+        // Nothing was mutated on the stored run entity.
+        const entry = await runsBucket.get(runId);
+        if (!entry) throw new Error('run entity vanished');
+        const stored = parse<WorkflowRun>(new TextDecoder().decode(entry.value));
+        expect(stored.attributes).toBeUndefined();
+      } finally {
+        await nc.close();
+      }
+    }, 30_000);
   });
 
   describe('Streamer', () => {
@@ -829,57 +2067,88 @@ describe('Storage (NATS JetStream integration)', () => {
       const run = await createRun();
       const name = `late-reader-${Date.now()}`;
 
-      await world.writeToStream(name, run.runId, 'chunk-0');
-      await world.writeToStream(name, run.runId, 'chunk-1');
-      await world.writeToStream(name, run.runId, 'chunk-2');
-      await world.closeStream(name, run.runId);
+      await world.streams.write(run.runId, name, 'chunk-0');
+      await world.streams.write(run.runId, name, 'chunk-1');
+      await world.streams.write(run.runId, name, 'chunk-2');
+      await world.streams.close(run.runId, name);
 
       // Reader attaches only after everything (including EOF) was written.
-      const chunks = await collectStream(await world.readFromStream(name));
+      const chunks = await collectStream(await world.streams.get(run.runId, name));
       expect(chunks).toEqual(['chunk-0', 'chunk-1', 'chunk-2']);
 
       // A second reader replays the same chunks (acks must not consume them).
-      const again = await collectStream(await world.readFromStream(name));
+      const again = await collectStream(await world.streams.get(run.runId, name));
       expect(again).toEqual(['chunk-0', 'chunk-1', 'chunk-2']);
+    });
+
+    it('scopes streams to their run', async () => {
+      const runA = await createRun();
+      const runB = await createRun();
+      const name = `scoped-${Date.now()}`;
+
+      await world.streams.write(runA.runId, name, 'from-a');
+      await world.streams.close(runA.runId, name);
+      await world.streams.write(runB.runId, name, 'from-b');
+      await world.streams.close(runB.runId, name);
+
+      expect(await collectStream(await world.streams.get(runA.runId, name))).toEqual(['from-a']);
+      expect(await collectStream(await world.streams.get(runB.runId, name))).toEqual(['from-b']);
     });
 
     it('resumes from startIndex without double-skipping', async () => {
       const run = await createRun();
       const name = `resume-${Date.now()}`;
 
-      await world.writeToStream(name, run.runId, 'a');
-      await world.writeToStream(name, run.runId, 'b');
-      await world.writeToStream(name, run.runId, 'c');
-      await world.closeStream(name, run.runId);
+      await world.streams.write(run.runId, name, 'a');
+      await world.streams.writeMulti!(run.runId, name, ['b', 'c']);
+      await world.streams.close(run.runId, name);
 
-      expect(await collectStream(await world.readFromStream(name, 1))).toEqual(['b', 'c']);
-      expect(await collectStream(await world.readFromStream(name, -1))).toEqual(['c']);
+      expect(await collectStream(await world.streams.get(run.runId, name, 1))).toEqual(['b', 'c']);
+      expect(await collectStream(await world.streams.get(run.runId, name, -1))).toEqual(['c']);
     });
 
-    it('implements getStreamInfo, getStreamChunks, and listStreamsByRunId', async () => {
+    it('recovers writer-local sequences across sessions and preserves a concurrent writer', async () => {
+      const run = await createRun();
+      const first = world.streams.createWriteSession!(run.runId, 'groups', { writerId: 'wrtr_A' });
+      const other = world.streams.createWriteSession!(run.runId, 'groups', { writerId: 'wrtr_B' });
+      await Promise.all([first.write(0, ['a']), other.write(0, ['b'])]);
+      const resumed = world.streams.createWriteSession!(run.runId, 'groups', {
+        writerId: 'wrtr_A',
+      });
+      await resumed.write(0, ['a', 'c']);
+      await resumed.close();
+      await expect(other.write(1, ['x'])).rejects.toThrow('closed');
+      const page = await world.streams.getChunks(run.runId, 'groups');
+      expect(page.data.map((c) => new TextDecoder().decode(c.data)).sort()).toEqual([
+        'a',
+        'b',
+        'c',
+      ]);
+    });
+    it('implements streams.getInfo, streams.getChunks, and streams.list', async () => {
       const run = await createRun();
       const name = `contract-${Date.now()}`;
 
-      await world.writeToStream(name, run.runId, 'one');
-      await world.writeToStream(name, run.runId, 'two');
+      await world.streams.write(run.runId, name, 'one');
+      await world.streams.write(run.runId, name, 'two');
 
-      const openInfo = await world.getStreamInfo(name, run.runId);
+      const openInfo = await world.streams.getInfo(run.runId, name);
       expect(openInfo).toEqual({ tailIndex: 1, done: false });
 
-      await world.closeStream(name, run.runId);
+      await world.streams.close(run.runId, name);
 
-      const info = await world.getStreamInfo(name, run.runId);
+      const info = await world.streams.getInfo(run.runId, name);
       expect(info).toEqual({ tailIndex: 1, done: true });
 
       const decoder = new TextDecoder();
-      const firstPage = await world.getStreamChunks(name, run.runId, { limit: 1 });
+      const firstPage = await world.streams.getChunks(run.runId, name, { limit: 1 });
       expect(firstPage.data.map((c) => ({ index: c.index, text: decoder.decode(c.data) }))).toEqual(
         [{ index: 0, text: 'one' }],
       );
       expect(firstPage.hasMore).toBe(true);
       expect(firstPage.cursor).not.toBeNull();
 
-      const secondPage = await world.getStreamChunks(name, run.runId, {
+      const secondPage = await world.streams.getChunks(run.runId, name, {
         limit: 1,
         cursor: firstPage.cursor!,
       });
@@ -889,7 +2158,7 @@ describe('Storage (NATS JetStream integration)', () => {
       expect(secondPage.hasMore).toBe(false);
       expect(secondPage.done).toBe(true);
 
-      const streams = await world.listStreamsByRunId(run.runId);
+      const streams = await world.streams.list(run.runId);
       expect(streams).toContain(name);
     });
   });
@@ -954,27 +2223,6 @@ describe('Storage (NATS JetStream integration)', () => {
 
       expect(result.data.map((e) => e.eventId)).toEqual(seeded.a);
       expect(result.data.every((e) => e.runId === seeded.runA)).toBe(true);
-      expect(result.hasMore).toBe(false);
-    });
-
-    it('lists every run when runId is omitted', async () => {
-      const correlationId = 'hook-scoping-unscoped';
-      const seeded = await seedInterleavedRuns(correlationId);
-
-      const result = await world.events.listByCorrelationId({
-        correlationId,
-        pagination: {},
-      });
-
-      // Also pins the interleaving the scoped pagination test relies on.
-      expect(result.data.map((e) => e.eventId)).toEqual([
-        seeded.a[0],
-        seeded.b[0],
-        seeded.a[1],
-        seeded.b[1],
-        seeded.a[2],
-        seeded.b[2],
-      ]);
       expect(result.hasMore).toBe(false);
     });
 

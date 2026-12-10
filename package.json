@@ -15,10 +15,11 @@
     "dev": "turbo dev",
     "test": "turbo test",
     "test:packaging": "turbo build && vitest run --config vitest.packaging.config.ts",
-    "typecheck": "turbo typecheck && tsc -p tsconfig.packaging.json",
+    "test:e2e": "turbo build && vitest run --config vitest.e2e.config.ts",
+    "typecheck": "turbo typecheck && tsc -p tsconfig.packaging.json && tsc -p tsconfig.e2e.json",
     "clean": "turbo clean",
-    "format": "oxfmt .",
-    "format:check": "oxfmt --check .",
+    "format": "git ls-files -z -co --exclude-standard | xargs -0 oxfmt --no-error-on-unmatched-pattern",
+    "format:check": "git ls-files -z -co --exclude-standard | xargs -0 oxfmt --check --no-error-on-unmatched-pattern",
     "lint": "oxlint --deny-warnings .",
     "changeset": "changeset",
     "version": "changeset version",
@@ -28,15 +29,23 @@
     "ci:publish": "pnpm build && changeset publish"
   },
   "devDependencies": {
-    "@changesets/cli": "^3.0.0",
+    "@changesets/cli": "^3.1.0",
+    "@testcontainers/azure-cosmosdb-emulator": "12.2.2",
+    "@testcontainers/gcloud": "12.2.2",
+    "@testcontainers/mysql": "catalog:",
+    "@testcontainers/postgresql": "catalog:",
+    "@testcontainers/redis": "catalog:",
     "@types/node": "catalog:",
+    "@workflow/cli": "catalog:",
     "husky": "^9.1.7",
-    "lint-staged": "^17.3.0",
-    "oxfmt": "0.64.0",
-    "oxlint": "1.79.0",
-    "turbo": "^2.10.11",
+    "lint-staged": "^17.7.0",
+    "oxfmt": "0.82.0",
+    "oxlint": "1.97.0",
+    "testcontainers": "catalog:",
+    "turbo": "^2.11.14",
     "typescript": "7.0.2",
-    "vitest": "catalog:"
+    "vitest": "catalog:",
+    "workflow": "catalog:"
   },
   "lint-staged": {
     "**/*.{js,jsx,ts,tsx,mjs,mts,json}": "npx oxfmt",
@@ -44,11 +53,7 @@
   },
   "engines": {
     "node": ">=24",
-    "pnpm": ">=11.0.0"
+    "pnpm": ">=12.0.0"
   },
-  "volta": {
-    "node": "24.18.0",
-    "pnpm": "11.22.0"
-  },
-  "packageManager": "pnpm@11.22.0"
+  "packageManager": "pnpm@12.28.0"
 }

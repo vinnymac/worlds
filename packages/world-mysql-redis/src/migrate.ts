@@ -19,6 +19,15 @@ export const MIGRATION_FILES = [
   '0005_stream_chunks_run_id.sql',
   '0006_runs_state_updated_at.sql',
   '0007_events_entity_creation_unique.sql',
+  '0008_workflow_v5_slot_identity.sql',
+  '0009_stable_v5.sql',
+  '0010_atomic_start_hook.sql',
+  '0011_in_band_fences.sql',
+  '0012_event_timestamp_precision.sql',
+  '0013_stream_write_locks.sql',
+  '0014_snapshots.sql',
+  '0015_rate_limits.sql',
+  '0016_hook_resume_dedup.sql',
 ];
 
 /**
@@ -32,6 +41,7 @@ const ALREADY_APPLIED_ERRNOS = new Set([
   1050, // ER_TABLE_EXISTS_ERROR
   1060, // ER_DUP_FIELDNAME
   1061, // ER_DUP_KEYNAME
+  1091, // ER_CANT_DROP_FIELD_OR_KEY: a DROP whose target is already gone
 ]);
 
 function isAlreadyAppliedError(error: unknown): boolean {

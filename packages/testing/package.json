@@ -34,8 +34,5 @@
     "@workflow/world": "catalog:",
     "vitest": "catalog:"
   },
-  "volta": {
-    "extends": "../../package.json"
-  },
-  "packageManager": "pnpm@11.22.0"
+  "packageManager": "pnpm@12.28.0"
 }

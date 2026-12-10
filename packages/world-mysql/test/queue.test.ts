@@ -31,14 +31,13 @@ describe.skipIf(shouldSkipTests)('MySQL Queue internals', () => {
   let pool: mysql.Pool;
 
   beforeAll(async () => {
-    mysqlContainer = await new MySqlContainer('mysql:8.0')
+    mysqlContainer = await new MySqlContainer('mysql:9.7')
       .withDatabase('main')
       .withUsername('testuser')
       .withRootPassword('root')
-      .withCommand(['--default-authentication-plugin=mysql_native_password'])
       .start();
 
-    const dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main`;
+    const dbUrl = `mysql://root:root@${mysqlContainer.getHost()}:${mysqlContainer.getPort()}/main?allowPublicKeyRetrieval=true`;
     pool = mysql.createPool(dbUrl);
     db = drizzle(pool, { schema, mode: 'default' });
 
@@ -319,6 +318,8 @@ describe.skipIf(shouldSkipTests)('MySQL Queue internals', () => {
         await handleJobFailure(db, { ...stale, attempt: 3 }, new Error('stale exhausted')),
       ).toBe(false);
       expect(await rescheduleJob(db, stale, 60_000)).toBe(false);
+      expect(await rescheduleJob(db, stale, 60_000, 'orchestrator-wait')).toBe(false);
+      expect(await rescheduleJob(db, stale, 250, 'lease-contention')).toBe(false);
 
       expect(await rowOf('msg_fence_stale')).toEqual(before);
       expect(before.status).toBe('processing');

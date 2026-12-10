@@ -48,7 +48,7 @@
     "@workflow/errors": "catalog:",
     "@workflow/utils": "catalog:",
     "@workflow/world": "catalog:",
-    "bullmq": "^6.3.4",
+    "bullmq": "^6.7.13",
     "ioredis": "catalog:",
     "ulid": "catalog:"
   },
@@ -62,8 +62,5 @@
     "typescript": "catalog:",
     "vitest": "catalog:"
   },
-  "volta": {
-    "extends": "../../package.json"
-  },
-  "packageManager": "pnpm@11.22.0"
+  "packageManager": "pnpm@12.28.0"
 }

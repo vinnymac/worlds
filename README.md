@@ -4,7 +4,13 @@ Various implementations of [Vercel workflow](https://useworkflow.dev/) [Worlds](
 
 ## Worlds
 
-This monorepo contains various World implementations published under the `@fantasticfour` organization:
+This monorepo contains various World implementations published under the `@fantasticfour` organization.
+
+These worlds target the stable **Workflow 5** line and stamp new runs at
+spec 10 (set `WORKFLOW_SPEC_VERSION=8` during a rolling upgrade). Event ids are dense,
+1-based slot positions rather than ULIDs, so runs created by a 4.x world
+cannot be replayed by these: drain in-flight runs before upgrading. Exact
+dependency pins live in the `catalog` block of `pnpm-workspace.yaml`.
 
 - **[@fantasticfour/world-redis](./packages/world-redis)**: Pure Redis-based World implementation using Redis Lists for lightweight and simple workflow execution.
 
@@ -22,7 +28,7 @@ This monorepo contains various World implementations published under the `@fanta
 
 - **[@fantasticfour/world-azure](./packages/world-azure)**: Azure Cosmos DB + Service Bus World implementation with Change Feed streaming.
 
-- **[@fantasticfour/world-cloudflare](./packages/world-cloudflare)**: Cloudflare Durable Objects World implementation with edge-native SQLite storage and global <10ms latency.
+- **[@fantasticfour/world-cloudflare](./packages/world-cloudflare)**: Cloudflare World implementation on Durable Objects with SQLite storage, Queues and KV, running the workflow runtime in Workers.
 
 - **[@fantasticfour/world-firestore-tasks](./packages/world-firestore-tasks)**: GCP Firestore + Cloud Tasks World implementation with real-time streaming and excellent developer experience.
 
@@ -30,8 +36,9 @@ This monorepo contains various World implementations published under the `@fanta
 
 ### Prerequisites
 
-- Node.js >= 22
-- pnpm >= 11
+- Node.js >= 24 (matches `engines`; the packaging suite uses `node:module`
+  `registerHooks`, which is Node 24+)
+- pnpm >= 12
 - Docker (for running tests with testcontainers)
 
 ### Setup
@@ -43,8 +50,15 @@ pnpm install
 # Build all packages
 pnpm build
 
-# Run tests
+# Run tests (per-package suites, needs Docker)
 pnpm test
+
+# Pack every world and import it from outside the monorepo.
+# The only check that inspects the published tarballs.
+pnpm test:packaging
+
+# Drive nine worlds through the real Workflow runtime
+pnpm test:e2e
 
 # Type check
 pnpm typecheck
