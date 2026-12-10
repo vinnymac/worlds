@@ -1,6 +1,6 @@
 {
   "name": "@fantasticfour/world-cloudflare",
-  "version": "2.4.3",
+  "version": "3.0.0",
   "description": "Workflow SDK backend for Cloudflare Workers, Queues and SQLite-backed Durable Objects",
   "keywords": [
     "cloudflare",
